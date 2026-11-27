@@ -25,6 +25,7 @@ def _registry_manifest_impl(ctx):
         inputs = inputs,
         outputs = [out_pb],
         arguments = [args],
+        use_default_shell_env = True,
         mnemonic = "GenRegistryManifest",
     )
 

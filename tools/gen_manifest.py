@@ -60,6 +60,21 @@ def main():
             registry_manifest.public_key = pkf.read()
     elif args.signing_key and os.path.isfile(args.signing_key) and os.path.getsize(args.signing_key) > 0:
         registry_manifest.public_key = export_public_key(args.signing_key)
+    else:
+        env_key = os.environ.get("EXTENSION_SIGNING_KEY", "").strip()
+        if env_key:
+            if os.path.isfile(env_key) and os.path.getsize(env_key) > 0:
+                registry_manifest.public_key = export_public_key(env_key)
+            else:
+                with tempfile.NamedTemporaryFile("w", suffix=".asc", encoding="utf-8", delete=False) as tf:
+                    tf.write(env_key)
+                    if not env_key.endswith("\n"):
+                        tf.write("\n")
+                    tmp_key_path = tf.name
+                try:
+                    registry_manifest.public_key = export_public_key(tmp_key_path)
+                finally:
+                    os.unlink(tmp_key_path)
 
     seen_packages = set()
 

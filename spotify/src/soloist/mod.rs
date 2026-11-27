@@ -192,18 +192,38 @@ impl SoloistPlayer {
         SOLOIST_BIN_PATH
     }
 
+    fn bundled_glibc_path(arch: &str) -> Option<&'static str> {
+        match arch {
+            "x86_64" => Some("/ext/glibc_x86_64.tar.gz"),
+            _ => None,
+        }
+    }
+
+    fn bundled_aaudio_sink_path(arch: &str) -> Option<&'static str> {
+        match arch {
+            "x86_64" => Some("/ext/aaudio_sink_x86_64"),
+            _ => None,
+        }
+    }
+
     fn extract_glibc_archive(arch: &str) -> MoosyncResult<()> {
         let glibc_dir = Path::new(SOLOIST_GLIBC_DIR);
         if glibc_dir.join("libpipewire-0.3.so.0").exists() && glibc_dir.join("libc.so.6").exists() {
             return Ok(());
         }
-        let archive_bytes = glibc_bundle::get_glibc_tar_gz(arch).ok_or_else(|| {
+        let archive_path = Self::bundled_glibc_path(arch).ok_or_else(|| {
             MoosyncError::String(format!("Bundled glibc not yet available for arch: {}", arch))
+        })?;
+        let archive_file = fs::File::open(archive_path).map_err(|e| {
+            MoosyncError::String(format!(
+                "Failed to open bundled glibc {}: {}",
+                archive_path, e
+            ))
         })?;
         fs::create_dir_all(glibc_dir).map_err(|e| {
             MoosyncError::String(format!("Failed to create glibc directory: {}", e))
         })?;
-        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+        let gz = flate2::read::GzDecoder::new(archive_file);
         let mut archive = tar::Archive::new(gz);
         let entries = archive.entries().map_err(|e| {
             MoosyncError::String(format!("Failed to read bundled glibc entries: {}", e))
@@ -237,7 +257,7 @@ impl SoloistPlayer {
         if sink_path.exists() {
             return Ok(());
         }
-        let Some(sink_bytes) = glibc_bundle::get_aaudio_sink_bin(arch) else {
+        let Some(bundled_path) = Self::bundled_aaudio_sink_path(arch) else {
             return Ok(());
         };
         if let Some(parent) = sink_path.parent() {
@@ -245,9 +265,10 @@ impl SoloistPlayer {
                 MoosyncError::String(format!("Failed to create aaudio_sink directory: {}", e))
             })?;
         }
-        fs::write(sink_path, sink_bytes).map_err(|e| {
-            MoosyncError::String(format!("Failed to write aaudio_sink binary: {}", e))
-        })
+        fs::copy(bundled_path, sink_path).map_err(|e| {
+            MoosyncError::String(format!("Failed to copy aaudio_sink binary: {}", e))
+        })?;
+        Ok(())
     }
 
     pub fn ensure_glibc_extracted(&self, arch: &str) -> MoosyncResult<()> {

@@ -13,10 +13,15 @@ rust_extension(
         "*",
     ],
     allowed_paths = {
+        "{EXT_DIR}": "/ext",
         "{CACHE_DIR}/bin": "/cache/bin",
         "{CACHE_DIR}/glibc": "/cache/glibc",
         "{CACHE_DIR}/soloist_data": "/cache/soloist_data",
     },
+    bundle_files = [
+        "//spotify/glibc:glibc_x86_64_tar_gz",
+        "//spotify/aaudio_sink:aaudio_sink_x86_64",
+    ],
     binaries = {
         "soloist": {
             "path": "{CACHE_DIR}/bin/soloist",
@@ -57,7 +62,6 @@ rust_extension(
     icon = "assets/icon.png",
     version = "0.0.1",
     deps = [
-        "//spotify/glibc:glibc_bundle",
         "@spotify_crates//:chrono",
         "@spotify_crates//:flate2",
         "@spotify_crates//:futures",
