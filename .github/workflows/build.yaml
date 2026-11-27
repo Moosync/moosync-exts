@@ -35,34 +35,16 @@ jobs:
 
       - name: Build extensions and manifest
         env:
-          EXTENSION_SIGNING_KEY: ${{ secrets.EXTENSION_SIGNING_KEY }}
+          MOOSYNC_EXT_SIGNING_KEY: ${{ secrets.MOOSYNC_EXT_SIGNING_KEY }}
+          MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE: ${{ secrets.MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE }}
         run: |
-          SIGN_FLAG=""
-          if [ -n "$EXTENSION_SIGNING_KEY" ]; then
-            printf '%s\n' "$EXTENSION_SIGNING_KEY" > signing_key.asc
-            SIGN_FLAG="--@extensions_sdk//:signing_key=//:signing_key.asc"
-          fi
-          bazel build $SIGN_FLAG //:all //:manifest
-          rm -f signing_key.asc
+          bazel build --action_env=MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE //:all //:manifest
           mkdir -p dist
-          python3 - <<'PYEOF'
-          import glob, os, shutil, zipfile, re
-
-          os.makedirs("dist", exist_ok=True)
-          for path in glob.glob("bazel-bin/*/*.msxt", recursive=False):
-              with zipfile.ZipFile(path, "r") as zf:
-                  pkg_name = None
-                  if "manifest.pb" in zf.namelist():
-                      # Parse package_name (field 1, length-delimited string) from ExtensionManifest
-                      data = zf.read("manifest.pb")
-                      if len(data) >= 2 and data[0] == 0x0A:
-                          length = data[1]
-                          if length < 128 and len(data) >= 2 + length:
-                              pkg_name = data[2:2 + length].decode("utf-8", errors="ignore")
-                  out_name = f"{pkg_name}.msxt" if pkg_name else os.path.basename(path)
-                  shutil.copy2(path, os.path.join("dist", out_name))
-                  print(f"Prepared {out_name} from {path}")
-          PYEOF
+          for path in bazel-bin/*/*.msxt; do
+            [ -e "$path" ] || continue
+            cp -f "$path" "dist/$(basename "$path")"
+            echo "Prepared $(basename "$path") from $path"
+          done
           cp -f bazel-bin/manifest.pb dist/
           ls -1 dist/*.msxt dist/manifest.pb
 

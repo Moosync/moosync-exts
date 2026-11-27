@@ -27,8 +27,6 @@ def build_extension_manifest(ext_info: dict) -> extensions_pb2.ExtensionManifest
         m.icon = ext_info["icon"]
     if ext_info.get("description"):
         m.description = ext_info["description"]
-    if ext_info.get("url"):
-        m.url = ext_info["url"]
     if ext_info.get("registry"):
         m.registry = ext_info["registry"]
     return m
@@ -52,7 +50,8 @@ class ExtensionRegistry:
         self.manifest_json: str = "{}"
 
     def discover_extensions(self, search_paths: List[str]):
-        seen_packages = set()
+        grouped_ext_info = {}
+        seen_builds = {}
         msxt_files = []
 
         for base_path in search_paths:
@@ -90,38 +89,54 @@ class ExtensionRegistry:
                     if not pkg_name:
                         pkg_name = os.path.splitext(os.path.basename(msxt_path))[0]
 
-                    if pkg_name in seen_packages:
-                        continue
-                    seen_packages.add(pkg_name)
-
                     if not disp_name:
                         disp_name = pkg_name
 
-                    filename = f"{pkg_name}.msxt"
-                    self.file_map[filename] = msxt_bytes
                     orig_filename = os.path.basename(msxt_path)
                     self.file_map[orig_filename] = msxt_bytes
 
-                    icon_url = None
-                    if icon_rel and icon_rel in zf.namelist():
-                        icon_bytes = zf.read(icon_rel)
-                        icon_serve_path = f"icons/{pkg_name}/{os.path.basename(icon_rel)}"
-                        self.file_map[icon_serve_path] = icon_bytes
-                        icon_url = icon_serve_path
+                    if pkg_name not in grouped_ext_info:
+                        icon_url = None
+                        if icon_rel and icon_rel in zf.namelist():
+                            icon_bytes = zf.read(icon_rel)
+                            icon_serve_path = f"icons/{pkg_name}/{os.path.basename(icon_rel)}"
+                            self.file_map[icon_serve_path] = icon_bytes
+                            icon_url = icon_serve_path
 
-                    ext_info = {
-                        "pb_manifest": pb_manifest,
-                        "display_name": disp_name,
-                        "extension_entry": pb_manifest.extension_entry if pb_manifest else "",
-                        "author": author,
-                        "name": pkg_name,
-                        "version": version,
-                        "icon": icon_url or "",
-                        "description": desc,
-                        "url": filename,
-                        "registry": self.registry_name,
-                    }
-                    self.extensions.append(ext_info)
+                        grouped_manifest = extensions_pb2.ExtensionManifest()
+                        if pb_manifest is not None:
+                            grouped_manifest.CopyFrom(pb_manifest)
+                            del grouped_manifest.builds[:]
+
+                        grouped_ext_info[pkg_name] = {
+                            "pb_manifest": grouped_manifest,
+                            "display_name": disp_name,
+                            "extension_entry": pb_manifest.extension_entry if pb_manifest else "",
+                            "author": author,
+                            "name": pkg_name,
+                            "version": version,
+                            "icon": icon_url or "",
+                            "description": desc,
+                            "url": orig_filename,
+                            "registry": self.registry_name,
+                        }
+                        seen_builds[pkg_name] = set()
+                        self.extensions.append(grouped_ext_info[pkg_name])
+
+                    target_manifest = grouped_ext_info[pkg_name]["pb_manifest"]
+                    source_builds = (
+                        list(pb_manifest.builds)
+                        if pb_manifest is not None and pb_manifest.builds
+                        else [extensions_pb2.ExtensionBuild()]
+                    )
+                    for src_build in source_builds:
+                        b_key = (src_build.os or "", src_build.arch or "")
+                        if b_key in seen_builds[pkg_name]:
+                            continue
+                        seen_builds[pkg_name].add(b_key)
+                        dst_build = target_manifest.builds.add()
+                        dst_build.CopyFrom(src_build)
+                        dst_build.url = orig_filename
             except Exception as e:
                 print(f"[WARN] Failed to process {msxt_path}: {e}", file=sys.stderr)
 
