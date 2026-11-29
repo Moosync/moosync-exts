@@ -158,13 +158,17 @@ unsafe fn connect_aaudio_sink(stream: &mut PwStream) -> c_int {
     0
 }
 
-pub(crate) unsafe fn shm_ring_free_bytes(shm: &PwAaudioShm) -> u32 {
+pub(crate) unsafe fn shm_ring_used_bytes(shm: &PwAaudioShm) -> u32 {
     let r = unsafe { AtomicU32::from_ptr((&shm.read_idx as *const u32).cast_mut()) }
         .load(Ordering::Acquire);
     let w = unsafe { AtomicU32::from_ptr((&shm.write_idx as *const u32).cast_mut()) }
         .load(Ordering::Relaxed);
-    let used = w.wrapping_sub(r);
-    shm.ring_bytes.saturating_sub(used)
+    w.wrapping_sub(r).min(shm.ring_bytes)
+}
+
+pub(crate) unsafe fn shm_ring_free_bytes(shm: &PwAaudioShm) -> u32 {
+    shm.ring_bytes
+        .saturating_sub(unsafe { shm_ring_used_bytes(shm) })
 }
 
 unsafe fn shm_ring_write(shm: &mut PwAaudioShm, src: &[u8]) {

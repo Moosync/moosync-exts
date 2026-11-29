@@ -94,9 +94,18 @@ pub fn extract_soloist_binary(
     is_zip: bool,
     dest_path: &Path,
 ) -> MoosyncResult<()> {
-    if is_zip {
-        extract_zip_binary(archive_bytes, dest_path)
+    let tmp_path = dest_path.with_extension("tmp");
+    let res = if is_zip {
+        extract_zip_binary(archive_bytes, &tmp_path)
     } else {
-        extract_tar_gz_binary(archive_bytes, dest_path)
+        extract_tar_gz_binary(archive_bytes, &tmp_path)
+    };
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
+    fs::rename(&tmp_path, dest_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        MoosyncError::String(format!("Failed to finalize soloist binary: {}", e))
+    })
 }

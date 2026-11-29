@@ -109,7 +109,12 @@ fn system_dns_servers() -> Vec<SocketAddr> {
         }
     }
     for prop in ["net.dns1", "net.dns2", "net.dns3", "net.dns4"] {
-        if let Ok(output) = Command::new("/system/bin/getprop").arg(prop).output() {
+        if let Ok(output) = Command::new("/system/bin/getprop")
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_LIBRARY_PATH")
+            .arg(prop)
+            .output()
+        {
             if output.status.success() {
                 let val = String::from_utf8_lossy(&output.stdout);
                 if let Ok(ip) = IpAddr::from_str(val.trim()) {
@@ -120,6 +125,10 @@ fn system_dns_servers() -> Vec<SocketAddr> {
                 }
             }
         }
+    }
+    if servers.is_empty() {
+        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
+        servers.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
     }
     servers
 }

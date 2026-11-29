@@ -6,7 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_test")
 package(default_visibility = ["//visibility:public"])
 
 _SOLOIST_BIN = {
-    "path": "{CACHE_DIR}/bin/soloist",
+    "path": "{DATA_DIR}/bin/soloist",
     "sha256": "34eb42aae73d9db8be0be91183b3f1fa9625f3dbac538ceede9daffbbe6340c7",
     "sha512": "dd5a401773b58983bc2f3144bee6ed05836c4c4a0e3a3366544ca8f7e6f85c22e89f0eb32af4989709464a62757eaab6f9d13f863655abe4209d73da2c22f100",
     "md5": "2609beb80d836a494432e3dcc964c9a6",
@@ -14,19 +14,35 @@ _SOLOIST_BIN = {
 }
 
 _SOLOIST_ANDROID_X86_64_BIN = {
-    "path": "{CACHE_DIR}/bin/soloist_android_x86_64",
+    "path": "{DATA_DIR}/bin/soloist_android_x86_64",
     "sha256": "1448228a0f98efeff5843e26df30222a994bca8143d5ab387a9581f0fc90291a",
     "sha512": "a1d58678cb9ef441c51789e782f92127a48e45b4212e401410d91576e34ac3dfd50275a55c4b91352fe8ca62a3dd6e6140c2c2a51df7d33eaf5d5c611e715559",
     "md5": "5d820fb0be3e4c59459969dc6c615801",
     "justification": "16KB-aligned Spotify Soloist playback daemon for Android x86_64",
 }
 
+_SOLOIST_ARM64_BIN = {
+    "path": "{DATA_DIR}/bin/soloist",
+    "sha256": "895d363cc31aab3dd753f0b9d864180368d87942fe379d8f6c3f390fed1509bd",
+    "sha512": "a9a13650de4306fd5394bd0a0cc31f76bd46bc0bfbe6f3e1b916fef73323680952cbda7809684331af4748721ec6e18e193e25a613ccc9a54b8a91c67ddb4d3c",
+    "md5": "d32bd2357d66f2d307973aa19cc34f1b",
+    "justification": "Spotify Soloist playback daemon for Android arm64",
+}
+
 _AAUDIO_SINK_BIN = {
-    "path": "{CACHE_DIR}/bin/aaudio_sink",
-    "sha256": "fcaf1ebc6c7f08c38d4def8283297d84cb1cdb37391ef724cb166abedc1000aa",
-    "sha512": "733944cc991bc0062e46d30643fef50d2db54e082cbdbb9a28713dae12c98daaa007e20e07aecbc85edae6917d0fac836de372a2154303e799a6f11e404b212b",
-    "md5": "14ba828e9547dda5fed1cae1bc707b8b",
-    "justification": "AAudio shared-memory audio sink for Spotify Soloist on Android",
+    "path": "{DATA_DIR}/bin/aaudio_sink",
+    "sha256": "78257a16e2454ff955327c28378dc725be4d3822363b3af022bb0534c00a1c8f",
+    "sha512": "3b617f6982978072bea4f30b97a6dc6d7347b28dda29657c1a24c96ada3ee38653291f87f1300626f358e1147e2988c75e9670e45887267c14dea8286109e2a7",
+    "md5": "8ad94c62707d55320211736335818d99",
+    "justification": "AAudio shared-memory audio sink for Spotify Soloist on Android x86_64",
+}
+
+_AAUDIO_SINK_ARM64_BIN = {
+    "path": "{DATA_DIR}/bin/aaudio_sink",
+    "sha256": "b8bfd9231e3e42d36cbc9e26787e495c2c2f9b601f65f20c32de9a23d50a9337",
+    "sha512": "7c49509724b363662e8a3298ac7cdeb074f08275177456fe7bd94beafc12c5b602e15c776f1e254816306685ba2c39805ae0193792ed235c4e1687a540880fa4",
+    "md5": "bc6b5d70dcebbd99738d984e28606f7b",
+    "justification": "AAudio shared-memory audio sink for Spotify Soloist on Android arm64",
 }
 
 rust_extension(
@@ -38,9 +54,9 @@ rust_extension(
     ],
     allowed_paths = {
         "{EXT_DIR}": "/ext",
-        "{CACHE_DIR}/bin": "/cache/bin",
-        "{CACHE_DIR}/glibc": "/cache/glibc",
-        "{CACHE_DIR}/soloist_data": "/cache/soloist_data",
+        "{DATA_DIR}/bin": "/cache/bin",
+        "{DATA_DIR}/glibc": "/cache/glibc",
+        "{DATA_DIR}/soloist_data": "/cache/soloist_data",
     },
     platforms = {
         "linux/x86_64": {
@@ -70,11 +86,12 @@ rust_extension(
         },
         "android/aarch64": {
             "bundle_files": [
+                "//spotify/glibc:glibc_arm64_tar_gz",
                 "//spotify/aaudio_sink:aaudio_sink",
             ],
             "binaries": {
-                "soloist": _SOLOIST_BIN,
-                "aaudio_sink": _AAUDIO_SINK_BIN,
+                "soloist": _SOLOIST_ARM64_BIN,
+                "aaudio_sink": _AAUDIO_SINK_ARM64_BIN,
             },
         },
     },

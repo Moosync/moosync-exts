@@ -4,6 +4,7 @@ mod android_init;
 pub mod dns;
 pub mod event_loop;
 mod ffi;
+pub mod ifaddrs;
 pub mod shm;
 pub mod spa;
 pub mod stream;

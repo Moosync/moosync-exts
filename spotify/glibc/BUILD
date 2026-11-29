@@ -27,6 +27,18 @@ genrule(
     tools = [":pack_glibc"],
 )
 
+genrule(
+    name = "glibc_arm64_tar_gz",
+    srcs = [
+        "@termux_glibc_arm64//file",
+        "@termux_gcc_libs_arm64//file",
+        "//spotify/pipewire_shim:libpipewire_arm64_so",
+    ],
+    outs = ["glibc_arm64.tar.gz"],
+    cmd = "$(location :pack_glibc) $@ $(location //spotify/pipewire_shim:libpipewire_arm64_so) $(location @termux_glibc_arm64//file) $(location @termux_gcc_libs_arm64//file)",
+    tools = [":pack_glibc"],
+)
+
 rust_library(
     name = "glibc_bundle",
     srcs = ["src/lib.rs"],

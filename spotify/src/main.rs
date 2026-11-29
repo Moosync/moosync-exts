@@ -124,11 +124,19 @@ impl SpotifyExtension {
         if self.soloist_player.is_paired() {
             if let Err(e) = self.soloist_player.start_soloist(true, &soloist_api_key) {
                 warn!("Failed to start soloist daemon: {}", e);
+                self.soloist_player
+                    .set_status(soloist::SoloistStatus::Error(e.to_string()));
+            } else {
+                self.update_soloist_status();
             }
             return;
         }
         if let Err(e) = self.soloist_player.start_pairing_mode(true, &soloist_api_key) {
             warn!("Failed to start soloist pairing mode: {}", e);
+            self.soloist_player
+                .set_status(soloist::SoloistStatus::Error(e.to_string()));
+        } else {
+            self.update_soloist_status();
         }
     }
 

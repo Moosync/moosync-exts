@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::ffi::{EINVAL, POLLIN, PollFd, close, eventfd, poll, read, write};
 use crate::shm::{EFD_CLOEXEC, EFD_NONBLOCK};
-use crate::stream::{PwStream, PwStreamState, shm_ring_free_bytes};
+use crate::stream::{PwStream, PwStreamState, shm_ring_free_bytes, shm_ring_used_bytes};
 
 pub struct PwLoop {
     pub(crate) stream: Mutex<*mut PwStream>,
@@ -155,14 +155,20 @@ pub unsafe extern "C" fn pw_thread_loop_start(loop_ptr: *mut PwThreadLoop) -> c_
                 && let Some(process_cb) = stream.events.process
             {
                 let period = 960 * stream.frame_size.max(1);
-                for _ in 0..4 {
+                for _ in 0..32 {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     // SAFETY: `stream.shm` is a valid mapped `PwAaudioShm` for the stream's lifetime.
                     let can_push = if let Some(shm) = unsafe { stream.shm.as_ref() } {
+                        let target_fill = (shm.sample_rate.max(8000) * shm.frame_size.max(4) / 6)
+                            .min(shm.ring_bytes / 2)
+                            .max(period);
                         // SAFETY: `shm` is valid and aligned.
-                        unsafe { shm_ring_free_bytes(shm) >= period }
+                        unsafe {
+                            shm_ring_used_bytes(shm) < target_fill
+                                && shm_ring_free_bytes(shm) >= period
+                        }
                     } else {
                         true
                     };

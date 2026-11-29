@@ -12,7 +12,7 @@ use pw_aaudio_shm::{
     PW_AAUDIO_SHM_VERSION, PW_SHM_RING_BYTES, PwAaudioShm, SOCK_CLOEXEC, SOCK_STREAM, SockaddrUn,
     build_unix_sockaddr,
 };
-use ring::{consume_ring_to_buf, send_shm_fds};
+use ring::{consume_ring_resampled, consume_ring_to_buf, send_shm_fds};
 
 #[cfg(target_arch = "aarch64")]
 const SYS_MEMFD_CREATE: i64 = 279;
@@ -24,7 +24,7 @@ const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
 const AAUDIO_FORMAT_PCM_I16: i32 = 1;
 const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
 const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
-const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
+const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
 const AAUDIO_USAGE_MEDIA: i32 = 1;
 const AAUDIO_CONTENT_TYPE_MUSIC: i32 = 2;
 const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
@@ -74,9 +74,12 @@ unsafe extern "C" {
     fn AAudioStreamBuilder_setPerformanceMode(builder: *mut AAudioStreamBuilder, mode: i32);
     fn AAudioStreamBuilder_setUsage(builder: *mut AAudioStreamBuilder, usage: i32);
     fn AAudioStreamBuilder_setContentType(builder: *mut AAudioStreamBuilder, content_type: i32);
-    fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, sample_rate: i32);
     fn AAudioStreamBuilder_setChannelCount(builder: *mut AAudioStreamBuilder, channel_count: i32);
     fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
+    fn AAudioStreamBuilder_setBufferCapacityInFrames(
+        builder: *mut AAudioStreamBuilder,
+        num_frames: i32,
+    );
     fn AAudioStreamBuilder_setDataCallback(
         builder: *mut AAudioStreamBuilder,
         callback: AAudioDataCallback,
@@ -90,6 +93,7 @@ unsafe extern "C" {
     fn AAudioStream_requestStart(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_requestStop(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_close(stream: *mut AAudioStream) -> i32;
+    fn AAudioStream_getSampleRate(stream: *mut AAudioStream) -> i32;
 }
 
 struct SinkState {
@@ -97,6 +101,7 @@ struct SinkState {
     stream: *mut AAudioStream,
     wake_efd: c_int,
     last_flush_seq: u32,
+    device_sample_rate: u32,
 }
 
 unsafe extern "C" fn aaudio_data_cb(
@@ -114,7 +119,20 @@ unsafe extern "C" fn aaudio_data_cb(
     // SAFETY: AAudio guarantees `audio_data` is writable for `num_frames * frame_size` bytes during this callback.
     let out = unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<u8>(), want_bytes) };
 
-    if consume_ring_to_buf(shm, out, &mut st.last_flush_seq) && st.wake_efd >= 0 {
+    let frames = num_frames.max(0) as usize;
+    let consumed = if st.device_sample_rate == 0 || st.device_sample_rate == shm.sample_rate {
+        consume_ring_to_buf(shm, out, &mut st.last_flush_seq)
+    } else {
+        consume_ring_resampled(
+            shm,
+            out,
+            frames,
+            shm.sample_rate,
+            st.device_sample_rate,
+            &mut st.last_flush_seq,
+        )
+    };
+    if consumed && st.wake_efd >= 0 {
         let one: u64 = 1;
         // SAFETY: `st.wake_efd` is a valid `EFD_NONBLOCK` eventfd and `&one` is an 8-byte `u64`.
         let _ = unsafe { write(st.wake_efd, (&one as *const u64).cast::<c_void>(), 8) };
@@ -154,12 +172,15 @@ fn open_aaudio_stream(st: &mut SinkState) -> Result<(), String> {
     unsafe {
         AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
         AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
         AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
         AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
-        AAudioStreamBuilder_setSampleRate(builder, shm.sample_rate as i32);
         AAudioStreamBuilder_setChannelCount(builder, shm.channels as i32);
         AAudioStreamBuilder_setFormat(builder, fmt);
+        AAudioStreamBuilder_setBufferCapacityInFrames(
+            builder,
+            (shm.sample_rate as i32 / 5).max(4096),
+        );
         AAudioStreamBuilder_setDataCallback(
             builder,
             aaudio_data_cb,
@@ -179,6 +200,8 @@ fn open_aaudio_stream(st: &mut SinkState) -> Result<(), String> {
     if res != AAUDIO_OK || st.stream.is_null() {
         return Err(format!("openStream failed: {}", res));
     }
+    // SAFETY: `st.stream` is valid and open.
+    st.device_sample_rate = unsafe { AAudioStream_getSampleRate(st.stream) }.max(1) as u32;
 
     // SAFETY: `shm.active` is an aligned `u32` atomic flag; `st.stream` was just opened.
     if unsafe { AtomicU32::from_ptr(&mut shm.active) }.load(Ordering::Acquire) != 0 {
@@ -313,6 +336,7 @@ fn run() -> Result<(), String> {
         stream: ptr::null_mut(),
         wake_efd,
         last_flush_seq: 0,
+        device_sample_rate: 0,
     };
 
     loop {

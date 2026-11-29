@@ -13,6 +13,7 @@ SHIM_SRCS = [
     "src/dns.rs",
     "src/event_loop.rs",
     "src/ffi.rs",
+    "src/ifaddrs.rs",
     "src/lib.rs",
     "src/shm.rs",
     "src/spa.rs",
@@ -47,6 +48,27 @@ genrule(
     name = "libpipewire_so",
     srcs = [":pipewire_shim_so"],
     outs = ["libpipewire-0.3.so.0"],
+    cmd = "cp $< $@",
+)
+
+rust_shared_library(
+    name = "pipewire_shim_arm64_so",
+    crate_name = "pipewire_shim",
+    srcs = SHIM_SRCS,
+    edition = "2024",
+    platform = "@zig_sdk//platform:linux_arm64",
+    rustc_flags = [
+        "-Clink-arg=-Wl,-z,max-page-size=16384",
+    ],
+    deps = [
+        "@spotify_crates//:simple-dns",
+    ],
+)
+
+genrule(
+    name = "libpipewire_arm64_so",
+    srcs = [":pipewire_shim_arm64_so"],
+    outs = ["arm64/libpipewire-0.3.so.0"],
     cmd = "cp $< $@",
 )
 

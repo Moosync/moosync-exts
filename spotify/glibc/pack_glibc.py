@@ -7,7 +7,15 @@ import tarfile
 from tools.elf_align import align_elf_16k
 
 TERMUX_GLIBC_LIB_DIR = "data/data/com.termux/files/usr/glibc/lib"
-WANTED_LIBS = ("libc.so.6", "libm.so.6", "libatomic.so.1", "libgcc_s.so.1")
+WANTED_LIBS = (
+    "libc.so.6",
+    "libdl.so.2",
+    "libm.so.6",
+    "libpthread.so.0",
+    "librt.so.1",
+    "libatomic.so.1",
+    "libgcc_s.so.1",
+)
 
 
 def main() -> None:

@@ -92,6 +92,74 @@ pub fn consume_ring_to_buf(
     true
 }
 
+fn read_sample_f32(buf: &[u8], frame: usize, ch: usize, channels: usize, is_f32: bool) -> f32 {
+    let bps = if is_f32 { 4 } else { 2 };
+    let idx = (frame * channels + ch) * bps;
+    if is_f32 {
+        f32::from_le_bytes([buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]])
+    } else {
+        i16::from_le_bytes([buf[idx], buf[idx + 1]]) as f32 / 32768.0
+    }
+}
+
+fn write_sample(out: &mut [u8], frame: usize, ch: usize, channels: usize, is_f32: bool, val: f32) {
+    let bps = if is_f32 { 4 } else { 2 };
+    let idx = (frame * channels + ch) * bps;
+    if is_f32 {
+        out[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+    } else {
+        let s = (val.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out[idx..idx + 2].copy_from_slice(&s.to_le_bytes());
+    }
+}
+
+/// Drains and linearly resamples from `src_rate` to `dst_rate` into `out` when device rate differs.
+pub fn consume_ring_resampled(
+    shm: &mut PwAaudioShm,
+    out: &mut [u8],
+    dst_frames: usize,
+    src_rate: u32,
+    dst_rate: u32,
+    last_flush_seq: &mut u32,
+) -> bool {
+    if src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        return consume_ring_to_buf(shm, out, last_flush_seq);
+    }
+    let frame_size = (shm.frame_size as usize).max(4);
+    let channels = (shm.channels as usize).max(1);
+    let is_f32 = shm.format == PW_AAUDIO_FMT_F32_LE;
+    let src_frames_needed =
+        ((dst_frames as u64 * src_rate as u64) / dst_rate as u64).max(1) as usize;
+    let src_bytes_needed = src_frames_needed * frame_size;
+    let mut scratch = vec![0u8; src_bytes_needed];
+    if !consume_ring_to_buf(shm, &mut scratch, last_flush_seq) {
+        out.fill(0);
+        return false;
+    }
+    if src_frames_needed == 1 {
+        for f in 0..dst_frames {
+            for ch in 0..channels {
+                let v = read_sample_f32(&scratch, 0, ch, channels, is_f32);
+                write_sample(out, f, ch, channels, is_f32, v);
+            }
+        }
+        return true;
+    }
+    let step = (src_frames_needed - 1) as f64 / (dst_frames.saturating_sub(1).max(1)) as f64;
+    for f in 0..dst_frames {
+        let pos = f as f64 * step;
+        let idx0 = (pos as usize).min(src_frames_needed - 1);
+        let idx1 = (idx0 + 1).min(src_frames_needed - 1);
+        let frac = (pos - idx0 as f64) as f32;
+        for ch in 0..channels {
+            let s0 = read_sample_f32(&scratch, idx0, ch, channels, is_f32);
+            let s1 = read_sample_f32(&scratch, idx1, ch, channels, is_f32);
+            write_sample(out, f, ch, channels, is_f32, s0 + (s1 - s0) * frac);
+        }
+    }
+    true
+}
+
 pub fn send_shm_fds(client_fd: c_int, shm_fd: c_int, wake_efd: c_int) -> bool {
     let mut byte = b'S';
     let mut iov = Iovec {

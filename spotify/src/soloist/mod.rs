@@ -11,12 +11,16 @@ use std::time::Duration;
 
 use futures::executor::block_on;
 use moosync_edk::{
-    api::{duration_to_proto, get_platform, notify_player_event, spawn_process},
+    api::{
+        duration_to_proto, get_platform, notify_player_event, register_user_preference,
+        spawn_process,
+    },
     info,
     types::{
         player_event, preference_value, ChildProcess, Duration as ProtoDuration, LoadingEvent,
         NotifyPlayerEventRequest, PlayerEvent, PreferenceItem, PreferenceType, PreferenceValue,
-        Song, StatusDot, StatusDotColor, StatusDotList, WebSocketClient, WebSocketMessage,
+        RegisterUserPreferenceRequest, Song, StatusDot, StatusDotColor, StatusDotList,
+        WebSocketClient, WebSocketMessage,
     },
     warn, MoosyncError, MoosyncResult,
 };
@@ -67,14 +71,48 @@ impl SoloistConnectContext {
         {
             self.connected.store(true, Ordering::SeqCst);
             *self.is_paired.lock().unwrap() = true;
-            *self.status.lock().unwrap() = SoloistStatus::Connected("Paired and ready".into());
+            let status = SoloistStatus::Connected("Paired and ready".into());
+            *self.status.lock().unwrap() = status.clone();
+            push_status_preference(&status);
         }
     }
 
     fn on_exit(&self, code: i32) {
-        *self.status.lock().unwrap() =
-            SoloistStatus::Error(format!("Spotify Soloist exited (code: {})", code));
+        let status = SoloistStatus::Error(format!("Spotify Soloist exited (code: {})", code));
+        *self.status.lock().unwrap() = status.clone();
+        push_status_preference(&status);
     }
+}
+
+fn build_status_preference_item(status: &SoloistStatus) -> PreferenceItem {
+    let (title, subtitle, color) = match status {
+        SoloistStatus::Inactive(msg) => ("Inactive", msg.clone(), StatusDotColor::Off),
+        SoloistStatus::Discovery(msg) => ("Discovery", msg.clone(), StatusDotColor::Warn),
+        SoloistStatus::Connected(msg) => ("Connected", msg.clone(), StatusDotColor::Info),
+        SoloistStatus::Error(msg) => ("Error", msg.clone(), StatusDotColor::Error),
+    };
+    PreferenceItem {
+        id: "soloist_status".into(),
+        pref_type: PreferenceType::StatusGroup as i32,
+        title: "Soloist Status".into(),
+        subtitle: "Current state of the Spotify Soloist playback daemon".into(),
+        value: Some(PreferenceValue {
+            value: Some(preference_value::Value::StatusList(StatusDotList {
+                values: vec![StatusDot {
+                    title: title.into(),
+                    subtitle,
+                    color: color as i32,
+                }],
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+fn push_status_preference(status: &SoloistStatus) {
+    let _ = register_user_preference(RegisterUserPreferenceRequest {
+        prefs: vec![build_status_preference_item(status)],
+    });
 }
 
 pub struct SoloistPlayer {
@@ -111,33 +149,41 @@ impl SoloistPlayer {
     }
 
     pub fn set_status(&self, status: SoloistStatus) {
-        *self.status.lock().unwrap() = status;
+        *self.status.lock().unwrap() = status.clone();
+        push_status_preference(&status);
     }
 
     pub fn status_preference_item(&self) -> PreferenceItem {
-        let status = self.status.lock().unwrap().clone();
-        let (title, subtitle, color) = match status {
-            SoloistStatus::Inactive(msg) => ("Inactive", msg, StatusDotColor::Off),
-            SoloistStatus::Discovery(msg) => ("Discovery", msg, StatusDotColor::Warn),
-            SoloistStatus::Connected(msg) => ("Connected", msg, StatusDotColor::Info),
-            SoloistStatus::Error(msg) => ("Error", msg, StatusDotColor::Error),
-        };
-        PreferenceItem {
-            id: "soloist_status".into(),
-            pref_type: PreferenceType::StatusGroup as i32,
-            title: "Soloist Status".into(),
-            subtitle: "Current state of the Spotify Soloist playback daemon".into(),
-            value: Some(PreferenceValue {
-                value: Some(preference_value::Value::StatusList(StatusDotList {
-                    values: vec![StatusDot {
-                        title: title.into(),
-                        subtitle,
-                        color: color as i32,
-                    }],
-                })),
-            }),
-            ..Default::default()
+        let mut status = self.status.lock().unwrap().clone();
+        if matches!(status, SoloistStatus::Discovery(_)) {
+            if let Ok(mut pairing_guard) = self.pairing_process.try_lock() {
+                if let Some(proc) = pairing_guard.as_ref() {
+                    if let Ok((false, exit_code)) = proc.get_status() {
+                        *pairing_guard = None;
+                        status = if Self::has_stored_session() {
+                            SoloistStatus::Connected("Paired and ready".into())
+                        } else {
+                            SoloistStatus::Error(format!("Pairing exited with code {:?}", exit_code))
+                        };
+                        *self.status.lock().unwrap() = status.clone();
+                    }
+                }
+            }
+        } else if matches!(status, SoloistStatus::Connected(_)) {
+            if let Ok(mut process_guard) = self.process.try_lock() {
+                if let Some(proc) = process_guard.as_ref() {
+                    if let Ok((false, exit_code)) = proc.get_status() {
+                        *process_guard = None;
+                        status = SoloistStatus::Error(format!(
+                            "Spotify Soloist exited (code: {:?})",
+                            exit_code
+                        ));
+                        *self.status.lock().unwrap() = status.clone();
+                    }
+                }
+            }
         }
+        build_status_preference_item(&status)
     }
 
     pub fn is_paired(&self) -> bool {
@@ -149,13 +195,17 @@ impl SoloistPlayer {
     }
 
     fn has_stored_session() -> bool {
-        let users_dir = Path::new(SOLOIST_DATA_DIR).join("settings").join("Users");
-        if let Ok(user_entries) = fs::read_dir(&users_dir)
-            && user_entries
-                .flatten()
-                .any(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        {
-            return true;
+        for users_dir in [
+            Path::new(SOLOIST_DATA_DIR).join("settings").join("Users"),
+            Path::new(SOLOIST_CACHE_DIR).join("Users"),
+        ] {
+            if let Ok(user_entries) = fs::read_dir(&users_dir)
+                && user_entries
+                    .flatten()
+                    .any(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            {
+                return true;
+            }
         }
 
         let Ok(entries) = fs::read_dir(SOLOIST_DATA_DIR) else {
@@ -195,13 +245,14 @@ impl SoloistPlayer {
     fn bundled_glibc_path(arch: &str) -> Option<&'static str> {
         match arch {
             "x86_64" => Some("/ext/glibc_x86_64.tar.gz"),
+            "aarch64" => Some("/ext/glibc_arm64.tar.gz"),
             _ => None,
         }
     }
 
     fn bundled_aaudio_sink_path(arch: &str) -> Option<&'static str> {
         match arch {
-            "x86_64" => Some("/ext/aaudio_sink_x86_64"),
+            "x86_64" | "aarch64" => Some("/ext/aaudio_sink"),
             _ => None,
         }
     }
@@ -439,6 +490,54 @@ impl SoloistPlayer {
                 return Err(e);
             }
         };
+
+        let status_lock = Arc::clone(&self.status);
+        let paired_lock = Arc::clone(&self.is_paired);
+        let last_output: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stdout_last = Arc::clone(&last_output);
+        child.on_stdout(move |data| {
+            let text = String::from_utf8_lossy(data);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    info!("[soloist pairing stdout] {}", trimmed);
+                    *stdout_last.lock().unwrap() = Some(trimmed.to_string());
+                }
+            }
+        });
+        let stderr_last = Arc::clone(&last_output);
+        child.on_stderr(move |data| {
+            let text = String::from_utf8_lossy(data);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    warn!("[soloist pairing stderr] {}", trimmed);
+                    *stderr_last.lock().unwrap() = Some(trimmed.to_string());
+                }
+            }
+        });
+        child.on_exit(move |code| {
+            let status = if Self::has_stored_session() {
+                *paired_lock.lock().unwrap() = true;
+                SoloistStatus::Connected("Paired and ready".into())
+            } else {
+                let detail = last_output
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|msg| format!(" ({})", msg))
+                    .unwrap_or_default();
+                SoloistStatus::Error(format!("Pairing exited with code {}{}", code, detail))
+            };
+            *status_lock.lock().unwrap() = status.clone();
+            push_status_preference(&status);
+        });
+
+        if let Ok((false, exit_code)) = child.get_status() {
+            let err_msg = format!("Pairing exited immediately with code {:?}", exit_code);
+            self.set_status(SoloistStatus::Error(err_msg.clone()));
+            return Err(MoosyncError::String(err_msg));
+        }
 
         *pairing_guard = Some(child);
         self.set_status(SoloistStatus::Discovery(
