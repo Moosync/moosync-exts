@@ -100,7 +100,7 @@ interface ThumbnailLike {
   height?: number;
 }
 
-function formatThumbnailUrl(url?: string): string | undefined {
+export function formatThumbnailUrl(url?: string): string | undefined {
   if (!url) return undefined;
   if (url.startsWith("//")) return `https:${url}`;
   return url;
@@ -146,6 +146,7 @@ export function parseSong(
     | YTNodes.MusicResponsiveListItem
     | YTNodes.MusicTwoRowItem
     | YTNodes.PlaylistVideo
+    | YTNodes.PlaylistPanelVideo
     | undefined
     | null,
 ): Song | undefined {
@@ -234,7 +235,37 @@ export function parseSong(
     });
   }
 
+  if (input instanceof YTNodes.PlaylistPanelVideo) {
+    if (!input.video_id) return undefined;
+    const covers = resolveCoverPaths(input.video_id, input.thumbnail);
+    const artists = input.artists?.length
+      ? input.artists.map((a) => parseArtist(a)).filter(Boolean)
+      : input.author
+        ? [new Artist({ artistName: input.author })]
+        : [];
+    return new Song({
+      album: input.album ? parseAlbum(input.album) : undefined,
+      artists,
+      song: new InnerSong({
+        id: `youtube:${input.video_id}`,
+        title: input.title?.text,
+        url:
+          input.endpoint?.toURL() ??
+          `https://www.youtube.com/watch?v=${input.video_id}`,
+        duration: new Duration({
+          seconds: BigInt(Math.floor(input.duration?.seconds ?? 0)),
+        }),
+        songCoverPathHigh: covers.high,
+        songCoverPathLow: covers.low,
+      }),
+    });
+  }
+
   return undefined;
+}
+
+export function normalizePlaylistId(rawId: string): string {
+  return rawId.startsWith("VL") ? rawId.slice(2) : rawId;
 }
 
 export function parsePlaylist(
@@ -244,6 +275,7 @@ export function parsePlaylist(
     | YTNodes.GridPlaylist
     | YTNodes.GridShow
     | YTNodes.LockupView
+    | YTNodes.MusicTwoRowItem
     | undefined
     | null,
 ): Playlist | undefined {
@@ -251,22 +283,24 @@ export function parsePlaylist(
 
   if (input instanceof YTNodes.Playlist) {
     if (!input.id) return undefined;
+    const id = normalizePlaylistId(input.id);
     const bestThumb = getBestThumbnail(input.thumbnails);
     return new Playlist({
-      playlistId: `youtube-playlist:${input.id}`,
+      playlistId: `youtube-playlist:${id}`,
       playlistName: input.title?.text,
-      playlistCoverpath: bestThumb?.url,
+      playlistCoverpath: formatThumbnailUrl(bestThumb?.url),
       playlistSongCount: parseInt(input.video_count?.text ?? "0") || 0,
     });
   }
 
   if (input instanceof YTNodes.GridPlaylist) {
     if (!input.id) return undefined;
+    const id = normalizePlaylistId(input.id);
     const bestThumb = getBestThumbnail(input.thumbnails);
     return new Playlist({
-      playlistId: `youtube-playlist:${input.id}`,
+      playlistId: `youtube-playlist:${id}`,
       playlistName: input.title?.text,
-      playlistCoverpath: bestThumb?.url,
+      playlistCoverpath: formatThumbnailUrl(bestThumb?.url),
       playlistSongCount: parseInt(input.video_count?.text ?? "0") || 0,
     });
   }
@@ -279,19 +313,41 @@ export function parsePlaylist(
 
   if (input instanceof YTNodes.LockupView) {
     if (!input.content_id) return undefined;
+    const id = normalizePlaylistId(input.content_id);
     return new Playlist({
-      playlistId: `youtube-playlist:${input.content_id}`,
+      playlistId: `youtube-playlist:${id}`,
       playlistName: input.metadata?.title?.text,
+    });
+  }
+
+  if (input instanceof YTNodes.MusicTwoRowItem) {
+    if (!input.id) return undefined;
+    const isPlaylist =
+      input.item_type === "playlist" ||
+      input.id.startsWith("VL") ||
+      input.id.startsWith("PL") ||
+      input.id.startsWith("LM");
+    if (!isPlaylist) return undefined;
+    const id = normalizePlaylistId(input.id);
+    const bestThumb = getBestThumbnail(input.thumbnail);
+    return new Playlist({
+      playlistId: `youtube-playlist:${id}`,
+      playlistName: input.title?.text,
+      playlistCoverpath: formatThumbnailUrl(bestThumb?.url),
+      playlistSongCount: parseInt(input.item_count ?? "0") || 0,
     });
   }
 
   if (input.item_type !== "playlist") return undefined;
   if (!input.id) return undefined;
+  const id = normalizePlaylistId(input.id);
 
   return new Playlist({
-    playlistId: `youtube-playlist:${input.id}`,
+    playlistId: `youtube-playlist:${id}`,
     playlistName: input.title,
-    playlistCoverpath: getBestThumbnail(input.thumbnail?.contents)?.url,
+    playlistCoverpath: formatThumbnailUrl(
+      getBestThumbnail(input.thumbnail?.contents)?.url,
+    ),
     playlistSongCount: parseInt(input.song_count ?? "0") || 0,
   });
 }

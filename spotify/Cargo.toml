@@ -19,6 +19,8 @@ tar = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 object = { version = "0.36", default-features = false, features = ["read_core", "elf"] }
 simple-dns = "0.9"
+hmac = "0.12"
+sha1 = "0.10"
 
 [patch.crates-io]
 reqwest = { git = "https://github.com/Ovenoboyo/reqwest_extism", branch = "0.12.x" }

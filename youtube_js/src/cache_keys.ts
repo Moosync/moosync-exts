@@ -30,6 +30,11 @@ export function userPlaylistsCacheKey(): string {
   return USER_PLAYLISTS_KEY;
 }
 
-export function recommendationsCacheKey(authStatus: string): string {
-  return `${RECOMMENDATIONS_PREFIX}${authStatus}`;
+export function recommendationsCacheKey(
+  authStatus: string,
+  historyKey?: string,
+): string {
+  return historyKey
+    ? `${RECOMMENDATIONS_PREFIX}${authStatus}:${historyKey}`
+    : `${RECOMMENDATIONS_PREFIX}${authStatus}`;
 }

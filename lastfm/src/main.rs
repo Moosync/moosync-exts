@@ -119,8 +119,6 @@ impl Accounts for LastFMExtension {
                 let client = self.client.lock().unwrap();
                 client.login()
             };
-            info!("opening url {}", res);
-            api::open_external_url(OpenExternalUrlRequest { url: res.clone() })?;
             Ok(PerformAccountLoginResponse {
                 url: res,
                 device_code: None,

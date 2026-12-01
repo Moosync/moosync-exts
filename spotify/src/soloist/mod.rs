@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -27,9 +27,15 @@ use moosync_edk::{
 
 mod client;
 mod downloader;
+mod parser;
+mod state;
 
 pub use client::{SoloistPosition, SoloistWsCommand, SoloistWsEvent, SoloistWsResponse};
 pub use downloader::{align_elf_16k_if_needed, extract_soloist_binary, get_soloist_download_url};
+pub use parser::{
+    DEFAULT_WS_PORT, is_bind_failure, is_error_line, next_candidate_port, parse_listening_port,
+};
+use state::{SoloistAction, SoloistPlaybackState};
 
 pub const SOLOIST_BIN_PATH: &str = "/cache/bin/soloist";
 pub const SOLOIST_ANDROID_X86_64_BIN_PATH: &str = "/cache/bin/soloist_android_x86_64";
@@ -38,9 +44,9 @@ pub const SOLOIST_GLIBC_DIR: &str = "/cache/glibc";
 pub const PW_ANDROID_SOCK_PATH: &str = "@moosync_pw_aaudio";
 pub const SOLOIST_DATA_DIR: &str = "/cache/soloist_data";
 pub const SOLOIST_CACHE_DIR: &str = "/cache/soloist_data/cache";
-pub const DEFAULT_WS_PORT: u16 = 9090;
 pub const SOLOIST_DEVICE_NAME: &str = "Moosync";
 pub const EXPIRATION_EXIT_CODE: i32 = 10;
+const MAX_RESTART_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoloistStatus {
@@ -52,36 +58,205 @@ pub enum SoloistStatus {
 
 #[derive(Clone)]
 struct SoloistConnectContext {
+    process_id: usize,
+    process: Arc<Mutex<Option<ChildProcess>>>,
     ws: Arc<Mutex<Option<WebSocketClient>>>,
     is_active: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    ws_ready: Arc<AtomicBool>,
+    bind_failed: Arc<AtomicBool>,
+    pending_uri: Arc<Mutex<Option<String>>>,
+    pending_play: Arc<AtomicBool>,
     status: Arc<Mutex<SoloistStatus>>,
     is_paired: Arc<Mutex<bool>>,
-    port: u16,
+    port: Arc<Mutex<u16>>,
+    restart_attempts: Arc<AtomicU32>,
+    last_api_key: Arc<Mutex<String>>,
+    last_is_premium: Arc<AtomicBool>,
+    aaudio_process: Arc<Mutex<Option<ChildProcess>>>,
+    last_error_line: Arc<Mutex<Option<String>>>,
+    playback_state: Arc<Mutex<SoloistPlaybackState>>,
 }
 
 impl SoloistConnectContext {
+    fn is_current_process(&self) -> bool {
+        let guard = self.process.lock().unwrap();
+        guard.as_ref().is_some_and(|p| p.id == self.process_id)
+    }
+
     fn on_output(&self, data: &[u8]) {
-        if self.connected.load(Ordering::SeqCst) {
+        if !self.is_current_process() {
             return;
         }
         let text = String::from_utf8_lossy(data);
-        if text.contains("websocket server listening on")
-            && connect_socket_once(&self.ws, &self.is_active, self.port).is_ok()
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_bind_failure(trimmed) {
+                warn!("[soloist] bind failure detected: {}", trimmed);
+                self.bind_failed.store(true, Ordering::SeqCst);
+                *self.last_error_line.lock().unwrap() = Some(trimmed.to_string());
+                // Drop any WebSocket that may have accidentally connected to another instance on this port
+                *self.ws.lock().unwrap() = None;
+                self.is_active.store(false, Ordering::SeqCst);
+                self.connected.store(false, Ordering::SeqCst);
+                continue;
+            }
+
+            if let Some(parsed_port) = parse_listening_port(trimmed) {
+                info!("[soloist] {}", trimmed);
+                *self.port.lock().unwrap() = parsed_port;
+
+                let current_port_connected = self.connected.load(Ordering::SeqCst);
+                if (!current_port_connected || self.ws.lock().unwrap().is_none())
+                    && connect_socket_once(
+                        &self.ws,
+                        &self.is_active,
+                        &self.playback_state,
+                        parsed_port,
+                    )
+                    .is_ok()
+                {
+                    self.ws_ready.store(true, Ordering::SeqCst);
+                    self.connected.store(true, Ordering::SeqCst);
+                    self.restart_attempts.store(0, Ordering::SeqCst);
+                    *self.is_paired.lock().unwrap() = true;
+                    let status = SoloistStatus::Connected("Paired and ready".into());
+                    *self.status.lock().unwrap() = status.clone();
+                    push_status_preference(&status);
+                    self.flush_pending_play();
+                } else if self.ws.lock().unwrap().is_some() {
+                    self.ws_ready.store(true, Ordering::SeqCst);
+                    self.flush_pending_play();
+                }
+                continue;
+            }
+
+            if is_error_line(trimmed) {
+                warn!("[soloist] {}", trimmed);
+                *self.last_error_line.lock().unwrap() = Some(trimmed.to_string());
+            } else {
+                info!("[soloist] {}", trimmed);
+            }
+        }
+    }
+
+    fn flush_pending_play(&self) {
+        if !self.pending_play.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if !self.is_active.load(Ordering::SeqCst) {
+            if send_ws_command(&self.ws, &SoloistWsCommand::new("activate")).is_ok() {
+                self.is_active.store(true, Ordering::SeqCst);
+            }
+        }
+        let uri = self.pending_uri.lock().unwrap().take();
+        self.playback_state.lock().unwrap().on_play(uri.as_deref());
+        if send_ws_command(
+            &self.ws,
+            &SoloistWsCommand {
+                uri: uri.as_deref(),
+                ..SoloistWsCommand::new("play")
+            },
+        )
+        .is_ok()
         {
-            self.connected.store(true, Ordering::SeqCst);
-            *self.is_paired.lock().unwrap() = true;
-            let status = SoloistStatus::Connected("Paired and ready".into());
-            *self.status.lock().unwrap() = status.clone();
-            push_status_preference(&status);
+            emit_player_event(player_event::Event::Play(true));
         }
     }
 
     fn on_exit(&self, code: i32) {
-        let status = SoloistStatus::Error(format!("Spotify Soloist exited (code: {})", code));
+        if !self.is_current_process() {
+            return;
+        }
+        *self.process.lock().unwrap() = None;
+        *self.ws.lock().unwrap() = None;
+        self.is_active.store(false, Ordering::SeqCst);
+        self.connected.store(false, Ordering::SeqCst);
+        self.ws_ready.store(false, Ordering::SeqCst);
+
+        if code == EXPIRATION_EXIT_CODE {
+            handle_expiration_cleanup();
+        }
+
+        let attempts = self.restart_attempts.fetch_add(1, Ordering::SeqCst);
+        let is_premium = self.last_is_premium.load(Ordering::SeqCst);
+        let api_key = self.last_api_key.lock().unwrap().clone();
+        if attempts < MAX_RESTART_ATTEMPTS && is_premium && !api_key.is_empty() {
+            let bind_failed = self.bind_failed.swap(false, Ordering::SeqCst);
+            if bind_failed || code != 0 {
+                let mut port_guard = self.port.lock().unwrap();
+                *port_guard = next_candidate_port(*port_guard);
+                warn!(
+                    "Soloist exited (code: {}); auto-restarting on port {} (attempt {}/{})",
+                    code,
+                    *port_guard,
+                    attempts + 1,
+                    MAX_RESTART_ATTEMPTS
+                );
+            }
+            let port = *self.port.lock().unwrap();
+            let state = SharedSoloistState {
+                process: Arc::clone(&self.process),
+                aaudio_process: Arc::clone(&self.aaudio_process),
+                ws: Arc::clone(&self.ws),
+                port: Arc::clone(&self.port),
+                is_paired: Arc::clone(&self.is_paired),
+                is_active: Arc::clone(&self.is_active),
+                ws_ready: Arc::clone(&self.ws_ready),
+                status: Arc::clone(&self.status),
+                pending_uri: Arc::clone(&self.pending_uri),
+                pending_play: Arc::clone(&self.pending_play),
+                restart_attempts: Arc::clone(&self.restart_attempts),
+                last_api_key: Arc::clone(&self.last_api_key),
+                last_is_premium: Arc::clone(&self.last_is_premium),
+                playback_state: Arc::clone(&self.playback_state),
+            };
+            if let Err(err) = spawn_soloist_daemon(&state, port, &api_key) {
+                let status = SoloistStatus::Error(format!(
+                    "Spotify Soloist exited (code: {}) and restart failed: {}",
+                    code, err
+                ));
+                *self.status.lock().unwrap() = status.clone();
+                push_status_preference(&status);
+            }
+            return;
+        }
+
+        let detail = self
+            .last_error_line
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|msg| format!(": {}", msg))
+            .unwrap_or_default();
+        let status = SoloistStatus::Error(format!(
+            "Spotify Soloist exited (code: {}){}",
+            code, detail
+        ));
         *self.status.lock().unwrap() = status.clone();
         push_status_preference(&status);
     }
+}
+
+#[derive(Clone)]
+struct SharedSoloistState {
+    process: Arc<Mutex<Option<ChildProcess>>>,
+    aaudio_process: Arc<Mutex<Option<ChildProcess>>>,
+    ws: Arc<Mutex<Option<WebSocketClient>>>,
+    port: Arc<Mutex<u16>>,
+    is_paired: Arc<Mutex<bool>>,
+    is_active: Arc<AtomicBool>,
+    ws_ready: Arc<AtomicBool>,
+    status: Arc<Mutex<SoloistStatus>>,
+    pending_uri: Arc<Mutex<Option<String>>>,
+    pending_play: Arc<AtomicBool>,
+    restart_attempts: Arc<AtomicU32>,
+    last_api_key: Arc<Mutex<String>>,
+    last_is_premium: Arc<AtomicBool>,
+    playback_state: Arc<Mutex<SoloistPlaybackState>>,
 }
 
 fn build_status_preference_item(status: &SoloistStatus) -> PreferenceItem {
@@ -117,14 +292,21 @@ fn push_status_preference(status: &SoloistStatus) {
 
 pub struct SoloistPlayer {
     pairing_process: Mutex<Option<ChildProcess>>,
-    process: Mutex<Option<ChildProcess>>,
-    aaudio_process: Mutex<Option<ChildProcess>>,
+    process: Arc<Mutex<Option<ChildProcess>>>,
+    aaudio_process: Arc<Mutex<Option<ChildProcess>>>,
     ws: Arc<Mutex<Option<WebSocketClient>>>,
-    port: Mutex<u16>,
+    port: Arc<Mutex<u16>>,
     is_paired: Arc<Mutex<bool>>,
     is_active: Arc<AtomicBool>,
+    ws_ready: Arc<AtomicBool>,
+    gapless_enabled: AtomicBool,
     status: Arc<Mutex<SoloistStatus>>,
-    pending_uri: Mutex<Option<String>>,
+    pending_uri: Arc<Mutex<Option<String>>>,
+    pending_play: Arc<AtomicBool>,
+    restart_attempts: Arc<AtomicU32>,
+    last_api_key: Arc<Mutex<String>>,
+    last_is_premium: Arc<AtomicBool>,
+    playback_state: Arc<Mutex<SoloistPlaybackState>>,
 }
 
 impl SoloistPlayer {
@@ -137,14 +319,40 @@ impl SoloistPlayer {
         };
         Self {
             pairing_process: Mutex::new(None),
-            process: Mutex::new(None),
-            aaudio_process: Mutex::new(None),
+            process: Arc::new(Mutex::new(None)),
+            aaudio_process: Arc::new(Mutex::new(None)),
             ws: Arc::new(Mutex::new(None)),
-            port: Mutex::new(DEFAULT_WS_PORT),
+            port: Arc::new(Mutex::new(DEFAULT_WS_PORT)),
             is_paired: Arc::new(Mutex::new(is_paired)),
             is_active: Arc::new(AtomicBool::new(false)),
+            ws_ready: Arc::new(AtomicBool::new(false)),
+            gapless_enabled: AtomicBool::new(true),
             status: Arc::new(Mutex::new(initial_status)),
-            pending_uri: Mutex::new(None),
+            pending_uri: Arc::new(Mutex::new(None)),
+            pending_play: Arc::new(AtomicBool::new(false)),
+            restart_attempts: Arc::new(AtomicU32::new(0)),
+            last_api_key: Arc::new(Mutex::new(String::new())),
+            last_is_premium: Arc::new(AtomicBool::new(false)),
+            playback_state: Arc::new(Mutex::new(SoloistPlaybackState::new())),
+        }
+    }
+
+    fn shared_state(&self) -> SharedSoloistState {
+        SharedSoloistState {
+            process: Arc::clone(&self.process),
+            aaudio_process: Arc::clone(&self.aaudio_process),
+            ws: Arc::clone(&self.ws),
+            port: Arc::clone(&self.port),
+            is_paired: Arc::clone(&self.is_paired),
+            is_active: Arc::clone(&self.is_active),
+            ws_ready: Arc::clone(&self.ws_ready),
+            status: Arc::clone(&self.status),
+            pending_uri: Arc::clone(&self.pending_uri),
+            pending_play: Arc::clone(&self.pending_play),
+            restart_attempts: Arc::clone(&self.restart_attempts),
+            last_api_key: Arc::clone(&self.last_api_key),
+            last_is_premium: Arc::clone(&self.last_is_premium),
+            playback_state: Arc::clone(&self.playback_state),
         }
     }
 
@@ -385,22 +593,6 @@ impl SoloistPlayer {
         Ok(())
     }
 
-    fn ensure_aaudio_sink_started(&self) -> MoosyncResult<()> {
-        let mut sink_guard = self.aaudio_process.lock().unwrap();
-        if let Some(proc) = sink_guard.as_ref() {
-            if proc.get_status().map(|(running, _)| running).unwrap_or(false) {
-                return Ok(());
-            }
-            *sink_guard = None;
-        }
-        let args = ["--socket", PW_ANDROID_SOCK_PATH];
-        let env = HashMap::new();
-        info!("Spawning AAudio sink for Spotify Soloist");
-        let child = spawn_process(AAUDIO_SINK_BIN_PATH, &args, &env)?;
-        *sink_guard = Some(child);
-        Ok(())
-    }
-
     fn build_soloist_env(api_key: Option<&str>) -> MoosyncResult<HashMap<String, String>> {
         let mut env = HashMap::new();
         if let Some(key) = api_key {
@@ -604,99 +796,77 @@ impl SoloistPlayer {
             ));
         }
 
+        self.last_is_premium.store(is_premium, Ordering::SeqCst);
+        *self.last_api_key.lock().unwrap() = api_key.to_string();
+
         self.ensure_binary_downloaded(is_premium)?;
 
-        let mut proc_guard = self.process.lock().unwrap();
-        if let Some(proc) = proc_guard.as_ref() {
-            let (running, exit_code) = proc.get_status().unwrap_or((false, None));
-            if running {
-                return Ok(());
-            }
-            if let Some(code) = exit_code {
-                if code == EXPIRATION_EXIT_CODE {
-                    handle_expiration_cleanup();
-                    return Err(MoosyncError::String(
-                        "Spotify Soloist build expired (exit code 10). Deleted old binary; please restart.".into(),
-                    ));
+        // Stop any lingering pairing process before starting the playback daemon
+        if let Some(pairing_proc) = self.pairing_process.lock().unwrap().take() {
+            let _ = pairing_proc.kill();
+        }
+
+        let existing_running = {
+            let mut proc_guard = self.process.lock().unwrap();
+            if let Some(proc) = proc_guard.as_ref() {
+                let (running, exit_code) = proc.get_status().unwrap_or((false, None));
+                if running {
+                    true
+                } else {
+                    *proc_guard = None;
+                    *self.ws.lock().unwrap() = None;
+                    self.is_active.store(false, Ordering::SeqCst);
+                    self.ws_ready.store(false, Ordering::SeqCst);
+                    if exit_code == Some(EXPIRATION_EXIT_CODE) {
+                        handle_expiration_cleanup();
+                        drop(proc_guard);
+                        self.ensure_binary_downloaded(is_premium)?;
+                    }
+                    false
                 }
+            } else {
+                false
             }
-        }
-
-        let port = self.get_port();
-        fs::create_dir_all(SOLOIST_DATA_DIR).map_err(|e| {
-            MoosyncError::String(format!("Failed to create soloist data dir: {}", e))
-        })?;
-
-        let is_android = get_platform()
-            .map(|p| p.os == "android")
-            .unwrap_or(false);
-        let ws_arg = format!("127.0.0.1:{}", port);
-        let args = vec![
-            "--device-name",
-            SOLOIST_DEVICE_NAME,
-            "--ws",
-            &ws_arg,
-            "--data-dir",
-            SOLOIST_DATA_DIR,
-            "--cache-dir",
-            SOLOIST_CACHE_DIR,
-            "--api-key",
-            api_key,
-        ];
-
-        if is_android {
-            self.ensure_aaudio_sink_started()?;
-        }
-
-        let env = Self::build_soloist_env(Some(api_key))?;
-
-        info!("Spawning Spotify Soloist on ws port {}", port);
-        let child = spawn_process(Self::soloist_bin_path(), &args, &env)?;
-
-        let (running, exit_code) = child.get_status().unwrap_or((true, None));
-        if !running {
-            if exit_code == Some(EXPIRATION_EXIT_CODE) {
-                handle_expiration_cleanup();
-                return Err(MoosyncError::String(
-                    "Spotify Soloist build expired (exit code 10).".into(),
-                ));
-            }
-            let err_msg = format!(
-                "Spotify Soloist exited immediately (exit code: {:?})",
-                exit_code
-            );
-            self.set_status(SoloistStatus::Error(err_msg.clone()));
-            return Err(MoosyncError::String(err_msg));
-        }
-
-        let ctx = SoloistConnectContext {
-            ws: Arc::clone(&self.ws),
-            is_active: Arc::clone(&self.is_active),
-            connected: Arc::new(AtomicBool::new(false)),
-            status: Arc::clone(&self.status),
-            is_paired: Arc::clone(&self.is_paired),
-            port,
         };
 
-        let stderr_ctx = ctx.clone();
-        child.on_stderr(move |data| stderr_ctx.on_output(data));
-
-        let stdout_ctx = ctx.clone();
-        child.on_stdout(move |data| stdout_ctx.on_output(data));
-
-        let exit_ctx = ctx.clone();
-        child.on_exit(move |code| exit_ctx.on_exit(code));
-
-        if connect_socket_once(&self.ws, &self.is_active, port).is_ok() {
-            ctx.connected.store(true, Ordering::SeqCst);
-            let mut paired = self.is_paired.lock().unwrap();
-            *paired = true;
-            self.set_status(SoloistStatus::Connected("Paired and ready".into()));
-        } else {
-            self.set_status(SoloistStatus::Connected("Waiting for Soloist...".into()));
+        if existing_running {
+            if self.ws.lock().unwrap().is_some() {
+                return Ok(());
+            }
+            if self.ws_ready.load(Ordering::SeqCst) {
+                let port = self.get_port();
+                if connect_socket_once(
+                    &self.ws,
+                    &self.is_active,
+                    &self.playback_state,
+                    port,
+                )
+                .is_ok()
+                {
+                    self.restart_attempts.store(0, Ordering::SeqCst);
+                    self.set_status(SoloistStatus::Connected("Paired and ready".into()));
+                    if self.pending_play.swap(false, Ordering::SeqCst) {
+                        let _ = self.play();
+                    }
+                }
+            }
+            return Ok(());
         }
-        *proc_guard = Some(child);
-        Ok(())
+
+        self.restart_attempts.store(0, Ordering::SeqCst);
+        let port = self.get_port();
+        spawn_soloist_daemon(&self.shared_state(), port, api_key)
+    }
+
+    fn recover_soloist(&self) -> MoosyncResult<()> {
+        let is_premium = self.last_is_premium.load(Ordering::SeqCst);
+        let api_key = self.last_api_key.lock().unwrap().clone();
+        if !is_premium || api_key.is_empty() {
+            return Err(MoosyncError::String(
+                "Soloist WebSocket not connected".into(),
+            ));
+        }
+        self.start_soloist(is_premium, &api_key)
     }
 
     pub fn connect_and_validate_socket(
@@ -704,12 +874,13 @@ impl SoloistPlayer {
         port: u16,
         _child: Option<&ChildProcess>,
     ) -> MoosyncResult<()> {
-        connect_socket_once(&self.ws, &self.is_active, port)
+        connect_socket_once(&self.ws, &self.is_active, &self.playback_state, port)
     }
 
     pub fn load_track(&self, src: &str, song: Option<&Song>) -> MoosyncResult<()> {
         let uri = resolve_spotify_uri(src, song);
         *self.pending_uri.lock().unwrap() = Some(uri);
+        self.playback_state.lock().unwrap().on_load_track();
 
         let _ = notify_player_event(NotifyPlayerEventRequest {
             event: Some(PlayerEvent {
@@ -720,13 +891,51 @@ impl SoloistPlayer {
         Ok(())
     }
 
+    pub fn set_audio_config(&self, gapless_enabled: bool) {
+        self.gapless_enabled.store(gapless_enabled, Ordering::SeqCst);
+    }
+
+    pub fn queue_next_track(&self, src: &str, song: Option<&Song>) -> MoosyncResult<bool> {
+        if !self.gapless_enabled.load(Ordering::SeqCst) || !self.is_active.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let uri = resolve_spotify_uri(src, song);
+        self.send_command(&SoloistWsCommand {
+            uri: Some(&uri),
+            ..SoloistWsCommand::new("add_to_queue")
+        })?;
+        self.playback_state.lock().unwrap().on_queue_next(&uri);
+        Ok(true)
+    }
+
     pub fn play(&self) -> MoosyncResult<()> {
+        if !self.is_own_process_running() {
+            *self.ws.lock().unwrap() = None;
+            self.is_active.store(false, Ordering::SeqCst);
+            self.recover_soloist()?;
+        }
+
+        if self.ws.lock().unwrap().is_none() {
+            if self.is_own_process_running() {
+                self.pending_play.store(true, Ordering::SeqCst);
+                if self.ws.lock().unwrap().is_none() {
+                    return Ok(());
+                }
+                self.pending_play.store(false, Ordering::SeqCst);
+            } else {
+                return Err(MoosyncError::String(
+                    "Soloist WebSocket not connected".into(),
+                ));
+            }
+        }
+
         if !self.is_active.load(Ordering::SeqCst) {
             self.send_command(&SoloistWsCommand::new("activate"))?;
             self.is_active.store(true, Ordering::SeqCst);
         }
 
         let uri = self.pending_uri.lock().unwrap().take();
+        self.playback_state.lock().unwrap().on_play(uri.as_deref());
         self.send_command(&SoloistWsCommand {
             uri: uri.as_deref(),
             ..SoloistWsCommand::new("play")
@@ -750,7 +959,9 @@ impl SoloistPlayer {
     }
 
     pub fn stop(&self) -> MoosyncResult<()> {
+        self.pending_play.store(false, Ordering::SeqCst);
         *self.pending_uri.lock().unwrap() = None;
+        self.playback_state.lock().unwrap().on_stop();
         self.send_command(&SoloistWsCommand::new("pause"))?;
 
         let _ = notify_player_event(NotifyPlayerEventRequest {
@@ -767,6 +978,7 @@ impl SoloistPlayer {
             .map(|d| (d.seconds as u64 * 1000) + (d.nanos as u64 / 1_000_000))
             .unwrap_or(0);
 
+        self.playback_state.lock().unwrap().on_seek(ms);
         self.send_command(&SoloistWsCommand {
             position_ms: Some(ms),
             ..SoloistWsCommand::new("seek")
@@ -791,18 +1003,194 @@ impl SoloistPlayer {
         Ok(())
     }
 
-    fn send_command(&self, cmd: &SoloistWsCommand) -> MoosyncResult<()> {
-        let ws_guard = self.ws.lock().unwrap();
-        let client = ws_guard
+    fn is_own_process_running(&self) -> bool {
+        let guard = self.process.lock().unwrap();
+        guard
             .as_ref()
-            .ok_or_else(|| MoosyncError::String("Soloist WebSocket not connected".into()))?;
-
-        let payload = serde_json::to_string(cmd)
-            .map_err(|e| MoosyncError::String(format!("Serialization error: {}", e)))?;
-
-        client.send_text(payload)?;
-        Ok(())
+            .is_some_and(|p| p.get_status().map(|(r, _)| r).unwrap_or(false))
     }
+
+    fn send_command(&self, cmd: &SoloistWsCommand) -> MoosyncResult<()> {
+        if !self.is_own_process_running() {
+            *self.ws.lock().unwrap() = None;
+            self.is_active.store(false, Ordering::SeqCst);
+            self.recover_soloist()?;
+        }
+
+        match send_ws_command(&self.ws, cmd) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                *self.ws.lock().unwrap() = None;
+                self.is_active.store(false, Ordering::SeqCst);
+                if self.recover_soloist().is_ok() && self.ws.lock().unwrap().is_some() {
+                    send_ws_command(&self.ws, cmd)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+fn send_ws_command(
+    ws: &Arc<Mutex<Option<WebSocketClient>>>,
+    cmd: &SoloistWsCommand,
+) -> MoosyncResult<()> {
+    let ws_guard = ws.lock().unwrap();
+    let client = ws_guard
+        .as_ref()
+        .ok_or_else(|| MoosyncError::String("Soloist WebSocket not connected".into()))?;
+
+    let payload = serde_json::to_string(cmd)
+        .map_err(|e| MoosyncError::String(format!("Serialization error: {}", e)))?;
+
+    client.send_text(payload)?;
+    Ok(())
+}
+
+fn ensure_aaudio_sink_started_for(
+    aaudio_process: &Arc<Mutex<Option<ChildProcess>>>,
+) -> MoosyncResult<()> {
+    let mut sink_guard = aaudio_process.lock().unwrap();
+    if let Some(proc) = sink_guard.as_ref() {
+        if proc.get_status().map(|(running, _)| running).unwrap_or(false) {
+            return Ok(());
+        }
+        *sink_guard = None;
+    }
+    let args = ["--socket", PW_ANDROID_SOCK_PATH];
+    let env = HashMap::new();
+    info!("Spawning AAudio sink for Spotify Soloist");
+    let child = spawn_process(AAUDIO_SINK_BIN_PATH, &args, &env)?;
+    let sink_slot = Arc::clone(aaudio_process);
+    let child_id = child.id;
+    child.on_stderr(|data| {
+        let text = String::from_utf8_lossy(data);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                warn!("[aaudio_sink] {}", trimmed);
+            }
+        }
+    });
+    child.on_exit(move |code| {
+        warn!("AAudio sink exited with code {}", code);
+        let mut guard = sink_slot.lock().unwrap();
+        if guard.as_ref().is_some_and(|p| p.id == child_id) {
+            *guard = None;
+        }
+    });
+    *sink_guard = Some(child);
+    Ok(())
+}
+
+fn spawn_soloist_daemon(
+    state: &SharedSoloistState,
+    port: u16,
+    api_key: &str,
+) -> MoosyncResult<()> {
+    fs::create_dir_all(SOLOIST_DATA_DIR).map_err(|e| {
+        MoosyncError::String(format!("Failed to create soloist data dir: {}", e))
+    })?;
+
+    let is_android = get_platform()
+        .map(|p| p.os == "android")
+        .unwrap_or(false);
+    let ws_arg = format!("127.0.0.1:{}", port);
+    let args = vec![
+        "--device-name",
+        SOLOIST_DEVICE_NAME,
+        "--ws",
+        &ws_arg,
+        "--data-dir",
+        SOLOIST_DATA_DIR,
+        "--cache-dir",
+        SOLOIST_CACHE_DIR,
+        "--api-key",
+        api_key,
+    ];
+
+    if is_android {
+        ensure_aaudio_sink_started_for(&state.aaudio_process)?;
+    }
+
+    let env = SoloistPlayer::build_soloist_env(Some(api_key))?;
+
+    info!("Spawning Spotify Soloist on ws port {}", port);
+    let child = spawn_process(SoloistPlayer::soloist_bin_path(), &args, &env)?;
+
+    let (running, exit_code) = child.get_status().unwrap_or((true, None));
+    if !running {
+        if exit_code == Some(EXPIRATION_EXIT_CODE) {
+            handle_expiration_cleanup();
+            return Err(MoosyncError::String(
+                "Spotify Soloist build expired (exit code 10).".into(),
+            ));
+        }
+        let err_msg = format!(
+            "Spotify Soloist exited immediately (exit code: {:?})",
+            exit_code
+        );
+        let status = SoloistStatus::Error(err_msg.clone());
+        *state.status.lock().unwrap() = status.clone();
+        push_status_preference(&status);
+        return Err(MoosyncError::String(err_msg));
+    }
+
+    let child_id = child.id;
+    let ctx = SoloistConnectContext {
+        process_id: child_id,
+        process: Arc::clone(&state.process),
+        ws: Arc::clone(&state.ws),
+        is_active: Arc::clone(&state.is_active),
+        connected: Arc::new(AtomicBool::new(false)),
+        ws_ready: Arc::clone(&state.ws_ready),
+        bind_failed: Arc::new(AtomicBool::new(false)),
+        pending_uri: Arc::clone(&state.pending_uri),
+        pending_play: Arc::clone(&state.pending_play),
+        status: Arc::clone(&state.status),
+        is_paired: Arc::clone(&state.is_paired),
+        port: Arc::clone(&state.port),
+        restart_attempts: Arc::clone(&state.restart_attempts),
+        last_api_key: Arc::clone(&state.last_api_key),
+        last_is_premium: Arc::clone(&state.last_is_premium),
+        aaudio_process: Arc::clone(&state.aaudio_process),
+        last_error_line: Arc::new(Mutex::new(None)),
+        playback_state: Arc::clone(&state.playback_state),
+    };
+
+    let stderr_ctx = ctx.clone();
+    child.on_stderr(move |data| stderr_ctx.on_output(data));
+
+    let stdout_ctx = ctx.clone();
+    child.on_stdout(move |data| stdout_ctx.on_output(data));
+
+    let exit_ctx = ctx.clone();
+    child.on_exit(move |code| exit_ctx.on_exit(code));
+
+    *state.process.lock().unwrap() = Some(child);
+    state.ws_ready.store(false, Ordering::SeqCst);
+
+    if connect_socket_once(
+        &state.ws,
+        &state.is_active,
+        &state.playback_state,
+        port,
+    )
+    .is_ok()
+    {
+        ctx.connected.store(true, Ordering::SeqCst);
+        *state.is_paired.lock().unwrap() = true;
+        let status = SoloistStatus::Connected("Paired and ready".into());
+        *state.status.lock().unwrap() = status.clone();
+        push_status_preference(&status);
+    } else {
+        let status = SoloistStatus::Connected("Waiting for Soloist...".into());
+        *state.status.lock().unwrap() = status.clone();
+        push_status_preference(&status);
+    }
+
+    Ok(())
 }
 
 pub fn resolve_spotify_uri(src: &str, song: Option<&Song>) -> String {
@@ -830,46 +1218,32 @@ fn emit_player_event(event: player_event::Event) {
     });
 }
 
-fn emit_position_update(pos: &SoloistPosition) {
-    emit_player_event(player_event::Event::TimeUpdate(duration_to_proto(
-        Duration::from_millis(pos.position_ms),
-    )));
-}
-
-fn is_valid_device_name(device_name: Option<&str>) -> bool {
-    match device_name {
-        Some(name) if name != SOLOIST_DEVICE_NAME => {
-            warn!(
-                "Soloist WebSocket device mismatch: expected '{}', got '{}'",
-                SOLOIST_DEVICE_NAME, name
-            );
-            false
+fn execute_soloist_actions(
+    actions: Vec<SoloistAction>,
+    client: &WebSocketClient,
+    status_cmd: &str,
+    pause_cmd: &str,
+) {
+    for action in actions {
+        match action {
+            SoloistAction::SendGetState => {
+                let _ = client.send_text(status_cmd);
+            }
+            SoloistAction::SendPause => {
+                let _ = client.send_text(pause_cmd);
+            }
+            SoloistAction::EmitPlay => emit_player_event(player_event::Event::Play(true)),
+            SoloistAction::EmitPause => emit_player_event(player_event::Event::Pause(true)),
+            SoloistAction::EmitLoading => {
+                emit_player_event(player_event::Event::Loading(LoadingEvent {}))
+            }
+            SoloistAction::EmitEnded => emit_player_event(player_event::Event::Ended(true)),
+            SoloistAction::EmitTimeUpdate(ms) => {
+                emit_player_event(player_event::Event::TimeUpdate(duration_to_proto(
+                    Duration::from_millis(ms),
+                )));
+            }
         }
-        _ => true,
-    }
-}
-
-fn apply_active_state(active: Option<bool>, is_active: &Arc<AtomicBool>) -> bool {
-    match active {
-        Some(false) => {
-            is_active.store(false, Ordering::SeqCst);
-            emit_player_event(player_event::Event::Pause(true));
-            false
-        }
-        Some(true) => {
-            is_active.store(true, Ordering::SeqCst);
-            true
-        }
-        None => is_active.load(Ordering::SeqCst),
-    }
-}
-
-fn apply_playback_status(status: Option<&str>, is_active: bool) {
-    match status {
-        Some("paused") => emit_player_event(player_event::Event::Pause(true)),
-        Some("buffering") => emit_player_event(player_event::Event::Loading(LoadingEvent {})),
-        Some("playing") if is_active => emit_player_event(player_event::Event::Play(true)),
-        _ => {}
     }
 }
 
@@ -877,104 +1251,26 @@ fn handle_ws_message(
     text: &str,
     client: &WebSocketClient,
     status_cmd: &str,
+    pause_cmd: &str,
     is_active: &Arc<AtomicBool>,
+    playback_state: &Arc<Mutex<SoloistPlaybackState>>,
 ) {
     let Ok(resp) = serde_json::from_str::<SoloistWsResponse>(text) else {
         return;
     };
 
-    match resp {
-        SoloistWsResponse::Event(SoloistWsEvent::AuthState {
-            logged_in,
-            device_name,
-            is_active: active,
-        }) => {
-            if !is_valid_device_name(device_name.as_deref()) {
-                return;
-            }
-            if !logged_in {
-                let _ = client.send_text(status_cmd);
-                return;
-            }
-            apply_active_state(active, is_active);
-        }
-        SoloistWsResponse::Event(SoloistWsEvent::PlaybackState {
-            device_name,
-            is_active: active,
-            logged_in,
-            status,
-            position,
-            ..
-        }) => {
-            if !is_valid_device_name(device_name.as_deref()) {
-                return;
-            }
-            if logged_in == Some(false) {
-                let _ = client.send_text(status_cmd);
-                return;
-            }
-            let currently_active = apply_active_state(active, is_active);
-            apply_playback_status(status.as_deref(), currently_active);
-            if let Some(pos) = position.as_ref() {
-                emit_position_update(pos);
-            }
-        }
-        SoloistWsResponse::Event(SoloistWsEvent::PlaybackChanged {
-            status,
-            is_active: active,
-            position,
-            ..
-        }) => {
-            let currently_active = apply_active_state(active, is_active);
-            apply_playback_status(status.as_deref(), currently_active);
-            if let Some(pos) = position.as_ref() {
-                emit_position_update(pos);
-            }
-        }
-        SoloistWsResponse::Event(SoloistWsEvent::DeviceChanged {
-            device_name,
-            is_active: active,
-        }) => {
-            if !is_valid_device_name(device_name.as_deref()) {
-                return;
-            }
-            apply_active_state(active, is_active);
-        }
-        SoloistWsResponse::Event(SoloistWsEvent::PositionSync { position }) => {
-            emit_position_update(&position);
-        }
-        SoloistWsResponse::Event(SoloistWsEvent::TrackChanged { position, .. }) => {
-            if let Some(pos) = position.as_ref() {
-                emit_position_update(pos);
-            }
-        }
-        SoloistWsResponse::Event(
-            SoloistWsEvent::ContextChanged { .. }
-            | SoloistWsEvent::OptionsChanged { .. }
-            | SoloistWsEvent::QueueChanged {}
-            | SoloistWsEvent::VolumeChanged { .. }
-            | SoloistWsEvent::Unknown,
-        ) => {}
-        SoloistWsResponse::Snapshot(snap) => {
-            if !is_valid_device_name(snap.device_name.as_deref()) {
-                return;
-            }
-            if snap.logged_in == Some(false) {
-                let _ = client.send_text(status_cmd);
-                return;
-            }
-            let currently_active = apply_active_state(snap.is_active, is_active);
-            apply_playback_status(snap.status.as_deref(), currently_active);
-            if let Some(pos) = snap.position.as_ref() {
-                emit_position_update(pos);
-            }
-        }
-    }
+    let actions = playback_state.lock().unwrap().handle_response(
+        resp,
+        is_active,
+        SOLOIST_DEVICE_NAME,
+    );
+    execute_soloist_actions(actions, client, status_cmd, pause_cmd);
 }
 
 fn connect_socket_once(
     ws_slot: &Arc<Mutex<Option<WebSocketClient>>>,
     is_active: &Arc<AtomicBool>,
+    playback_state: &Arc<Mutex<SoloistPlaybackState>>,
     port: u16,
 ) -> MoosyncResult<()> {
     let ws_url = format!("ws://127.0.0.1:{}", port);
@@ -982,11 +1278,15 @@ fn connect_socket_once(
 
     let status_cmd = serde_json::to_string(&SoloistWsCommand::new("get_state"))
         .map_err(|e| MoosyncError::String(e.to_string()))?;
+    let pause_cmd = serde_json::to_string(&SoloistWsCommand::new("pause"))
+        .map_err(|e| MoosyncError::String(e.to_string()))?;
 
     let client = WebSocketClient::connect(&ws_url)?;
     let status_cmd_clone = status_cmd.clone();
+    let pause_cmd_clone = pause_cmd;
     let client_for_msg = client.clone();
     let is_active_for_msg = Arc::clone(is_active);
+    let playback_state_for_msg = Arc::clone(playback_state);
     client.on_message(move |msg| {
         if let WebSocketMessage::Text(text) = msg {
             info!("Received msg from Soloist WebSocket: {}", text);
@@ -994,12 +1294,18 @@ fn connect_socket_once(
                 &text,
                 &client_for_msg,
                 &status_cmd_clone,
+                &pause_cmd_clone,
                 &is_active_for_msg,
+                &playback_state_for_msg,
             );
         }
     });
-    client.on_close(|event| {
+    let ws_slot_for_close = Arc::clone(ws_slot);
+    let is_active_for_close = Arc::clone(is_active);
+    client.on_close(move |event| {
         warn!("Soloist WebSocket closed: {:?}", event);
+        *ws_slot_for_close.lock().unwrap() = None;
+        is_active_for_close.store(false, Ordering::SeqCst);
     });
     client.send_text(&status_cmd)?;
 

@@ -39,3 +39,7 @@ pub fn artist_songs(id: &str, page_token: Option<&str>) -> String {
 pub fn recommendations() -> String {
     RECOMMENDATIONS_KEY.to_string()
 }
+
+pub fn recommendations_for_history(history_key: &str) -> String {
+    format!("{RECOMMENDATIONS_KEY}:{history_key}")
+}

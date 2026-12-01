@@ -1,5 +1,5 @@
 {
-  "checksum": "ef422a30d97ede64e7e95c49ddb5be73cd8e750e421bdc42540676403774cbf6",
+  "checksum": "281e304d247928daa823281775cfabe4a88cbf380bc20150d5221ab45eaa2c8f",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -65,6 +65,13 @@
     "cfg(all(target_os = \"uefi\", getrandom_backend = \"efi_rng\"))": [],
     "cfg(any())": [],
     "cfg(any(all(target_arch = \"arm\", target_pointer_width = \"32\"), target_arch = \"mips\", target_arch = \"powerpc\"))": [],
+    "cfg(any(target_arch = \"aarch64\", target_arch = \"x86\", target_arch = \"x86_64\"))": [
+      "aarch64-apple-darwin",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc",
+      "x86_64-unknown-linux-gnu",
+      "x86_64-unknown-nixos-gnu"
+    ],
     "cfg(any(target_arch = \"aarch64\", target_arch = \"x86_64\", target_arch = \"x86\"))": [
       "aarch64-apple-darwin",
       "aarch64-unknown-linux-gnu",
@@ -1426,7 +1433,9 @@
           "block-buffer",
           "core-api",
           "default",
-          "std"
+          "mac",
+          "std",
+          "subtle"
         ],
         "deps": [
           {
@@ -1436,6 +1445,10 @@
           {
             "id": "crypto-common 0.1.7",
             "target": "crypto_common"
+          },
+          {
+            "id": "subtle 2.6.1",
+            "target": "subtle"
           }
         ],
         "edition": "2018"
@@ -3166,6 +3179,41 @@
         }
       ],
       "version": "0.5.0"
+    },
+    "hmac 0.12.1": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "digest 0.10.7",
+            "target": "digest"
+          }
+        ],
+        "edition": "2018"
+      },
+      "library_target_name": "hmac",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "hmac",
+      "package_url": "https://github.com/RustCrypto/MACs",
+      "repository": {
+        "Http": {
+          "sha256": "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e",
+          "url": "https://static.crates.io/crates/hmac/0.12.1/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "hmac",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.12.1"
     },
     "http 1.4.0": {
       "common_attrs": {
@@ -8560,6 +8608,59 @@
       ],
       "version": "0.7.1"
     },
+    "sha1 0.10.7": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "deps": {
+          "common": [
+            {
+              "id": "cfg-if 1.0.4",
+              "target": "cfg_if"
+            },
+            {
+              "id": "digest 0.10.7",
+              "target": "digest"
+            }
+          ],
+          "selects": {
+            "cfg(any(target_arch = \"aarch64\", target_arch = \"x86\", target_arch = \"x86_64\"))": [
+              {
+                "id": "cpufeatures 0.2.17",
+                "target": "cpufeatures"
+              }
+            ]
+          }
+        },
+        "edition": "2018"
+      },
+      "library_target_name": "sha1",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "sha1",
+      "package_url": "https://github.com/RustCrypto/hashes",
+      "repository": {
+        "Http": {
+          "sha256": "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8",
+          "url": "https://static.crates.io/crates/sha1/0.10.7/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "sha1",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.10.7"
+    },
     "sha2 0.10.9": {
       "common_attrs": {
         "crate_features": [
@@ -8858,6 +8959,10 @@
             "target": "futures"
           },
           {
+            "id": "hmac 0.12.1",
+            "target": "hmac"
+          },
+          {
             "id": "oauth2 5.0.0",
             "target": "oauth2"
           },
@@ -8884,6 +8989,10 @@
           {
             "id": "serde_json 1.0.148",
             "target": "serde_json"
+          },
+          {
+            "id": "sha1 0.10.7",
+            "target": "sha1"
           },
           {
             "id": "simple-dns 0.9.3",
@@ -13310,6 +13419,7 @@
     "chrono 0.4.42",
     "flate2 1.1.11",
     "futures 0.3.31",
+    "hmac 0.12.1",
     "oauth2 5.0.0",
     "object 0.36.7",
     "regex 1.12.2",
@@ -13317,6 +13427,7 @@
     "rspotify 0.15.3",
     "serde 1.0.228",
     "serde_json 1.0.148",
+    "sha1 0.10.7",
     "simple-dns 0.9.3",
     "tar 0.4.46",
     "url 2.5.7",

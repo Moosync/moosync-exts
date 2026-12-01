@@ -1,7 +1,7 @@
 load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "rust_extension")
 load("@extensions_sdk//moounit:defs.bzl", "moounit_test")
 load("@rules_python//python:defs.bzl", "py_binary")
-load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -106,6 +106,7 @@ rust_extension(
         PROVIDER_SCOPES.PLAYER_PROVIDER,
         PROVIDER_SCOPES.PLAYER_DATA_EVENTS,
         PROVIDER_SCOPES.PLAYER_UI_EVENTS,
+        PROVIDER_SCOPES.ANALYTICS,
     ],
     display_name = "Spotify",
     edition = "2024",
@@ -115,6 +116,7 @@ rust_extension(
         "@spotify_crates//:chrono",
         "@spotify_crates//:flate2",
         "@spotify_crates//:futures",
+        "@spotify_crates//:hmac",
         "@spotify_crates//:oauth2",
         "@spotify_crates//:object",
         "@spotify_crates//:regex",
@@ -122,6 +124,7 @@ rust_extension(
         "@spotify_crates//:rspotify",
         "@spotify_crates//:serde",
         "@spotify_crates//:serde_json",
+        "@spotify_crates//:sha1",
         "@spotify_crates//:tar",
         "@spotify_crates//:url",
         "@spotify_crates//:zip",
@@ -151,4 +154,63 @@ rust_test(
     deps = [
         "@spotify_crates//:object",
     ],
+)
+
+rust_library(
+    name = "soloist_parser",
+    srcs = ["src/soloist/parser.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "soloist_parser_test",
+    srcs = ["tests/soloist_parser_test.rs"],
+    edition = "2024",
+    deps = [":soloist_parser"],
+)
+
+rust_test(
+    name = "soloist_state_test",
+    srcs = [
+        "src/soloist/client.rs",
+        "src/soloist/state.rs",
+        "tests/soloist_state_test.rs",
+    ],
+    crate_root = "tests/soloist_state_test.rs",
+    edition = "2024",
+    deps = [
+        "@spotify_crates//:serde",
+        "@spotify_crates//:serde_json",
+    ],
+)
+
+rust_library(
+    name = "recommendations_helper",
+    srcs = ["src/recommendations_helper.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "recommendations_helper_test",
+    srcs = ["tests/recommendations_helper_test.rs"],
+    edition = "2024",
+    deps = [":recommendations_helper"],
+)
+
+rust_library(
+    name = "spotapi_helpers",
+    srcs = ["src/spotapi_helpers.rs"],
+    edition = "2024",
+    deps = [
+        "@spotify_crates//:hmac",
+        "@spotify_crates//:regex",
+        "@spotify_crates//:sha1",
+    ],
+)
+
+rust_test(
+    name = "spotapi_test",
+    srcs = ["tests/spotapi_test.rs"],
+    edition = "2024",
+    deps = [":spotapi_helpers"],
 )

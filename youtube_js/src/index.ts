@@ -6,6 +6,7 @@ import {
   OpenExternalUrlRequest,
   PerformAccountLoginResponse,
   PlaybackDetailsRequestedResponse,
+  Playlist,
   PreferenceData,
   RegisterOauthRequest,
   RequestedAlbumSongsResponse,
@@ -24,6 +25,8 @@ import {
 import {
   extractPlaylistId,
   extractVideoId,
+  formatThumbnailUrl,
+  normalizePlaylistId,
   parseAlbum,
   parseArtist,
   parsePlaylist,
@@ -41,7 +44,7 @@ import {
 } from "./cache_keys";
 
 export { handle_extension_command } from "wasm-extension-js";
-import { Innertube, OAuth2Tokens, Platform, YTNodes } from "youtubei.js";
+import { Innertube, OAuth2Tokens, Platform, Player, YTNodes } from "youtubei.js";
 
 type Format = Awaited<ReturnType<Innertube["getStreamingData"]>>;
 
@@ -49,10 +52,59 @@ let extension: YoutubeJsExtension;
 const api = getApi();
 const CACHE_TTL_SECONDS = 3600;
 
+interface PlaybackStreamFormat {
+  mimeType?: string;
+  audioQuality?: string;
+  bitrate?: number;
+  url?: string;
+  signatureCipher?: string;
+  cipher?: string;
+}
+
 interface PlaybackStreamCandidate {
   hlsManifestUrl?: string;
-  formats?: Array<{ mimeType?: string; audioQuality?: string; url?: string }>;
-  adaptiveFormats?: Array<{ mimeType?: string; url?: string }>;
+  formats?: PlaybackStreamFormat[];
+  adaptiveFormats?: PlaybackStreamFormat[];
+}
+
+type StreamClient =
+  | "IOS"
+  | "ANDROID"
+  | "ANDROID_VR"
+  | "TV"
+  | "TV_EMBEDDED"
+  | "WEB";
+
+function collectAudioFormats(
+  streamingData: PlaybackStreamCandidate | undefined,
+  client: StreamClient,
+): PlaybackStreamFormat[] {
+  const candidates: PlaybackStreamFormat[] = [];
+
+  if (streamingData?.formats) {
+    for (const f of streamingData.formats) {
+      if (
+        (f.mimeType?.startsWith("audio/") ||
+          (f.mimeType?.startsWith("video/") && f.audioQuality)) &&
+        (f.url || f.signatureCipher || f.cipher)
+      ) {
+        candidates.push(f);
+      }
+    }
+  }
+
+  if (client !== "IOS" && streamingData?.adaptiveFormats) {
+    const adaptiveAudio = streamingData.adaptiveFormats
+      .filter(
+        (f) =>
+          f.mimeType?.startsWith("audio/") &&
+          (f.url || f.signatureCipher || f.cipher),
+      )
+      .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
+    candidates.push(...adaptiveAudio);
+  }
+
+  return candidates;
 }
 
 function extractMusicPlaylistSongs(items: unknown[]): Song[] {
@@ -104,42 +156,187 @@ function extractArtistSectionSongs(sections: unknown[]): Song[] {
   return songs;
 }
 
-function extractStreamUrl(
-  streamingData: PlaybackStreamCandidate | undefined,
-  client: "IOS" | "ANDROID" | "WEB",
-): string | undefined {
-  if (streamingData?.hlsManifestUrl) {
-    return streamingData.hlsManifestUrl;
-  }
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
 
-  const progressiveAudio = streamingData?.formats?.find(
-    (f) =>
-      (f.mimeType?.startsWith("audio/") ||
-        (f.mimeType?.startsWith("video/") && f.audioQuality)) &&
-      f.url,
-  );
-  if (progressiveAudio?.url) {
-    return progressiveAudio.url;
-  }
+function getString(obj: unknown, key: string): string | undefined {
+  if (!isRecord(obj)) return undefined;
+  const val = obj[key];
+  return typeof val === "string" ? val : undefined;
+}
 
-  if (client !== "IOS") {
-    const adaptiveAudio = streamingData?.adaptiveFormats?.find(
-      (f) => f.mimeType?.startsWith("audio/") && f.url,
-    );
-    if (adaptiveAudio?.url) {
-      return adaptiveAudio.url;
+function getRecord(
+  obj: unknown,
+  key: string,
+): Record<string, unknown> | undefined {
+  if (!isRecord(obj)) return undefined;
+  const val = obj[key];
+  return isRecord(val) ? val : undefined;
+}
+
+function getArray(obj: unknown, key: string): unknown[] | undefined {
+  if (!isRecord(obj)) return undefined;
+  const val = obj[key];
+  return Array.isArray(val) ? val : undefined;
+}
+
+function parseTvTilePlaylist(tile: unknown): Playlist | undefined {
+  const onSelect = getRecord(tile, "onSelectCommand");
+  const browse = getRecord(onSelect, "browseEndpoint");
+  const rawBrowseId = getString(browse, "browseId");
+  if (!rawBrowseId) return undefined;
+
+  const id = normalizePlaylistId(rawBrowseId);
+  if (!id) return undefined;
+
+  const meta = getRecord(tile, "metadata");
+  const tileMeta = getRecord(meta, "tileMetadataRenderer");
+  const titleObj = getRecord(tileMeta, "title");
+  let title = getString(titleObj, "simpleText");
+  if (!title) {
+    const runs = getArray(titleObj, "runs");
+    if (runs) {
+      title = runs.map((r) => getString(r, "text") ?? "").join("");
     }
   }
 
+  const header = getRecord(tile, "header");
+  const tileHeader = getRecord(header, "tileHeaderRenderer");
+  const thumbObj = getRecord(tileHeader, "thumbnail");
+  const thumbs = getArray(thumbObj, "thumbnails");
+  const bestThumbUrl =
+    thumbs && thumbs.length > 0
+      ? getString(thumbs[thumbs.length - 1], "url")
+      : undefined;
+
+  let songCount = 0;
+  const overlays = getArray(tileHeader, "thumbnailOverlays") ?? [];
+  for (const overlay of overlays) {
+    const timeStatus = getRecord(overlay, "thumbnailOverlayTimeStatusRenderer");
+    const textObj = getRecord(timeStatus, "text");
+    const runs = getArray(textObj, "runs");
+    const countStr =
+      runs && runs.length > 0 ? getString(runs[0], "text") : undefined;
+    if (countStr) {
+      songCount = parseInt(countStr.replace(/,/g, ""), 10) || 0;
+      break;
+    }
+  }
+
+  return new Playlist({
+    playlistId: `youtube-playlist:${id}`,
+    playlistName: title,
+    playlistCoverpath: formatThumbnailUrl(bestThumbUrl),
+    playlistSongCount: songCount,
+  });
+}
+
+function extractTvBrowsePlaylists(node: unknown, out: Playlist[]): void {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      extractTvBrowsePlaylists(item, out);
+    }
+    return;
+  }
+  if (!isRecord(node)) return;
+  if ("tileRenderer" in node) {
+    const parsed = parseTvTilePlaylist(node.tileRenderer);
+    if (parsed) out.push(parsed);
+    return;
+  }
+  for (const value of Object.values(node)) {
+    extractTvBrowsePlaylists(value, out);
+  }
+}
+
+function parseLibraryPlaylistItem(item: unknown): Playlist | undefined {
+  if (
+    item instanceof YTNodes.MusicTwoRowItem ||
+    item instanceof YTNodes.Playlist ||
+    item instanceof YTNodes.GridPlaylist ||
+    item instanceof YTNodes.GridShow ||
+    item instanceof YTNodes.LockupView ||
+    item instanceof YTNodes.MusicResponsiveListItem
+  ) {
+    return parsePlaylist(item);
+  }
   return undefined;
+}
+
+function extractLibraryItems(sections: unknown[]): unknown[] {
+  const items: unknown[] = [];
+  for (const section of sections) {
+    if (section && typeof section === "object") {
+      if ("items" in section && Array.isArray(section.items)) {
+        items.push(...section.items);
+      }
+      if ("contents" in section && Array.isArray(section.contents)) {
+        items.push(...section.contents);
+      }
+    }
+  }
+  return items;
+}
+
+function isYoutubeSong(song: Song): boolean {
+  const ext = song.song?.extension ?? "";
+  const isYoutubeOrigin =
+    !ext ||
+    ext === "app.moosync.youtube.js" ||
+    ext === "youtube_js" ||
+    ext === "youtube";
+  const isYoutubeType = song.song?.type !== SongType.SPOTIFY;
+  const rawId =
+    song.song?.id ?? song.song?.playbackUrl?.url ?? song.song?.url ?? "";
+  const cleanId = sanitizeId(rawId);
+  const isYoutubeUrlOrStrictId =
+    /^[a-zA-Z0-9_-]{11}$/.test(cleanId) ||
+    cleanId.includes("youtube.com") ||
+    cleanId.includes("youtu.be");
+  return isYoutubeOrigin && isYoutubeType && isYoutubeUrlOrStrictId;
+}
+
+function songIdentityKey(song: Song): string {
+  const title = (song.song?.title ?? "").trim().toLowerCase();
+  const artist = (song.artists[0]?.artistName ?? "").trim().toLowerCase();
+  return `${title}|${artist}`;
+}
+
+function buildHistoryFingerprint(relatedSongs: Song[]): string {
+  const parts = relatedSongs.slice(0, 15).map((s) => {
+    const id = sanitizeId(s.song?.id ?? "");
+    if (id) return id;
+    return songIdentityKey(s);
+  });
+  let hash = 2166136261;
+  const joined = parts.join(",");
+  for (let i = 0; i < joined.length; i++) {
+    hash ^= joined.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
 }
 
 class YoutubeJsExtension {
   private innertube?: Innertube;
+  private initPromise?: Promise<void>;
+  private playerPromise?: Promise<Player | undefined>;
+  private cachedUsername?: string;
 
   public async init() {
+    this.initPromise = this.performInit();
+    await this.initPromise;
+  }
+
+  private async ensureReady(): Promise<void> {
+    if (this.initPromise) {
+      await this.initPromise;
+    }
+  }
+
+  private async performInit() {
     this.register_api();
-    await this.sync_account();
     if ((globalThis as unknown as { Intl: unknown }).Intl === undefined) {
       (globalThis as unknown as { Intl: unknown }).Intl = {
         DateTimeFormat: () => ({
@@ -176,7 +373,11 @@ class YoutubeJsExtension {
             ? await input.clone().text()
             : undefined;
         const response = await baseFetch(input, init);
-        if (response.status !== 400) {
+        if (
+          response.status !== 400 &&
+          response.status !== 401 &&
+          response.status !== 403
+        ) {
           return response;
         }
         const headers = new Headers(
@@ -200,6 +401,8 @@ class YoutubeJsExtension {
       this.innertube = await Innertube.create({
         timezone: "UTC",
         generate_session_locally: true,
+        retrieve_innertube_config: false,
+        retrieve_player: false,
         fetch: fetchWithAuthFallback,
       });
 
@@ -209,10 +412,6 @@ class YoutubeJsExtension {
             new OpenExternalUrlRequest({ url: data.verification_url }),
           );
         }
-      });
-
-      this.innertube.session.on("auth", async () => {
-        await this.sync_account();
       });
 
       this.innertube.session.on("update-credentials", async ({ credentials }) => {
@@ -225,16 +424,44 @@ class YoutubeJsExtension {
       if (tokens) {
         try {
           await this.innertube.session.signIn(tokens);
-          await this.sync_account();
+          this.cachedUsername = await this.load_cached_username();
+          await this.sync_account(Boolean(this.cachedUsername));
+          return;
         } catch (error_) {
           console.error("failed to signIn with stored tokens", error_);
         }
       }
+
+      await this.sync_account(false);
     } catch (e) {
       console.error("failed to create innertube", e);
     }
   }
-  
+
+  private async ensurePlayer(): Promise<Player | undefined> {
+    if (!this.innertube) return undefined;
+    if (this.innertube.session.player) {
+      return this.innertube.session.player;
+    }
+    if (!this.playerPromise) {
+      const session = this.innertube.session;
+      this.playerPromise = Player.create(
+        session.cache,
+        session.http.fetch_function,
+        session.po_token,
+      )
+        .then((player) => {
+          session.player = player;
+          return player;
+        })
+        .catch((err) => {
+          console.error("failed to lazily create player", err);
+          this.playerPromise = undefined;
+          return undefined;
+        });
+    }
+    return this.playerPromise;
+  }
 
   private async save_tokens(tokens: OAuth2Tokens): Promise<void> {
     const json = JSON.stringify(tokens);
@@ -268,11 +495,36 @@ class YoutubeJsExtension {
     return undefined;
   }
 
-  private async sync_account(): Promise<void> {
-    const loggedIn = this.innertube?.session.logged_in ?? false;
-    let username: string | undefined;
+  private async save_cached_username(username?: string): Promise<void> {
+    this.cachedUsername = username;
+    await api.setSecure(
+      new SetSecureRequest({
+        data: new PreferenceData({
+          key: "youtube_account_username",
+          value: username
+            ? { kind: { case: "stringValue", value: username } }
+            : undefined,
+        }),
+      }),
+    );
+  }
 
-    if (loggedIn && this.innertube) {
+  private async load_cached_username(): Promise<string | undefined> {
+    const res = await api.getSecure(
+      new GetSecureRequest({
+        data: new PreferenceData({ key: "youtube_account_username" }),
+      }),
+    );
+    return res?.data?.value?.kind.case === "stringValue"
+      ? res.data.value.kind.value
+      : undefined;
+  }
+
+  private async sync_account(useCachedUsername = false): Promise<void> {
+    const loggedIn = this.innertube?.session.logged_in ?? false;
+    let username = loggedIn && useCachedUsername ? this.cachedUsername : undefined;
+
+    if (loggedIn && this.innertube && !username) {
       try {
         const info = await this.innertube.account.getInfo();
         const items = info.contents?.contents;
@@ -287,6 +539,9 @@ class YoutubeJsExtension {
         username =
           accountItem?.account_name?.toString() ??
           accountItem?.channel_handle?.toString();
+        if (username) {
+          await this.save_cached_username(username);
+        }
       } catch (e) {
         console.error("failed to fetch account info", e);
       }
@@ -377,6 +632,287 @@ class YoutubeJsExtension {
     return songs;
   }
 
+  private async getHistoryRecommendations(
+    relatedSongs: Song[],
+  ): Promise<Song[]> {
+    if (!this.innertube || relatedSongs.length === 0) return [];
+
+    const seenKeys = new Set<string>();
+    const seenIds = new Set<string>();
+    for (const s of relatedSongs) {
+      const id = extractVideoId(s.song?.id ?? "");
+      if (id) seenIds.add(id);
+      const key = songIdentityKey(s);
+      if (key !== "|") seenKeys.add(key);
+    }
+
+    // Pick up to 4 diverse seed songs across the listen history
+    const seeds: Song[] = [];
+    const seenArtists = new Set<string>();
+    const step = Math.max(1, Math.floor(relatedSongs.length / 4));
+    for (let i = 0; i < relatedSongs.length && seeds.length < 4; i += step) {
+      const candidate = relatedSongs[i];
+      const artistName = (candidate.artists[0]?.artistName ?? "")
+        .trim()
+        .toLowerCase();
+      if (!artistName || !seenArtists.has(artistName)) {
+        seeds.push(candidate);
+        if (artistName) seenArtists.add(artistName);
+      }
+    }
+    for (const candidate of relatedSongs) {
+      if (seeds.length >= 4) break;
+      if (!seeds.includes(candidate)) {
+        seeds.push(candidate);
+      }
+    }
+
+    const seedVideoIds = await Promise.all(
+      seeds.map(async (seed): Promise<string | undefined> => {
+        if (!this.innertube) return undefined;
+        if (isYoutubeSong(seed)) {
+          const rawId =
+            seed.song?.id ?? seed.song?.playbackUrl?.url ?? seed.song?.url ?? "";
+          const vid = extractVideoId(rawId);
+          if (vid) return vid;
+        }
+        const title = seed.song?.title ?? "";
+        const artists = seed.artists
+          .map((a) => a.artistName ?? "")
+          .filter(Boolean)
+          .join(" ");
+        const query = `${artists} ${title}`.trim();
+        if (!query) return undefined;
+        try {
+          const searchRes = await this.innertube.music.search(query, {
+            type: "song",
+          });
+          const match = searchRes.songs?.contents
+            .map(parseSong)
+            .find((s) => Boolean(s?.song?.id));
+          return match?.song?.id ? extractVideoId(match.song.id) : undefined;
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+
+    const uniqueSeeds = Array.from(
+      new Set(seedVideoIds.filter((id): id is string => Boolean(id))),
+    );
+    if (uniqueSeeds.length === 0) return [];
+
+    const perSeedLists = await Promise.all(
+      uniqueSeeds.map(async (videoId): Promise<Song[]> => {
+        if (!this.innertube) return [];
+        const collected: Song[] = [];
+        try {
+          const panel = await this.innertube.music.getUpNext(videoId, true);
+          for (const item of panel.contents) {
+            if (item instanceof YTNodes.PlaylistPanelVideo) {
+              const parsed = parseSong(item);
+              if (parsed) collected.push(parsed);
+            }
+          }
+        } catch (err) {
+          console.warn(`music.getUpNext failed for ${videoId}`, err);
+        }
+
+        if (collected.length < 8) {
+          try {
+            const related = await this.innertube.music.getRelated(videoId);
+            if (related instanceof YTNodes.SectionList && Array.isArray(related.contents)) {
+              for (const sec of related.contents) {
+                if (
+                  sec instanceof YTNodes.MusicCarouselShelf ||
+                  sec instanceof YTNodes.MusicShelf
+                ) {
+                  collected.push(...extractShelfSongs(sec.contents));
+                }
+              }
+            }
+          } catch {
+            // Optional secondary source
+          }
+        }
+        return collected;
+      }),
+    );
+
+    // Interleave across seeds, filtering out songs already in listen history
+    const result: Song[] = [];
+    const maxLen = Math.max(...perSeedLists.map((l) => l.length), 0);
+    for (let idx = 0; idx < maxLen && result.length < 30; idx++) {
+      for (const list of perSeedLists) {
+        if (idx >= list.length || result.length >= 30) continue;
+        const candidate = list[idx];
+        const vid = extractVideoId(candidate.song?.id ?? "");
+        const key = songIdentityKey(candidate);
+        if ((vid && seenIds.has(vid)) || (key !== "|" && seenKeys.has(key))) {
+          continue;
+        }
+        if (vid) seenIds.add(vid);
+        if (key !== "|") seenKeys.add(key);
+        result.push(candidate);
+      }
+    }
+
+    return result;
+  }
+
+  private async fetchUserPlaylists(): Promise<Playlist[]> {
+    if (!this.innertube) return [];
+    const playlists: Playlist[] = [];
+    const seenIds = new Set<string>();
+    const addPlaylist = (p?: Playlist) => {
+      if (p?.playlistId && !seenIds.has(p.playlistId)) {
+        seenIds.add(p.playlistId);
+        playlists.push(p);
+      }
+    };
+
+    try {
+      const feed = await this.innertube.getPlaylists();
+      for (const item of feed.playlists) {
+        addPlaylist(parsePlaylist(item));
+      }
+    } catch (primaryError) {
+      console.warn(
+        "getPlaylists failed, falling back to YouTube Music library",
+        primaryError,
+      );
+    }
+
+    if (playlists.length > 0) {
+      return playlists;
+    }
+
+    for (const browseId of [
+      "FEmusic_liked_playlists",
+      "FEplaylist_aggregation",
+    ]) {
+      try {
+        const tvResp = await this.innertube.actions.execute("/browse", {
+          browseId,
+          client: "TV",
+        });
+        const tvPlaylists: Playlist[] = [];
+        extractTvBrowsePlaylists(tvResp.data, tvPlaylists);
+        for (const playlist of tvPlaylists) {
+          addPlaylist(playlist);
+        }
+        if (playlists.length > 0) {
+          return playlists;
+        }
+      } catch (tvErr) {
+        console.warn(`TV browse ${browseId} failed`, tvErr);
+      }
+    }
+
+    try {
+      const likedPlaylistsResp = await this.innertube.actions.execute(
+        "/browse",
+        {
+          browseId: "FEmusic_liked_playlists",
+          client: "YTMUSIC",
+          parse: true,
+        },
+      );
+      const grids = likedPlaylistsResp.contents_memo?.getType(
+        YTNodes.Grid,
+        YTNodes.MusicShelf,
+      );
+      if (grids) {
+        for (const item of extractLibraryItems(grids)) {
+          addPlaylist(parseLibraryPlaylistItem(item));
+        }
+      }
+    } catch (err) {
+      console.warn("FEmusic_liked_playlists browse failed", err);
+    }
+
+    if (playlists.length > 0) {
+      return playlists;
+    }
+
+    try {
+      let library = await this.innertube.music.getLibrary();
+      if (library.filters.includes("Playlists")) {
+        library = await library.applyFilter("Playlists");
+      }
+      if (library.contents) {
+        for (const item of extractLibraryItems(library.contents)) {
+          addPlaylist(parseLibraryPlaylistItem(item));
+        }
+      }
+      let pageCount = 0;
+      if (library.has_continuation && pageCount < 5) {
+        let cont = await library.getContinuation();
+        while (pageCount < 5) {
+          pageCount += 1;
+          if (cont.contents) {
+            const sections = Array.isArray(cont.contents)
+              ? cont.contents
+              : [cont.contents];
+            for (const item of extractLibraryItems(sections)) {
+              addPlaylist(parseLibraryPlaylistItem(item));
+            }
+          }
+          if (!cont.has_continuation) break;
+          cont = await cont.getContinuation();
+        }
+      }
+    } catch (libErr) {
+      console.error("music.getLibrary failed", libErr);
+    }
+
+    return playlists;
+  }
+
+  private async resolveStreamUrl(
+    streamingData: PlaybackStreamCandidate | undefined,
+    client: StreamClient,
+  ): Promise<string | undefined> {
+    if (streamingData?.hlsManifestUrl) {
+      return streamingData.hlsManifestUrl;
+    }
+
+    const candidates = collectAudioFormats(streamingData, client);
+    for (const format of candidates) {
+      if (format.url && !format.signatureCipher && !format.cipher) {
+        if (client !== "WEB") {
+          return format.url;
+        }
+        const player = await this.ensurePlayer();
+        if (player) {
+          try {
+            return await player.decipher(format.url);
+          } catch {
+            return format.url;
+          }
+        }
+        return format.url;
+      }
+
+      if (format.signatureCipher || format.cipher) {
+        const player = await this.ensurePlayer();
+        if (player) {
+          try {
+            return await player.decipher(
+              format.url,
+              format.signatureCipher,
+              format.cipher,
+            );
+          } catch (err) {
+            console.warn(`Failed to decipher format on ${client}`, err);
+          }
+        }
+      }
+    }
+
+    return undefined;
+  }
+
   private async fetchStreamDetails(
     videoId: string,
     fallbackDuration: number,
@@ -388,17 +924,49 @@ class YoutubeJsExtension {
     if (!this.innertube) {
       return { durationSeconds: fallbackDuration };
     }
-    const clients: Array<"IOS" | "ANDROID" | "WEB"> = ["IOS", "ANDROID", "WEB"];
+    const clients: StreamClient[] = [
+      "IOS",
+      "ANDROID",
+      "ANDROID_VR",
+      "TV",
+      "TV_EMBEDDED",
+      "WEB",
+    ];
     let durationSeconds = fallbackDuration;
 
     for (const client of clients) {
       try {
+        if (client === "WEB") {
+          await this.ensurePlayer();
+        }
         const response = await this.innertube.actions.execute("/player", {
           videoId,
           client,
+          racyCheckOk: true,
+          contentCheckOk: true,
+          playbackContext: {
+            contentPlaybackContext: {
+              vis: 0,
+              splay: false,
+              lactMilliseconds: "-1",
+              signatureTimestamp:
+                this.innertube.session.player?.signature_timestamp,
+            },
+          },
         });
+        const playabilityStatus = response.data?.playabilityStatus?.status;
+        if (
+          playabilityStatus &&
+          playabilityStatus !== "OK" &&
+          !response.data?.streamingData
+        ) {
+          console.warn(
+            `Client ${client} returned playability status ${playabilityStatus} for ${videoId}`,
+          );
+          continue;
+        }
         const streamingData = response.data?.streamingData;
-        const streamUrl = extractStreamUrl(streamingData, client);
+        const streamUrl = await this.resolveStreamUrl(streamingData, client);
         if (streamUrl) {
           if (response.data?.videoDetails?.lengthSeconds) {
             durationSeconds = Number(response.data.videoDetails.lengthSeconds);
@@ -425,6 +993,7 @@ class YoutubeJsExtension {
 
   private register_api() {
     api.on("performAccountLogin", async ({ loginStatus }) => {
+      await this.ensureReady();
       if (!this.innertube) {
         return new PerformAccountLoginResponse();
       }
@@ -436,11 +1005,6 @@ class YoutubeJsExtension {
           const deviceCode =
             await this.innertube.session.oauth.getDeviceAndUserCode();
           this.currentDeviceCode = deviceCode;
-          if (deviceCode.verification_url) {
-            await api.openExternalUrl(
-              new OpenExternalUrlRequest({ url: deviceCode.verification_url }),
-            );
-          }
           return new PerformAccountLoginResponse({
             url: deviceCode.verification_url ?? "",
             deviceCode: deviceCode.user_code,
@@ -459,14 +1023,16 @@ class YoutubeJsExtension {
             data: new PreferenceData({ key: "youtube_oauth_tokens" }),
           }),
         );
+        await this.save_cached_username(undefined);
       } catch (e) {
         console.error("failed to signOut", e);
       }
-      await this.sync_account();
+      await this.sync_account(false);
       return new PerformAccountLoginResponse();
     });
 
     api.on("oauthCallback", async ({ callbackUri }) => {
+      await this.ensureReady();
       if (!this.innertube) {
         return new OauthCallbackResponse();
       }
@@ -525,19 +1091,24 @@ class YoutubeJsExtension {
       return new OauthCallbackResponse();
     });
 
-    api.on("requestedPlaylistSongs", async ({ id }) => {
+    api.on("requestedPlaylistSongs", async ({ id, refresh }) => {
+      await this.ensureReady();
       if (!this.innertube || !id) {
         return new RequestedPlaylistSongsResponse();
       }
-      const playlistId = sanitizeId(id);
+      const playlistId = extractPlaylistId(id);
       const cacheKey = playlistSongsCacheKey(playlistId);
-      const cached = await api.getCache(cacheKey, RequestedPlaylistSongsResponse);
-      if (cached) {
-        return cached;
+      if (!refresh) {
+        const cached = await api.getCache(
+          cacheKey,
+          RequestedPlaylistSongsResponse,
+        );
+        if (cached) {
+          return cached;
+        }
       }
       try {
-        const playlist = await this.innertube.music.getPlaylist(playlistId);
-        const songs = extractMusicPlaylistSongs(playlist.items);
+        const songs = await this.fetchPlaylistFromUrl(playlistId);
         const resp = new RequestedPlaylistSongsResponse({
           songs,
         });
@@ -552,6 +1123,7 @@ class YoutubeJsExtension {
     });
 
     api.on("requestedArtistSongs", async ({ artist }) => {
+      await this.ensureReady();
       if (!this.innertube || !artist?.artistId) {
         return new RequestedArtistSongsResponse();
       }
@@ -577,6 +1149,7 @@ class YoutubeJsExtension {
     });
 
     api.on("requestedAlbumSongs", async ({ album }) => {
+      await this.ensureReady();
       if (!this.innertube || !album?.albumId) {
         return new RequestedAlbumSongsResponse();
       }
@@ -600,20 +1173,38 @@ class YoutubeJsExtension {
       }
     });
 
-    api.on("requestedRecommendations", async () => {
+    api.on("requestedRecommendations", async ({ refresh, relatedSongs }) => {
+      await this.ensureReady();
       if (!this.innertube) {
         return new RequestedRecommendationsResponse();
       }
       const loggedIn = this.innertube.session.logged_in;
-      const cacheKey = recommendationsCacheKey(loggedIn ? "auth" : "anon");
-      const cached = await api.getCache(cacheKey, RequestedRecommendationsResponse);
-      if (cached) {
-        return cached;
+      const authStatus = loggedIn ? "auth" : "anon";
+      const hasHistory = Boolean(relatedSongs && relatedSongs.length > 0);
+      const cacheKey = hasHistory
+        ? recommendationsCacheKey(
+            authStatus,
+            buildHistoryFingerprint(relatedSongs),
+          )
+        : recommendationsCacheKey(authStatus);
+      if (!refresh) {
+        const cached = await api.getCache(
+          cacheKey,
+          RequestedRecommendationsResponse,
+        );
+        if (cached) {
+          return cached;
+        }
       }
       try {
-        const songs = loggedIn
-          ? await this.getHomeFeedRecommendations()
-          : await this.getExploreRecommendations();
+        let songs = hasHistory
+          ? await this.getHistoryRecommendations(relatedSongs)
+          : [];
+        if (songs.length === 0) {
+          songs = loggedIn
+            ? await this.getHomeFeedRecommendations()
+            : await this.getExploreRecommendations();
+        }
         const resp = new RequestedRecommendationsResponse({ songs });
         if (songs.length > 0) {
           await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
@@ -625,38 +1216,23 @@ class YoutubeJsExtension {
       }
     });
 
-    api.on("requestedPlaylists", async () => {
+    api.on("requestedPlaylists", async ({ refresh }) => {
+      await this.ensureReady();
       if (!this.innertube?.session.logged_in) {
         return new RequestedPlaylistsResponse();
       }
       const cacheKey = userPlaylistsCacheKey();
-      const cached = await api.getCache(cacheKey, RequestedPlaylistsResponse);
-      if (cached) {
-        return cached;
+      if (!refresh) {
+        const cached = await api.getCache(
+          cacheKey,
+          RequestedPlaylistsResponse,
+        );
+        if (cached) {
+          return cached;
+        }
       }
       try {
-        const innertube = this.innertube;
-        const playlists = await innertube
-          .getPlaylists()
-          .then((feed) => feed.playlists.map(parsePlaylist).filter(Boolean))
-          .catch(async (primaryError) => {
-            console.warn(
-              "getPlaylists failed, falling back to music.getLibrary",
-              primaryError,
-            );
-            const library = await innertube.music.getLibrary();
-            const libraryItems =
-              library.contents?.flatMap((section) => {
-                if ("items" in section && Array.isArray(section.items)) {
-                  return section.items;
-                }
-                if ("contents" in section && Array.isArray(section.contents)) {
-                  return section.contents;
-                }
-                return [];
-              }) ?? [];
-            return libraryItems.map(parsePlaylist).filter(Boolean);
-          });
+        const playlists = await this.fetchUserPlaylists();
         const resp = new RequestedPlaylistsResponse({ playlists });
         if (playlists.length > 0) {
           await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
@@ -669,6 +1245,7 @@ class YoutubeJsExtension {
     });
 
     api.on("requestedSearchResult", async ({ query }) => {
+      await this.ensureReady();
       if (!this.innertube) {
         return new RequestedSearchResultResponse();
       }
@@ -715,30 +1292,14 @@ class YoutubeJsExtension {
     });
 
     api.on("playbackDetailsRequested", async ({ song }) => {
+      await this.ensureReady();
       if (!this.innertube || !song) {
         return new PlaybackDetailsRequestedResponse();
       }
 
-      const ext = song.song?.extension ?? "";
-      const isYoutubeOrigin =
-        !ext ||
-        ext === "app.moosync.youtube.js" ||
-        ext === "youtube_js" ||
-        ext === "youtube";
-      const songType = song.song?.type;
-      const isYoutubeType = songType !== SongType.SPOTIFY;
       const rawId =
         song.song?.id ?? song.song?.playbackUrl?.url ?? song.song?.url ?? "";
-      const cleanId = sanitizeId(rawId);
-      const isYoutubeUrlOrStrictId =
-        /^[a-zA-Z0-9_-]{11}$/.test(cleanId) ||
-        cleanId.includes("youtube.com") ||
-        cleanId.includes("youtu.be");
-
-      let videoId =
-        isYoutubeOrigin && isYoutubeType && isYoutubeUrlOrStrictId
-          ? extractVideoId(rawId)
-          : "";
+      let videoId = isYoutubeSong(song) ? extractVideoId(rawId) : "";
       if (!videoId) {
         const title = song.song?.title ?? "";
         const artists = song.artists

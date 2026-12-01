@@ -3,26 +3,31 @@ use std::sync::{Arc, Mutex};
 use crate::{
     api::{ApiClient, SpotifyConfig, TokenHolder},
     soloist::SoloistPlayer,
+    spotapi::SpotApi,
     utils::{Pagination, cast_prefdata, parse_next_page_token, serde_to_google_value},
 };
 use futures::executor::block_on;
 use moosync_edk::{
     api::{
-        get_preference, get_secure, register_oauth, register_user_preference, set_account,
-        set_secure, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
-        PreferenceEvents, Provider,
+        get_analytics, get_listening_history, get_preference, get_secure, get_top_artists,
+        register_oauth, register_user_preference, set_account, set_secure, Accounts, ContextMenu,
+        DatabaseEvents, Extension, PlayerEvents, PlayerProvider, PreferenceEvents, Provider,
     },
     cache::{get_cache, set_cache, set_cache_with_ttl},
     error,
     handler::register_extension,
     info,
     types::{
-        preference_value, CanPlayRequest, CanPlayResponse, CustomRequest, CustomRequestResponse,
-        ExtensionAccountDetail, GetPreferenceRequest, GetSecureRequest, OauthCallbackRequest,
+        preference_value, AnalyticsQueryOptions, Artist, CanPlayRequest, CanPlayResponse,
+        CustomRequest, CustomRequestResponse, ExtensionAccountDetail, GetAnalyticsRequest,
+        GetListeningHistoryRequest, GetPreferenceRequest, GetSecureRequest, GetTopArtistsRequest,
+        InnerSong, OauthCallbackRequest,
         OauthCallbackResponse, PerformAccountLoginRequest, PerformAccountLoginResponse,
         PlayerLoadTrackRequest, PlayerLoadTrackResponse, PlayerPauseRequest, PlayerPauseResponse,
-        PlayerPlayRequest, PlayerPlayResponse, PlayerSeekRequest, PlayerSeekResponse,
-        PlayerSetVolumeRequest, PlayerSetVolumeResponse, PlayerStopRequest, PlayerStopResponse,
+        PlayerPlayRequest, PlayerPlayResponse, PlayerQueueNextTrackRequest,
+        PlayerQueueNextTrackResponse, PlayerSeekRequest, PlayerSeekResponse,
+        PlayerSetAudioConfigRequest, PlayerSetAudioConfigResponse, PlayerSetVolumeRequest,
+        PlayerSetVolumeResponse, PlayerStopRequest, PlayerStopResponse,
         Playlist, PreferenceChangedRequest, PreferenceData, PreferenceItem, PreferenceType,
         PreferenceValue, RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest,
@@ -38,11 +43,16 @@ use moosync_edk::{
 
 mod api;
 mod cache_keys;
+mod errors;
+mod recommendations_helper;
 mod soloist;
+mod spotapi;
+mod spotapi_helpers;
 mod utils;
 
 struct SpotifyExtension {
     api_client: Mutex<Option<ApiClient>>,
+    spotapi: SpotApi,
     soloist_player: Arc<SoloistPlayer>,
 }
 
@@ -95,6 +105,7 @@ impl SpotifyExtension {
         let soloist_player = Arc::new(SoloistPlayer::new());
         let mut client = Self {
             api_client: Mutex::new(None),
+            spotapi: SpotApi::new(),
             soloist_player,
         };
         client.create_client_if_possible();
@@ -379,6 +390,24 @@ impl PlayerProvider for SpotifyExtension {
         self.soloist_player.set_volume(req.volume)?;
         Ok(PlayerSetVolumeResponse {})
     }
+
+    fn player_set_audio_config(
+        &self,
+        req: PlayerSetAudioConfigRequest,
+    ) -> MoosyncResult<PlayerSetAudioConfigResponse> {
+        self.soloist_player.set_audio_config(req.gapless_enabled);
+        Ok(PlayerSetAudioConfigResponse {})
+    }
+
+    fn player_queue_next_track(
+        &self,
+        req: PlayerQueueNextTrackRequest,
+    ) -> MoosyncResult<PlayerQueueNextTrackResponse> {
+        let queued = self
+            .soloist_player
+            .queue_next_track(&req.src, req.song.as_ref())?;
+        Ok(PlayerQueueNextTrackResponse { queued })
+    }
 }
 
 impl Provider for SpotifyExtension {
@@ -394,22 +423,29 @@ impl Provider for SpotifyExtension {
             return Ok(cached);
         }
 
-        let api_client = self.api_client.lock().unwrap();
-        if let Some(api_client) = api_client.as_ref() {
-            let (songs, token) = block_on(
-                api_client.get_album_content(album, parse_next_page_token(next_page_token)),
-            )?;
-
-            let token_str: Option<String> = token.try_into().ok();
-            let res = RequestedAlbumSongsResponse {
-                songs,
-                next_page_token: token_str,
+        let pagination = parse_next_page_token(next_page_token);
+        let res = if self.is_logged_in() {
+            let api_res = {
+                let api_client = self.api_client.lock().unwrap();
+                api_client
+                    .as_ref()
+                    .map(|c| block_on(c.get_album_content(album.clone(), pagination.clone())))
             };
-            let _ = set_cache(&cache_key, &res);
-            return Ok(res);
-        }
+            match api_res {
+                Some(Ok(ok)) => ok,
+                _ => block_on(self.spotapi.get_album_content(album, pagination))?,
+            }
+        } else {
+            block_on(self.spotapi.get_album_content(album, pagination))?
+        };
 
-        Err("Not logged in".into())
+        let token_str: Option<String> = res.1.try_into().ok();
+        let response = RequestedAlbumSongsResponse {
+            songs: res.0,
+            next_page_token: token_str,
+        };
+        let _ = set_cache(&cache_key, &response);
+        Ok(response)
     }
 
     fn requested_playlist_songs(
@@ -423,27 +459,33 @@ impl Provider for SpotifyExtension {
             return Ok(cached);
         }
 
-        let api_client = self.api_client.lock().unwrap();
-        if let Some(api_client) = api_client.as_ref() {
-            let playlist = Playlist {
-                playlist_id: Some(id),
-                ..Default::default()
+        let playlist = Playlist {
+            playlist_id: Some(id),
+            ..Default::default()
+        };
+        let pagination = parse_next_page_token(next_page_token);
+        let res = if self.is_logged_in() {
+            let api_res = {
+                let api_client = self.api_client.lock().unwrap();
+                api_client
+                    .as_ref()
+                    .map(|c| block_on(c.get_playlist_content(playlist.clone(), pagination.clone())))
             };
+            match api_res {
+                Some(Ok(ok)) => ok,
+                _ => block_on(self.spotapi.get_playlist_content(playlist, pagination))?,
+            }
+        } else {
+            block_on(self.spotapi.get_playlist_content(playlist, pagination))?
+        };
 
-            let (songs, token) = block_on(
-                api_client.get_playlist_content(playlist, parse_next_page_token(next_page_token)),
-            )?;
-
-            let token_str: Option<String> = token.try_into().ok();
-            let res = RequestedPlaylistSongsResponse {
-                songs,
-                next_page_token: token_str,
-            };
-            let _ = set_cache_with_ttl(&cache_key, &res, Some(3600));
-
-            return Ok(res);
-        }
-        Err("Not logged in".into())
+        let token_str: Option<String> = res.1.try_into().ok();
+        let response = RequestedPlaylistSongsResponse {
+            songs: res.0,
+            next_page_token: token_str,
+        };
+        let _ = set_cache_with_ttl(&cache_key, &response, Some(3600));
+        Ok(response)
     }
 
     fn requested_artist_songs(
@@ -458,22 +500,29 @@ impl Provider for SpotifyExtension {
             return Ok(cached);
         }
 
-        let api_client = self.api_client.lock().unwrap();
-        if let Some(api_client) = api_client.as_ref() {
-            let (songs, token) = block_on(
-                api_client.get_artist_content(artist, parse_next_page_token(next_page_token)),
-            )?;
-
-            let token_str: Option<String> = token.try_into().ok();
-            let res = RequestedArtistSongsResponse {
-                songs,
-                next_page_token: token_str,
+        let pagination = parse_next_page_token(next_page_token);
+        let res = if self.is_logged_in() {
+            let api_res = {
+                let api_client = self.api_client.lock().unwrap();
+                api_client
+                    .as_ref()
+                    .map(|c| block_on(c.get_artist_content(artist.clone(), pagination.clone())))
             };
-            let _ = set_cache_with_ttl(&cache_key, &res, Some(86400));
+            match api_res {
+                Some(Ok(ok)) => ok,
+                _ => block_on(self.spotapi.get_artist_content(artist, pagination))?,
+            }
+        } else {
+            block_on(self.spotapi.get_artist_content(artist, pagination))?
+        };
 
-            return Ok(res);
-        }
-        Err("Not logged in".into())
+        let token_str: Option<String> = res.1.try_into().ok();
+        let response = RequestedArtistSongsResponse {
+            songs: res.0,
+            next_page_token: token_str,
+        };
+        let _ = set_cache_with_ttl(&cache_key, &response, Some(86400));
+        Ok(response)
     }
 
     fn requested_playlists(&self, _: RequestedPlaylistsRequest) -> MoosyncResult<RequestedPlaylistsResponse> {
@@ -524,15 +573,20 @@ impl Provider for SpotifyExtension {
             });
         }
 
-        let api_client = self.api_client.lock().unwrap();
-        if let Some(api_client) = api_client.as_ref() {
-            let song = block_on(api_client.song_from_id(id))?;
-            let _ = set_cache(&cache_key, &song);
-            return Ok(RequestedSongFromIdResponse {
-                song: Some(song),
-            });
-        }
-        Err("Not logged in".into())
+        let song = if self.is_logged_in() {
+            let api_res = {
+                let api_client = self.api_client.lock().unwrap();
+                api_client.as_ref().map(|c| block_on(c.song_from_id(id.clone())))
+            };
+            match api_res {
+                Some(Ok(song)) => song,
+                _ => block_on(self.spotapi.song_from_id(id))?,
+            }
+        } else {
+            block_on(self.spotapi.song_from_id(id))?
+        };
+        let _ = set_cache(&cache_key, &song);
+        Ok(RequestedSongFromIdResponse { song: Some(song) })
     }
 
     fn requested_search_result(&self, req: RequestedSearchResultRequest) -> MoosyncResult<RequestedSearchResultResponse> {
@@ -542,46 +596,179 @@ impl Provider for SpotifyExtension {
             return Ok(cached);
         }
 
-        let api_client = self.api_client.lock().unwrap();
-        if let Some(api_client) = api_client.as_ref() {
-            let results = block_on(api_client.search(term))?;
-            let res = RequestedSearchResultResponse {
-                songs: results.songs,
-                albums: results.albums,
-                artists: results.artists,
-                playlists: results.playlists,
+        let results = if self.is_logged_in() {
+            let api_res = {
+                let api_client = self.api_client.lock().unwrap();
+                api_client.as_ref().map(|c| block_on(c.search(term.clone())))
             };
+            match api_res {
+                Some(Ok(ok))
+                    if !ok.songs.is_empty()
+                        || !ok.albums.is_empty()
+                        || !ok.artists.is_empty()
+                        || !ok.playlists.is_empty() =>
+                {
+                    ok
+                }
+                Some(Ok(empty_res)) => block_on(self.spotapi.search(term)).unwrap_or(empty_res),
+                _ => block_on(self.spotapi.search(term))?,
+            }
+        } else {
+            block_on(self.spotapi.search(term))?
+        };
+        let res = RequestedSearchResultResponse {
+            songs: results.songs,
+            albums: results.albums,
+            artists: results.artists,
+            playlists: results.playlists,
+        };
+        if !res.songs.is_empty()
+            || !res.albums.is_empty()
+            || !res.artists.is_empty()
+            || !res.playlists.is_empty()
+        {
             let _ = set_cache_with_ttl(&cache_key, &res, Some(7200));
-            return Ok(res);
         }
-        Err("Not logged in".into())
+        Ok(res)
     }
 
-    fn requested_recommendations(&self, _: RequestedRecommendationsRequest) -> MoosyncResult<RequestedRecommendationsResponse> {
-        if !self.is_logged_in() {
-            return Err("Not logged in".into());
+    fn requested_recommendations(&self, req: RequestedRecommendationsRequest) -> MoosyncResult<RequestedRecommendationsResponse> {
+        let has_related_songs = !req.related_songs.is_empty();
+        let cache_key = if !has_related_songs {
+            cache_keys::recommendations()
+        } else {
+            let fingerprint = history_fingerprint(&req.related_songs);
+            cache_keys::recommendations_for_history(&fingerprint)
+        };
+        if !req.refresh {
+            if let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key) {
+                return Ok(cached);
+            }
         }
 
-        let cache_key = cache_keys::recommendations();
-        if let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key) {
-            return Ok(cached);
-        }
+        // Only query Moosync listening history / analytics when no related_songs were passed.
+        let analytics_seeds = if has_related_songs {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seeds: &[Song] = if has_related_songs {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
 
-        let api_client = self.api_client.lock().unwrap();
-        if let Some(api_client) = api_client.as_ref() {
-            let songs = block_on(api_client.get_suggestions())?;
-            let res = RequestedRecommendationsResponse {
-                songs,
+        let songs = if self.is_logged_in() {
+            let api_res = {
+                let api_client = self.api_client.lock().unwrap();
+                api_client
+                    .as_ref()
+                    .map(|c| block_on(c.get_recommendations_for_songs(seeds)))
             };
+            match api_res {
+                Some(Ok(songs)) if !songs.is_empty() => songs,
+                Some(Ok(empty_songs)) => block_on(
+                    self.spotapi.get_recommendations_for_songs(seeds),
+                )
+                .unwrap_or(empty_songs),
+                _ => block_on(self.spotapi.get_recommendations_for_songs(seeds))?,
+            }
+        } else {
+            block_on(self.spotapi.get_recommendations_for_songs(seeds))?
+        };
+        let res = RequestedRecommendationsResponse { songs };
+        if !res.songs.is_empty() {
             let _ = set_cache_with_ttl(&cache_key, &res, Some(3600));
-            return Ok(res);
         }
-        Err("Not logged in".into())
+        Ok(res)
     }
 
     fn custom_request(&self, _: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
         Err("Not implemented".into())
     }
+}
+
+fn build_analytics_seeds() -> Vec<Song> {
+    let mut seeds: Vec<Song> = Vec::new();
+    let mut seen_song_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Ok(history) = get_listening_history(GetListeningHistoryRequest {
+        options: Some(AnalyticsQueryOptions {
+            limit: Some(25),
+            ..Default::default()
+        }),
+    }) {
+        for entry in history.entries {
+            if entry.skipped {
+                continue;
+            }
+            if let Some(song) = entry.song
+                && seen_song_ids.insert(entry.song_id)
+            {
+                seeds.push(song);
+            }
+        }
+    }
+
+    if seeds.len() < 15 {
+        if let Ok(analytics) = get_analytics(GetAnalyticsRequest {
+            options: Some(AnalyticsQueryOptions {
+                limit: Some(15),
+                ..Default::default()
+            }),
+        }) {
+            for item in analytics.songs {
+                if seeds.len() >= 15 {
+                    break;
+                }
+                if item.play_count > item.skip_count
+                    && let Some(song) = item.song
+                    && seen_song_ids.insert(item.song_id)
+                {
+                    seeds.push(song);
+                }
+            }
+        }
+    }
+
+    if seeds.len() < 5 {
+        if let Ok(top_artists) = get_top_artists(GetTopArtistsRequest {
+            options: Some(AnalyticsQueryOptions {
+                limit: Some(5),
+                ..Default::default()
+            }),
+        }) {
+            for artist in top_artists.artists {
+                if artist.artist_name.trim().is_empty() && artist.artist_id.trim().is_empty() {
+                    continue;
+                }
+                seeds.push(Song {
+                    song: Some(InnerSong {
+                        title: Some(artist.artist_name.clone()),
+                        ..Default::default()
+                    }),
+                    artists: vec![Artist {
+                        artist_id: (!artist.artist_id.is_empty()).then_some(artist.artist_id),
+                        artist_name: (!artist.artist_name.is_empty())
+                            .then_some(artist.artist_name),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    seeds
+}
+
+fn history_fingerprint(related_songs: &[Song]) -> String {
+    recommendations_helper::history_fingerprint_from_pieces(related_songs.iter().map(|song| {
+        song.song
+            .as_ref()
+            .and_then(|s| s.id.as_deref().or(s.title.as_deref()))
+            .unwrap_or("")
+    }))
 }
 
 fn is_pref_key(key: &str, name: &str) -> bool {

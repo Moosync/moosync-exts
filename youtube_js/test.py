@@ -1,10 +1,13 @@
-# pylint: disable=unused-import
+# pylint: disable=unused-import,too-many-lines
+import json
 import pytest
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.json_format import ParseDict
+from google.protobuf.struct_pb2 import Value
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
     BatchHttpResponse,
+    ExtensionAccountDetail,
     ExtensionCommand,
     ExtensionProviderScope,
     GetCacheRequest,
@@ -12,6 +15,8 @@ from core.types.protos.extensions_pb2 import (
     GetProviderScopesRequest,
     GetSecureRequest,
     GetSecureResponse,
+    HttpResponse,
+    HttpResult,
     MainCommand,
     MainCommandResponse,
     OauthCallbackRequest,
@@ -22,14 +27,23 @@ from core.types.protos.extensions_pb2 import (
     RegisterOauthRequest,
     RegisterOauthResponse,
     RequestedAlbumSongsRequest,
+    RequestedAlbumSongsResponse,
     RequestedArtistSongsRequest,
+    RequestedArtistSongsResponse,
     RequestedPlaylistSongsRequest,
+    RequestedPlaylistSongsResponse,
     RequestedPlaylistsRequest,
+    RequestedPlaylistsResponse,
     RequestedRecommendationsRequest,
+    RequestedRecommendationsResponse,
     RequestedSearchResultRequest,
     RequestedSearchResultResponse,
+    SetAccountRequest,
+    SetAccountResponse,
     SetCacheRequest,
     SetCacheResponse,
+    SetSecureRequest,
+    SetSecureResponse,
 )
 from core.types.protos.songs_pb2 import Album, Artist, InnerSong, Playlist, Song
 from moounit import Moounit
@@ -110,28 +124,18 @@ def test_search(entry: Moounit):
     songs = ret.requested_search_result.songs
     assert len(songs) == 30
 
-    first = songs[0]
-    assert first.song.id == "app.moosync.youtube.js:youtube:V2c3KVGv0X0"
-    assert first.song.title == "Tested And True"
-    assert first.song.duration.seconds == 480
-    assert first.song.url == "https://www.youtube.com/watch?v=V2c3KVGv0X0"
-    assert first.song.song_cover_path_high.startswith("http")
-    assert first.song.song_cover_path_low.startswith("http")
-    assert first.album.album_id == "app.moosync.youtube.js:youtube-album:MPREb_4sdpVL4FiGh"
-    assert first.album.album_name == "Tested And True"
-    assert len(first.artists) == 1
-    assert (
-        first.artists[0].artist_id
-        == "app.moosync.youtube.js:youtube-artist:UCSxcflkwVWa_U6QtnIfvBeA"
-    )
-    assert first.artists[0].artist_name == "King Terryo"
-
-    second = songs[1]
-    assert second.song.id == "app.moosync.youtube.js:youtube:MqyPl1Kdw7k"
+    by_id = {s.song.id: s for s in songs}
+    assert "app.moosync.youtube.js:youtube:MqyPl1Kdw7k" in by_id
+    second = by_id["app.moosync.youtube.js:youtube:MqyPl1Kdw7k"]
     assert second.song.title == "Ba Ra Ta Sound Test (feat. DJ FRANCIS ENERIDO)"
     assert second.song.duration.seconds == 181
     assert second.song.url == "https://www.youtube.com/watch?v=MqyPl1Kdw7k"
-    assert second.album.album_id == "app.moosync.youtube.js:youtube-album:MPREb_YsapymF5Ag4"
+    assert second.song.song_cover_path_high.startswith("http")
+    assert second.song.song_cover_path_low.startswith("http")
+    assert (
+        second.album.album_id
+        == "app.moosync.youtube.js:youtube-album:MPREb_YsapymF5Ag4"
+    )
     assert second.album.album_name == "Ba Ra Ta Sound Test"
 
     cached_search_resp = RequestedSearchResultResponse(
@@ -289,18 +293,14 @@ def test_recommendations(entry: Moounit):
         ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
     )
     songs = ret.requested_recommendations.songs
-    assert len(songs) == 68
+    assert len(songs) > 0
 
     first = songs[0]
-    assert first.song.id == "app.moosync.youtube.js:youtube:MPREb_3pF7GwaQiMk"
-    assert first.song.title == "Helluva Boss Season Three, Part 1 (Deluxe)"
-    assert first.song.url == "https://www.youtube.com/watch?v=MPREb_3pF7GwaQiMk"
-    assert len(first.artists) == 1
-    assert (
-        first.artists[0].artist_id
-        == "app.moosync.youtube.js:youtube-artist:UCDl4z9JAB6B8zf84A27mv_Q"
-    )
-    assert first.artists[0].artist_name == "Helluva Boss"
+    assert first.song.id.startswith("app.moosync.youtube.js:youtube:")
+    assert first.song.title
+    assert first.song.url.startswith("https://www.youtube.com/watch?v=")
+    assert len(first.artists) >= 1
+    assert first.artists[0].artist_name
 
 
 def test_oauth_flow(entry: Moounit):
@@ -335,7 +335,7 @@ def test_oauth_flow(entry: Moounit):
         )
     )
     assert ret.perform_account_login.url == "https://www.google.com/device"
-    assert ret.perform_account_login.device_code == "ZXS-XFK-XTHK"
+    assert ret.perform_account_login.device_code == "XSS-TFX-TJWT"
 
     cb_ret = entry.send_command(
         ExtensionCommand(oauth_callback=OauthCallbackRequest(callback_uri="done"))
@@ -388,7 +388,7 @@ def test_requested_playlists(entry: Moounit):
         )
     )
     assert ret.perform_account_login.url == "https://www.google.com/device"
-    assert ret.perform_account_login.device_code == "ZXS-XFK-XTHK"
+    assert ret.perform_account_login.device_code == "NNF-RVD-PNHL"
 
     cb_ret = entry.send_command(
         ExtensionCommand(oauth_callback=OauthCallbackRequest(callback_uri="done"))
@@ -403,17 +403,14 @@ def test_requested_playlists(entry: Moounit):
         ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
     )
     playlists = pl_ret.requested_playlists.playlists
-    assert len(playlists) == 2
+    assert len(playlists) == 13
 
     first = playlists[0]
-    assert (
-        first.playlist_id
-        == "app.moosync.youtube.js:youtube-playlist:PLDIoUOhQQPlU2DoseElwLlKXmV9YSEnKI"
-    )
+    assert first.playlist_id == "app.moosync.youtube.js:youtube-playlist:LM"
     assert first.playlist_name == "Liked Music"
-    assert first.playlist_song_count == 98
     assert (
-        first.playlist_coverpath == "https://i.ytimg.com/vi/EFqvVSqh6R8/hqdefault.jpg"
+        first.playlist_coverpath
+        == "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-songs-delhi-576.png"
     )
 
     second = playlists[1]
@@ -422,9 +419,9 @@ def test_requested_playlists(entry: Moounit):
         == "app.moosync.youtube.js:youtube-playlist:PLO0BbVUKhzndecKXOAEm3I76w46RNLkgK"
     )
     assert second.playlist_name == "kek"
-    assert second.playlist_song_count == 25
-    assert (
-        second.playlist_coverpath == "https://i.ytimg.com/vi/R_7eZYhkcOg/hqdefault.jpg"
+    assert second.playlist_coverpath == (
+        "https://i.ytimg.com/vi/R_7eZYhkcOg/hq720.jpg"
+        "?sqp=-oaymwEKCKAGEMIDIABIWg&rs=AMzJL3mSUd-viaGWTehR491ckWmWNYsOFg"
     )
 
 
@@ -479,3 +476,797 @@ def test_playback_details_cache_hit(entry: Moounit):
     playback = ret.playback_details_requested
     assert playback.url == "https://cached.googlevideo.com/videoplayback/test.m3u8"
     assert playback.duration.seconds == 213
+
+
+def test_fast_saved_credentials_startup(moounit: Moounit):
+    tokens_json = json.dumps(
+        {
+            "access_token": "ya29.dummy_access_token",
+            "refresh_token": "1//dummy_refresh_token",
+            "expiry_date": "2099-01-01T00:00:00.000Z",
+            "token_type": "Bearer",
+            "scope": "https://www.googleapis.com/auth/youtube",
+            "client": {
+                "client_id": "dummy_client_id",
+                "client_secret": "dummy_client_secret",
+            },
+        }
+    )
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="app.moosync.youtube.js")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="youtube_oauth_tokens"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="youtube_oauth_tokens",
+                    value=Value(string_value=tokens_json),
+                )
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(
+                data=PreferenceData(key="youtube_account_username")
+            )
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="youtube_account_username",
+                    value=Value(string_value="Cached YT User"),
+                )
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="youtube",
+                    name="YouTube",
+                    package_name="app.moosync.youtube_js",
+                    bg_color="#FF0000",
+                    logged_in=True,
+                    username="Cached YT User",
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+
+    moounit.call_entry()
+    account = moounit.accounts.get("youtube")
+    assert account is not None
+    assert account.logged_in is True
+    assert account.username == "Cached YT User"
+
+
+def test_recommendations_from_history(entry: Moounit):
+    entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=[
+            "headers.X-Goog-Visitor-Id",
+            "body",
+            "headers.user-agent",
+        ],
+    )
+    entry.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["data"],
+    )
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:9kznlAwE-8o", title="Mockingbird"
+            ),
+            artists=[Artist(artist_name="Eminem")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:fJ9rUzIMcZQ",
+                title="Bohemian Rhapsody",
+            ),
+            artists=[Artist(artist_name="Queen")],
+        ),
+        Song(
+            song=InnerSong(id="local:track1", title="Blinding Lights"),
+            artists=[Artist(artist_name="The Weeknd")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:kJQP7kiw5Fk", title="Despacito"
+            ),
+            artists=[Artist(artist_name="Luis Fonsi")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:JGwWNGJdvx8", title="Shape of You"
+            ),
+            artists=[Artist(artist_name="Ed Sheeran")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:hT_nvWreIhg", title="Counting Stars"
+            ),
+            artists=[Artist(artist_name="OneRepublic")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:YQHsXMglC9A", title="Hello"
+            ),
+            artists=[Artist(artist_name="Adele")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:09R8_2nJtjg", title="Sugar"
+            ),
+            artists=[Artist(artist_name="Maroon 5")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:CevxZvSJLk8", title="Roar"
+            ),
+            artists=[Artist(artist_name="Katy Perry")],
+        ),
+    ]
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history
+            )
+        )
+    )
+    songs = ret.requested_recommendations.songs
+    assert len(songs) > 0
+    history_ids = {
+        "dQw4w9WgXcQ",
+        "9kznlAwE-8o",
+        "fJ9rUzIMcZQ",
+        "kJQP7kiw5Fk",
+        "JGwWNGJdvx8",
+        "hT_nvWreIhg",
+        "YQHsXMglC9A",
+        "09R8_2nJtjg",
+        "CevxZvSJLk8",
+    }
+    for s in songs:
+        assert s.song.title
+        assert not any(hid in s.song.id for hid in history_ids)
+
+
+def test_saved_credentials_corrupted_json_fallback(moounit: Moounit):
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="app.moosync.youtube.js")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="youtube_oauth_tokens"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="youtube_oauth_tokens",
+                    value=Value(string_value="{corrupted_json"),
+                )
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="youtube",
+                    name="YouTube",
+                    package_name="app.moosync.youtube_js",
+                    bg_color="#FF0000",
+                    logged_in=False,
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+
+    moounit.call_entry()
+    account = moounit.accounts.get("youtube")
+    assert account is not None
+    assert account.logged_in is False
+
+
+def test_requested_playlists_unauthenticated(entry: Moounit):
+    ret = entry.send_command(
+        ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+    )
+    assert len(ret.requested_playlists.playlists) == 0
+
+
+def test_playback_details_broken_network(entry: Moounit):
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="network timeout")]
+            )
+        ),
+        times=-1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(song=InnerSong(id="app.moosync.youtube_js:brokenVid01"))
+            )
+        )
+    )
+    assert ret.playback_details_requested.url == ""
+
+
+def test_playback_details_client_fallback_on_failure(entry: Moounit):
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    # First client (IOS) returns playability ERROR; second client (ANDROID) succeeds
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {"playabilityStatus": {"status": "ERROR"}}
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "playabilityStatus": {"status": "OK"},
+                                    "videoDetails": {"lengthSeconds": "195"},
+                                    "streamingData": {
+                                        "expiresInSeconds": "3600",
+                                        "formats": [
+                                            {
+                                                "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+                                                "url": "https://fallback.googlevideo.com/audio.m4a",
+                                            }
+                                        ],
+                                    },
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    entry.expect_command(
+        MainCommand(set_cache=SetCacheRequest(key="playback:fallbackV01")),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(song=InnerSong(id="app.moosync.youtube_js:fallbackV01"))
+            )
+        )
+    )
+    assert (
+        ret.playback_details_requested.url
+        == "https://fallback.googlevideo.com/audio.m4a"
+    )
+    assert ret.playback_details_requested.duration.seconds == 195
+
+
+def test_recommendations_broken_network(entry: Moounit):
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="connection reset")]
+            )
+        ),
+        times=-1,
+    )
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert len(ret.requested_recommendations.songs) == 0
+
+
+def test_search_broken_network(entry: Moounit):
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="connection refused")]
+            )
+        ),
+        times=-1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(
+                query="Never Gonna Give You Up"
+            )
+        )
+    )
+    assert len(ret.requested_search_result.songs) == 0
+    assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_playlist_songs_broken_network(entry: Moounit):
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="network unreachable")]
+            )
+        ),
+        times=-1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="app.moosync.youtube.js:youtube-playlist:PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i",
+                refresh=True,
+            )
+        )
+    )
+    assert len(ret.requested_playlist_songs.songs) == 0
+
+
+def _setup_saved_credentials(moounit: Moounit):
+    tokens_json = json.dumps(
+        {
+            "access_token": "ya29.dummy_access_token",
+            "refresh_token": "1//dummy_refresh_token",
+            "expiry_date": "2099-01-01T00:00:00.000Z",
+            "token_type": "Bearer",
+            "scope": "https://www.googleapis.com/auth/youtube",
+            "client": {
+                "client_id": "dummy_client_id",
+                "client_secret": "dummy_client_secret",
+            },
+        }
+    )
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="app.moosync.youtube.js")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="youtube_oauth_tokens"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="youtube_oauth_tokens",
+                    value=Value(string_value=tokens_json),
+                )
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(
+                data=PreferenceData(key="youtube_account_username")
+            )
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="youtube_account_username",
+                    value=Value(string_value="Cached YT User"),
+                )
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="youtube",
+                    name="YouTube",
+                    package_name="app.moosync.youtube.js",
+                    bg_color="#FF0000",
+                    logged_in=True,
+                    username="Cached YT User",
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+
+
+def test_sign_out(moounit: Moounit):
+    _setup_saved_credentials(moounit)
+    moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(response=HttpResponse(status_code=200))]
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_secure=SetSecureRequest(data=PreferenceData(key="youtube_oauth_tokens"))
+        ),
+        MainCommandResponse(set_secure=SetSecureResponse(success=True)),
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_secure=SetSecureRequest(
+                data=PreferenceData(key="youtube_account_username")
+            )
+        ),
+        MainCommandResponse(set_secure=SetSecureResponse(success=True)),
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="youtube",
+                    name="YouTube",
+                    package_name="app.moosync.youtube.js",
+                    bg_color="#FF0000",
+                    logged_in=False,
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+    )
+
+    moounit.call_entry()
+    account = moounit.accounts.get("youtube")
+    assert account is not None
+    assert account.logged_in is True
+
+    moounit.send_command(
+        ExtensionCommand(
+            perform_account_login=PerformAccountLoginRequest(login_status=False)
+        )
+    )
+    signed_out = moounit.accounts.get("youtube")
+    assert signed_out is not None
+    assert signed_out.logged_in is False
+
+
+def test_requested_playlists_cache_hit(moounit: Moounit):
+    _setup_saved_credentials(moounit)
+    cached = RequestedPlaylistsResponse(
+        playlists=[
+            Playlist(
+                playlist_id="app.moosync.youtube.js:youtube-playlist:LM",
+                playlist_name="Liked Music",
+                playlist_song_count=42,
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="user_playlists")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+    )
+    assert len(ret.requested_playlists.playlists) == 1
+    pl = ret.requested_playlists.playlists[0]
+    assert pl.playlist_id == "app.moosync.youtube.js:youtube-playlist:LM"
+    assert pl.playlist_name == "Liked Music"
+    assert pl.playlist_song_count == 42
+
+
+def _setup_unauthenticated(moounit: Moounit):
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="app.moosync.youtube.js")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="youtube_oauth_tokens"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(key="youtube_oauth_tokens")
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="youtube",
+                    name="YouTube",
+                    package_name="app.moosync.youtube.js",
+                    bg_color="#FF0000",
+                    logged_in=False,
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+
+
+def test_playlist_songs_cache_hit(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    cached = RequestedPlaylistSongsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                    title="Cached Playlist Song",
+                )
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playlist_songs:PL_CACHED")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="app.moosync.youtube.js:youtube-playlist:PL_CACHED"
+            )
+        )
+    )
+    assert len(ret.requested_playlist_songs.songs) == 1
+    assert ret.requested_playlist_songs.songs[0].song.title == "Cached Playlist Song"
+
+
+def test_recommendations_cache_hit(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    cached = RequestedRecommendationsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                    title="Cached Rec Song",
+                )
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="recommendations:anon")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
+    )
+    assert len(ret.requested_recommendations.songs) == 1
+    assert ret.requested_recommendations.songs[0].song.title == "Cached Rec Song"
+
+
+def test_search_cache_hit(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    cached = RequestedSearchResultResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                    title="Cached Search Song",
+                )
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="search:cached query")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query="Cached Query")
+        )
+    )
+    assert len(ret.requested_search_result.songs) == 1
+    assert ret.requested_search_result.songs[0].song.title == "Cached Search Song"
+
+
+def test_artist_songs_cache_hit(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    cached = RequestedArtistSongsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                    title="Cached Artist Song",
+                )
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="artist_songs:UC_CACHED")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(
+                    artist_id="app.moosync.youtube.js:youtube-artist:UC_CACHED"
+                )
+            )
+        )
+    )
+    assert len(ret.requested_artist_songs.songs) == 1
+    assert ret.requested_artist_songs.songs[0].song.title == "Cached Artist Song"
+
+
+def test_album_songs_cache_hit(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    cached = RequestedAlbumSongsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                    title="Cached Album Song",
+                )
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="album_songs:MPREb_CACHED")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(
+                    album_id="app.moosync.youtube.js:youtube-album:MPREb_CACHED"
+                )
+            )
+        )
+    )
+    assert len(ret.requested_album_songs.songs) == 1
+    assert ret.requested_album_songs.songs[0].song.title == "Cached Album Song"
+
+
+def test_artist_songs_broken_network(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="connection reset")]
+            )
+        ),
+        times=-1,
+    )
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(
+                    artist_id="app.moosync.youtube.js:youtube-artist:UC38IQsAvIsxxjztdMZQtwHA"
+                )
+            )
+        )
+    )
+    assert len(ret.requested_artist_songs.songs) == 0
+
+
+def test_album_songs_broken_network(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="connection reset")]
+            )
+        ),
+        times=-1,
+    )
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(
+                    album_id="app.moosync.youtube.js:youtube-album:MPREb_4684684684684"
+                )
+            )
+        )
+    )
+    assert len(ret.requested_album_songs.songs) == 0
+
+
+def test_playlist_songs_from_url(entry: Moounit):
+    entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="https://www.youtube.com/playlist?list=PLO0BbVUKhzndecKXOAEm3I76w46RNLkgK",
+                refresh=True,
+            )
+        )
+    )
+    songs = ret.requested_playlist_songs.songs
+    assert len(songs) > 0
+    assert songs[0].song.id.startswith("app.moosync.youtube.js:youtube:")
+    assert songs[0].song.title

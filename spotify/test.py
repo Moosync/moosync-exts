@@ -12,13 +12,19 @@ from core.types.protos.extensions_pb2 import (
     ExtensionCommand,
     ExtensionCommandResponse,
     GetCacheRequest,
+    GetAnalyticsRequest,
+    GetAnalyticsResponse,
     GetCacheResponse,
+    GetListeningHistoryRequest,
+    GetListeningHistoryResponse,
     GetPreferenceRequest,
     GetPreferenceResponse,
     GetProcessStatusRequest,
     GetProcessStatusResponse,
     GetSecureRequest,
     GetSecureResponse,
+    GetTopArtistsRequest,
+    GetTopArtistsResponse,
     HttpRequest,
     HttpResponse,
     HttpResult,
@@ -52,6 +58,8 @@ from core.types.protos.extensions_pb2 import (
     RequestedSongFromIdRequest,
     SetAccountRequest,
     SetAccountResponse,
+    SetCacheRequest,
+    SetCacheResponse,
     SetSecureRequest,
     SetSecureResponse,
 )
@@ -65,14 +73,19 @@ from core.types.protos.preferences_pb2 import (
 )
 from core.types.protos.songs_pb2 import (
     Album,
+    AnalyticsQueryOptions,
     Artist,
+    ArtistAnalytics,
     InnerSong,
+    ListeningHistoryEntry,
     Playlist,
     SearchResult,
     Song,
+    SongAnalytics,
 )
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Struct, Value
+from google.protobuf.wrappers_pb2 import StringValue
 from moounit import Moounit
 
 
@@ -274,12 +287,12 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
     tokens_struct["access_token"] = ACCESS_TOKEN
     tokens_struct["refresh_token"] = REFRESH_TOKEN
     tokens_struct["expires_in"] = 3600
-    tokens_struct["expires_at"] = 2500000000000
+    tokens_struct["expires_at"] = 0
     tokens_struct["scope"] = "user-read-private"
 
     moounit.replay_ignore(
         BatchHttpRequest(),
-        ignore_fields=["requests.headers"],
+        ignore_fields=["requests.headers", "requests.body"],
     )
     moounit.replay_ignore(
         MainCommand(),
@@ -435,7 +448,7 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
 
 def test_get_provider_scopes(entry: Moounit):
     scopes = list(entry.manifest.scopes)
-    assert len(scopes) == 10
+    assert len(scopes) == 11
 
 
 def test_can_play_non_spotify(entry: Moounit):
@@ -456,7 +469,9 @@ def test_can_play_not_premium(entry: Moounit):
         ExtensionCommand(
             can_play=CanPlayRequest(
                 src="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
-                song=Song(song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")),
+                song=Song(
+                    song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")
+                ),
             )
         )
     )
@@ -514,7 +529,9 @@ def test_player_methods_unauthorized(entry: Moounit):
         ExtensionCommand(
             can_play=CanPlayRequest(
                 src="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-                song=Song(song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")),
+                song=Song(
+                    song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")
+                ),
             )
         )
     )
@@ -565,7 +582,9 @@ def test_soloist_pairing(authed_entry: Moounit):
         ExtensionCommand(
             can_play=CanPlayRequest(
                 src="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-                song=Song(song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")),
+                song=Song(
+                    song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")
+                ),
             )
         )
     )
@@ -621,7 +640,9 @@ def test_soloist_pairing(authed_entry: Moounit):
         ExtensionCommand(
             can_play=CanPlayRequest(
                 src="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-                song=Song(song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")),
+                song=Song(
+                    song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")
+                ),
             )
         )
     )
@@ -792,6 +813,28 @@ def test_song_from_id(authed_entry: Moounit):
 
 
 def test_recommendations(authed_entry: Moounit):
+    authed_entry.expect_command(
+        command=MainCommand(
+            get_listening_history=GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(limit=25)
+            )
+        ),
+        response=MainCommandResponse(
+            get_listening_history=GetListeningHistoryResponse(entries=[])
+        ),
+    )
+    authed_entry.expect_command(
+        command=MainCommand(
+            get_analytics=GetAnalyticsRequest(options=AnalyticsQueryOptions(limit=15))
+        ),
+        response=MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+    )
+    authed_entry.expect_command(
+        command=MainCommand(
+            get_top_artists=GetTopArtistsRequest(options=AnalyticsQueryOptions(limit=5))
+        ),
+        response=MainCommandResponse(get_top_artists=GetTopArtistsResponse(artists=[])),
+    )
     ret = authed_entry.send_command(
         ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
     )
@@ -804,7 +847,9 @@ def test_soloist_playback(authed_entry: Moounit):
         ExtensionCommand(
             can_play=CanPlayRequest(
                 src="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-                song=Song(song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")),
+                song=Song(
+                    song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")
+                ),
             )
         )
     )
@@ -855,7 +900,9 @@ def test_soloist_playback(authed_entry: Moounit):
         ExtensionCommand(
             player_load_track=PlayerLoadTrackRequest(
                 src="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-                song=Song(song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")),
+                song=Song(
+                    song=InnerSong(id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC")
+                ),
             )
         )
     )
@@ -1160,3 +1207,1859 @@ def test_logout_clears_playlists(moounit: Moounit):
             ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
         )
     assert "Not logged in" in str(exc_info.value)
+
+
+def test_recommendations_from_history(authed_entry: Moounit):
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:0VjIjW4GlUZAMYd2vXMi3b",
+                title="Blinding Lights",
+            ),
+            artists=[Artist(artist_name="The Weeknd")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:7qiZfU4dY1lWllzX7mPBI3",
+                title="Shape of You",
+            ),
+            artists=[Artist(artist_name="Ed Sheeran")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:3n3Ppam7vgaVa1iaRUc9Lp",
+                title="Mr. Brightside",
+            ),
+            artists=[Artist(artist_name="The Killers")],
+        ),
+        Song(
+            song=InnerSong(
+                id="local:track1",
+                title="Bohemian Rhapsody",
+            ),
+            artists=[Artist(artist_name="Queen")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:1301WleyT98MSxVHPZCA6M",
+                title="Smells Like Teen Spirit",
+            ),
+            artists=[Artist(artist_name="Nirvana")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:6habFhsOp2NvshLv26DqMb",
+                title="Despacito",
+            ),
+            artists=[Artist(artist_name="Luis Fonsi")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:2takcwOaAZWiXQijPHIx7B",
+                title="Time is Running Out",
+            ),
+            artists=[Artist(artist_name="Muse")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:3AJwUDP919kvQ9QcozQPxg",
+                title="Yellow",
+            ),
+            artists=[Artist(artist_name="Coldplay")],
+        ),
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:7GhIk7Il098yCjg4BQjzvb",
+                title="Uptown Funk",
+            ),
+            artists=[Artist(artist_name="Mark Ronson")],
+        ),
+    ]
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history
+            )
+        )
+    )
+    assert ret.HasField("requested_recommendations")
+    songs = ret.requested_recommendations.songs
+    assert len(songs) > 0
+    history_ids = {
+        "4uLU6hMCjMI75M1A2tKUQC",
+        "0VjIjW4GlUZAMYd2vXMi3b",
+        "7qiZfU4dY1lWllzX7mPBI3",
+        "3n3Ppam7vgaVa1iaRUc9Lp",
+        "1301WleyT98MSxVHPZCA6M",
+        "6habFhsOp2NvshLv26DqMb",
+        "2takcwOaAZWiXQijPHIx7B",
+        "3AJwUDP919kvQ9QcozQPxg",
+        "7GhIk7Il098yCjg4BQjzvb",
+    }
+    for s in songs:
+        assert s.song.title
+        assert not any(hid in s.song.id for hid in history_ids)
+
+
+def test_recommendations_broken_network(authed_entry: Moounit):
+    authed_entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    authed_entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="network timeout")]
+            )
+        ),
+        times=-1,
+    )
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert ret.HasField("requested_recommendations")
+    assert len(ret.requested_recommendations.songs) == 0
+
+
+def test_search_broken_network(authed_entry: Moounit):
+    authed_entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    authed_entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="connection refused")]
+            )
+        ),
+        times=-1,
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(
+                query="broken_network_query"
+            )
+        )
+    )
+    assert ret.HasField("requested_search_result")
+    assert len(ret.requested_search_result.songs) == 0
+
+
+def _ignore_spotapi_dynamic_fields(moounit: Moounit):
+    moounit.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].url"],
+        regex=r"totp=\d+&totpServer=\d+&totpVer=\d+|web-player\.[0-9a-f]+\.js",
+    )
+    moounit.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=[
+            "requests[0].headers.authorization",
+            "requests[0].headers.client-token",
+        ],
+    )
+    moounit.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+
+
+def test_spotapi_unauthenticated_song_from_id(entry: Moounit):
+    _ignore_spotapi_dynamic_fields(entry)
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_song_from_id=RequestedSongFromIdRequest(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        )
+    )
+    assert ret.HasField("requested_song_from_id")
+    assert ret.requested_song_from_id.song.song.title == "Never Gonna Give You Up"
+
+
+def test_spotapi_unauthenticated_album_songs(entry: Moounit):
+    _ignore_spotapi_dynamic_fields(entry)
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id="spotify:album:4C4LvbYS0pxXLW5sGD9EK5")
+            )
+        )
+    )
+    assert ret.HasField("requested_album_songs")
+    assert len(ret.requested_album_songs.songs) > 0
+
+
+def test_spotapi_unauthenticated_artist_songs(entry: Moounit):
+    _ignore_spotapi_dynamic_fields(entry)
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id="spotify:artist:0gxyHStUsqpMadRV0Di1Qt")
+            )
+        )
+    )
+    assert ret.HasField("requested_artist_songs")
+    assert len(ret.requested_artist_songs.songs) > 0
+
+
+def test_spotapi_unauthenticated_playlist_songs(entry: Moounit):
+    _ignore_spotapi_dynamic_fields(entry)
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
+            )
+        )
+    )
+    assert ret.HasField("requested_playlist_songs")
+    assert len(ret.requested_playlist_songs.songs) > 0
+
+
+def test_spotapi_unauthenticated_search(entry: Moounit):
+    _ignore_spotapi_dynamic_fields(entry)
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query="Rick Astley")
+        )
+    )
+    assert ret.HasField("requested_search_result")
+    assert len(ret.requested_search_result.songs) > 0
+
+
+def test_unauthenticated_requested_playlists(entry: Moounit):
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+        )
+    assert "Not logged in" in str(exc_info.value)
+
+
+def test_spotapi_unauthenticated_recommendations(entry: Moounit):
+    _ignore_spotapi_dynamic_fields(entry)
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert ret.HasField("requested_recommendations")
+    assert len(ret.requested_recommendations.songs) > 0
+    returned_ids = {s.song.id for s in ret.requested_recommendations.songs}
+    assert "spotify:track:4uLU6hMCjMI75M1A2tKUQC" not in returned_ids
+
+
+def test_official_api_failure_falls_back_to_spotapi(authed_entry: Moounit):
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].headers", "requests[0].body"],
+    )
+    # 1. SpotApi Pathfinder getTrack succeeds
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://api-partner.spotify.com/pathfinder/v2/query",
+                        method="POST",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "trackUnion": {
+                                            "name": "Never Gonna Give You Up",
+                                            "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                                            "duration": {"totalMilliseconds": 213573},
+                                            "artists": {
+                                                "items": [
+                                                    {
+                                                        "profile": {
+                                                            "name": "Rick Astley"
+                                                        },
+                                                        "uri": (
+                                                            "spotify:artist:"
+                                                            "0gxyHStUsqpMadRV0Di1Qt"
+                                                        ),
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    }
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 2. Official Web API / OAuth requests fail with 403
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://accounts.spotify.com/api/token",
+                        method="POST",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(response=HttpResponse(status_code=403, body=b"{}"))
+                ]
+            )
+        ),
+        times=-1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://api.spotify.com/v1/tracks/4uLU6hMCjMI75M1A2tKUQC",
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(response=HttpResponse(status_code=403, body=b"{}"))
+                ]
+            )
+        ),
+        times=-1,
+    )
+    # 3. SpotApi reads cached web_session (far-future expiry so no open.spotify.com scrape needed)
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {
+                "getTrack": "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b"
+            },
+        }
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    authed_entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_song_from_id=RequestedSongFromIdRequest(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        )
+    )
+    assert ret.HasField("requested_song_from_id")
+    assert ret.requested_song_from_id.song.song.title == "Never Gonna Give You Up"
+    assert ret.requested_song_from_id.song.artists[0].artist_name == "Rick Astley"
+
+
+def _setup_spotapi_fallback_mocks(
+    authed_entry: Moounit,
+    cache_key: str | None,
+    spotapi_body: dict,
+    hashes: dict[str, str] | None = None,
+):
+    spotapi_url = (
+        "https://spclient.wg.spotify.com/playlistextender/extendp/"
+        if "recommendedTracks" in spotapi_body
+        else "https://api-partner.spotify.com/pathfinder/v2/query"
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].headers", "requests[0].body"],
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].url"],
+        regex=r"api\.spotify\.com/.*",
+    )
+    # 1. SpotApi request succeeds
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url=spotapi_url, method="POST")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(spotapi_body).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 2. Official Web API & OAuth requests fail with 403
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://accounts.spotify.com/api/token",
+                        method="POST",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(response=HttpResponse(status_code=403, body=b"{}"))
+                ]
+            )
+        ),
+        times=-1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url="https://api.spotify.com/", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(response=HttpResponse(status_code=403, body=b"{}"))
+                ]
+            )
+        ),
+        times=-1,
+    )
+    if cache_key is not None:
+        authed_entry.expect_command(
+            MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+            MainCommandResponse(get_cache=GetCacheResponse()),
+            times=1,
+        )
+        authed_entry.replay_ignore(
+            request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+        )
+        authed_entry.expect_command(
+            MainCommand(set_cache=SetCacheRequest(key=cache_key)),
+            MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+            times=1,
+        )
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": hashes or {},
+        }
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+
+
+def _sample_pathfinder_track():
+    return {
+        "name": "Never Gonna Give You Up",
+        "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "duration": {"totalMilliseconds": 213573},
+        "artists": {
+            "items": [
+                {
+                    "profile": {"name": "Rick Astley"},
+                    "uri": "spotify:artist:0gxyHStUsqpMadRV0Di1Qt",
+                }
+            ]
+        },
+    }
+
+
+def test_album_songs_fallback_to_spotapi(authed_entry: Moounit):
+    _setup_spotapi_fallback_mocks(
+        authed_entry,
+        cache_key="app.moosync.spotify.album_songs:4C4LvbYS0pxXLW5sGD9EK5:",
+        spotapi_body={
+            "data": {
+                "albumUnion": {
+                    "name": "Whenever You Need Somebody",
+                    "uri": "spotify:album:4C4LvbYS0pxXLW5sGD9EK5",
+                    "tracksV2": {"items": [{"track": _sample_pathfinder_track()}]},
+                }
+            }
+        },
+        hashes={
+            "getAlbum": "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f"
+        },
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id="4C4LvbYS0pxXLW5sGD9EK5")
+            )
+        )
+    )
+    assert ret.HasField("requested_album_songs")
+    assert len(ret.requested_album_songs.songs) == 1
+    assert ret.requested_album_songs.songs[0].song.title == "Never Gonna Give You Up"
+
+
+def test_playlist_songs_fallback_to_spotapi(authed_entry: Moounit):
+    _setup_spotapi_fallback_mocks(
+        authed_entry,
+        cache_key="app.moosync.spotify.playlist_songs:37i9dQZF1E8UJ1xRHXd2z2:",
+        spotapi_body={
+            "data": {
+                "playlistV2": {
+                    "content": {
+                        "items": [{"itemV2": {"data": _sample_pathfinder_track()}}]
+                    }
+                }
+            }
+        },
+        hashes={
+            "fetchPlaylistContents": (
+                "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf"
+            )
+        },
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="37i9dQZF1E8UJ1xRHXd2z2"
+            )
+        )
+    )
+    assert ret.HasField("requested_playlist_songs")
+    assert len(ret.requested_playlist_songs.songs) == 1
+    assert ret.requested_playlist_songs.songs[0].song.title == "Never Gonna Give You Up"
+
+
+def test_artist_songs_fallback_to_spotapi(authed_entry: Moounit):
+    _setup_spotapi_fallback_mocks(
+        authed_entry,
+        cache_key="app.moosync.spotify.artist_songs:0gxyHStUsqpMadRV0Di1Qt:",
+        spotapi_body={
+            "data": {
+                "artistUnion": {
+                    "discography": {
+                        "topTracks": {"items": [{"track": _sample_pathfinder_track()}]}
+                    }
+                }
+            }
+        },
+        hashes={
+            "queryArtistOverview": (
+                "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7"
+            )
+        },
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id="0gxyHStUsqpMadRV0Di1Qt")
+            )
+        )
+    )
+    assert ret.HasField("requested_artist_songs")
+    assert len(ret.requested_artist_songs.songs) == 1
+    assert ret.requested_artist_songs.songs[0].song.title == "Never Gonna Give You Up"
+
+
+def test_search_fallback_to_spotapi(authed_entry: Moounit):
+    _setup_spotapi_fallback_mocks(
+        authed_entry,
+        cache_key="app.moosync.spotify.search:rick astley",
+        spotapi_body={
+            "data": {
+                "searchV2": {
+                    "tracksV2": {
+                        "items": [{"item": {"data": _sample_pathfinder_track()}}]
+                    }
+                }
+            }
+        },
+        hashes={"searchDesktop": "0" * 64},
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query="Rick Astley")
+        )
+    )
+    assert ret.HasField("requested_search_result")
+    assert len(ret.requested_search_result.songs) == 1
+    assert ret.requested_search_result.songs[0].song.title == "Never Gonna Give You Up"
+
+
+def test_recommendations_fallback_to_spotapi(authed_entry: Moounit):
+    _setup_spotapi_fallback_mocks(
+        authed_entry,
+        cache_key=None,
+        spotapi_body={
+            "recommendedTracks": [
+                {
+                    "id": "2Lz4iCypeUTy62CP3Xwk6i",
+                    "originalId": "spotify:track:2Lz4iCypeUTy62CP3Xwk6i",
+                    "name": "Stayin' Alive",
+                    "artists": [{"id": "1LZEQNv7sE11VDY3SdxQeN", "name": "Bee Gees"}],
+                }
+            ]
+        },
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=(
+                    "app.moosync.spotify.spotapi:radio:"
+                    "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(
+                    value="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
+                ).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    authed_entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key=(
+                    "app.moosync.spotify.recommendations:"
+                    "app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert ret.HasField("requested_recommendations")
+    assert len(ret.requested_recommendations.songs) == 1
+    assert ret.requested_recommendations.songs[0].song.title == "Stayin' Alive"
+
+
+def test_song_from_id_cache_hit_skips_network(entry: Moounit):
+    cached_song = Song(
+        song=InnerSong(
+            id="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+            title="Cached Never Gonna Give You Up",
+        ),
+        artists=[Artist(artist_name="Rick Astley")],
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached_song.SerializeToString())
+        ),
+        times=1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_song_from_id=RequestedSongFromIdRequest(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        )
+    )
+    assert ret.HasField("requested_song_from_id")
+    assert (
+        ret.requested_song_from_id.song.song.title == "Cached Never Gonna Give You Up"
+    )
+
+
+def test_recommendations_refresh_bypasses_cache(entry: Moounit):
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {},
+        }
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=(
+                    "app.moosync.spotify.spotapi:radio:"
+                    "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(
+                    value="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
+                ).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "recommendedTracks": [
+                                        {
+                                            "id": "2Lz4iCypeUTy62CP3Xwk6i",
+                                            "originalId": (
+                                                "spotify:track:2Lz4iCypeUTy62CP3Xwk6i"
+                                            ),
+                                            "name": "Fresh Refreshed Track",
+                                            "artists": [
+                                                {
+                                                    "id": "1LZEQNv7sE11VDY3SdxQeN",
+                                                    "name": "Bee Gees",
+                                                }
+                                            ],
+                                        }
+                                    ]
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key=(
+                    "app.moosync.spotify.recommendations:"
+                    "app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert len(ret.requested_recommendations.songs) == 1
+    assert ret.requested_recommendations.songs[0].song.title == "Fresh Refreshed Track"
+
+
+def test_spotapi_album_songs_pagination(entry: Moounit):
+    page_token = json.dumps(
+        {
+            "limit": 50,
+            "offset": 50,
+            "token": None,
+            "is_first": False,
+            "is_valid": True,
+        }
+    )
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {
+                "getAlbum": (
+                    "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f"
+                )
+            },
+        }
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=f"app.moosync.spotify.album_songs:4C4LvbYS0pxXLW5sGD9EK5:{page_token}"
+            )
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(
+        request=BatchHttpRequest(), ignore_fields=["requests[0].headers"]
+    )
+    entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://api-partner.spotify.com/pathfinder/v2/query",
+                        method="POST",
+                        body=json.dumps(
+                            {
+                                "variables": {
+                                    "uri": "spotify:album:4C4LvbYS0pxXLW5sGD9EK5",
+                                    "locale": "",
+                                    "offset": 50,
+                                    "limit": 50,
+                                },
+                                "operationName": "getAlbum",
+                                "extensions": {
+                                    "persistedQuery": {
+                                        "version": 1,
+                                        "sha256Hash": (
+                                            "0b6ce3511e1b02e4a40fa95440f992ac"
+                                            "be85080eb308af9194322d708fc1914f"
+                                        ),
+                                    }
+                                },
+                            },
+                            separators=(",", ":"),
+                        ).encode("utf-8"),
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "albumUnion": {
+                                            "name": "Whenever You Need Somebody",
+                                            "uri": "spotify:album:4C4LvbYS0pxXLW5sGD9EK5",
+                                            "tracksV2": {
+                                                "items": [
+                                                    {
+                                                        "track": _sample_pathfinder_track()
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    }
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key=f"app.moosync.spotify.album_songs:4C4LvbYS0pxXLW5sGD9EK5:{page_token}"
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id="4C4LvbYS0pxXLW5sGD9EK5"),
+                page_token=page_token,
+            )
+        )
+    )
+    assert len(ret.requested_album_songs.songs) == 1
+    assert json.loads(ret.requested_album_songs.next_page_token)["offset"] == 100
+
+
+def _sample_rspotify_track(track_id: str, name: str, artist_id: str, artist_name: str):
+    return {
+        "id": track_id,
+        "name": name,
+        "duration_ms": 213573,
+        "disc_number": 1,
+        "track_number": 1,
+        "explicit": False,
+        "is_local": False,
+        "is_playable": True,
+        "popularity": 80,
+        "external_ids": {},
+        "external_urls": {},
+        "href": "",
+        "preview_url": None,
+        "type": "track",
+        "uri": f"spotify:track:{track_id}",
+        "available_markets": [],
+        "artists": [
+            {
+                "id": artist_id,
+                "name": artist_name,
+                "external_urls": {},
+                "href": "",
+                "type": "artist",
+                "uri": f"spotify:artist:{artist_id}",
+            }
+        ],
+        "album": {
+            "id": "4C4LvbYS0pxXLW5sGD9EK5",
+            "name": "Sample Album",
+            "album_type": "album",
+            "artists": [],
+            "available_markets": [],
+            "external_urls": {},
+            "href": "",
+            "images": [],
+            "is_playable": True,
+            "release_date": "1987",
+            "release_date_precision": "year",
+            "total_tracks": 10,
+            "type": "album",
+            "uri": "spotify:album:4C4LvbYS0pxXLW5sGD9EK5",
+        },
+    }
+
+
+def test_recommendations_empty_history(authed_entry: Moounit):
+    authed_entry.expect_command(
+        MainCommand(
+            get_listening_history=GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(limit=25)
+            )
+        ),
+        MainCommandResponse(get_listening_history=GetListeningHistoryResponse()),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(options=AnalyticsQueryOptions(limit=15))
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse()),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_top_artists=GetTopArtistsRequest(options=AnalyticsQueryOptions(limit=5))
+        ),
+        MainCommandResponse(get_top_artists=GetTopArtistsResponse()),
+        times=1,
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].headers", "requests[0].body"],
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].url"],
+        regex=r"api\.spotify\.com/.*",
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url="https://api.spotify.com/", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "items": [
+                                        _sample_rspotify_track(
+                                            "4uLU6hMCjMI75M1A2tKUQC",
+                                            "Never Gonna Give You Up",
+                                            "0gxyHStUsqpMadRV0Di1Qt",
+                                            "Rick Astley",
+                                        )
+                                    ],
+                                    "href": "",
+                                    "limit": 20,
+                                    "next": None,
+                                    "offset": 0,
+                                    "previous": None,
+                                    "total": 1,
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(key="app.moosync.spotify.recommendations")
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=[], refresh=True
+            )
+        )
+    )
+    assert len(ret.requested_recommendations.songs) == 1
+    assert (
+        ret.requested_recommendations.songs[0].song.title == "Never Gonna Give You Up"
+    )
+
+
+def test_recommendations_local_seed_without_artist(authed_entry: Moounit):
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].headers", "requests[0].body"],
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].url"],
+        regex=r"api\.spotify\.com/.*",
+    )
+    # 1. Track search for "Bohemian Rhapsody" resolves Queen artist ID
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url="https://api.spotify.com/", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "tracks": {
+                                        "href": "",
+                                        "items": [
+                                            _sample_rspotify_track(
+                                                "7tFiyTwD0nx5a1eklYtX2J",
+                                                "Bohemian Rhapsody",
+                                                "1dfeR4HaWDbWqFHLkxsg1d",
+                                                "Queen",
+                                            )
+                                        ],
+                                        "limit": 3,
+                                        "next": None,
+                                        "offset": 0,
+                                        "previous": None,
+                                        "total": 1,
+                                    }
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 2. artist_top_tracks for Queen returns a different track
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url="https://api.spotify.com/", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "tracks": [
+                                        _sample_rspotify_track(
+                                            "5T8EDUDqKcs6OSOwEsfqG7",
+                                            "Don't Stop Me Now",
+                                            "1dfeR4HaWDbWqFHLkxsg1d",
+                                            "Queen",
+                                        )
+                                    ]
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="app.moosync.spotify.recommendations:local:bohemian"
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    history = [
+        Song(
+            song=InnerSong(id="local:bohemian", title="Bohemian Rhapsody"),
+            artists=[],
+        )
+    ]
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert len(ret.requested_recommendations.songs) == 1
+    assert ret.requested_recommendations.songs[0].song.title == "Don't Stop Me Now"
+
+
+def test_spotapi_401_refreshes_session_and_retries(entry: Moounit):
+    stale_session = json.dumps(
+        {
+            "access_token": "stale_token",
+            "client_id": "stale_client",
+            "client_token": "stale_ct",
+            "expires_at_ms": 9999999999999,
+            "hashes": {
+                "getTrack": (
+                    "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b"
+                )
+            },
+        }
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    # First get_cache returns stale session; after 401 + clear_session(), second get_cache misses
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=stale_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    # 1. Pathfinder with stale token -> 401
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(response=HttpResponse(status_code=401, body=b"{}"))
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 2. open.spotify.com HTML
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=(
+                                b'<script src="https://open.spotifycdn.com/cdn/build/'
+                                b'web-player/web-player.deadbeef.js"></script>'
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 3. web-player JS bundle
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=(
+                                b'{secret:"abc",version:61}'
+                                b'("getTrack","query",'
+                                b'"e7b1bf4e95cb3d733d48b442f93006e9'
+                                b'712fd504e8b88d7a82e6e3bac9306a6b")'
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 4. open.spotify.com/api/token
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "accessToken": "fresh_token",
+                                    "clientId": "fresh_client",
+                                    "accessTokenExpirationTimestampMs": 9999999999999,
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 5. clienttoken
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {"granted_token": {"token": "fresh_ct"}}
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 6. Retry Pathfinder getTrack -> 200 OK
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {"data": {"trackUnion": _sample_pathfinder_track()}}
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_song_from_id=RequestedSongFromIdRequest(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        )
+    )
+    assert ret.requested_song_from_id.song.song.title == "Never Gonna Give You Up"
+
+
+def test_spotapi_album_by_name_fallback(entry: Moounit):
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {
+                "searchDesktop": "0" * 64,
+                "getAlbum": (
+                    "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f"
+                ),
+            },
+        }
+    )
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="app.moosync.spotify.album_songs::")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    # 1. searchDesktop resolves album URI
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "searchV2": {
+                                            "albumsV2": {
+                                                "items": [
+                                                    {
+                                                        "data": {
+                                                            "name": (
+                                                                "Whenever You Need"
+                                                                " Somebody"
+                                                            ),
+                                                            "uri": (
+                                                                "spotify:album:"
+                                                                "4C4LvbYS0pxXLW5sGD9EK5"
+                                                            ),
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    # 2. getAlbum returns tracks
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "albumUnion": {
+                                            "name": "Whenever You Need Somebody",
+                                            "uri": "spotify:album:4C4LvbYS0pxXLW5sGD9EK5",
+                                            "tracksV2": {
+                                                "items": [
+                                                    {
+                                                        "track": _sample_pathfinder_track()
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    }
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    entry.expect_command(
+        MainCommand(set_cache=SetCacheRequest(key="app.moosync.spotify.album_songs::")),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_name="Whenever You Need Somebody")
+            )
+        )
+    )
+    assert len(ret.requested_album_songs.songs) == 1
+    assert ret.requested_album_songs.songs[0].song.title == "Never Gonna Give You Up"
+
+
+def test_spotapi_malformed_json_returns_error(entry: Moounit):
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {
+                "getTrack": (
+                    "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b"
+                )
+            },
+        }
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+            )
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(status_code=200, body=b"{invalid json")
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(
+                requested_song_from_id=RequestedSongFromIdRequest(
+                    id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        )
+    assert "SpotApi HTTP error" in str(exc_info.value)
+
+
+def test_soloist_dual_instance_guard_when_not_running(authed_entry: Moounit):
+    # Even when logged in as Premium, if our own Soloist child process is not running,
+    # player_play/pause/seek must not send commands to an unrelated Soloist instance.
+    for cmd in [
+        ExtensionCommand(player_play=PlayerPlayRequest()),
+        ExtensionCommand(player_pause=PlayerPauseRequest()),
+        ExtensionCommand(player_seek=PlayerSeekRequest(position=Duration(seconds=10))),
+    ]:
+        with pytest.raises(Exception) as exc_info:
+            authed_entry.send_command(cmd)
+        assert "Soloist" in str(exc_info.value)
+
+
+def test_recommendations_uses_analytics_when_no_related_songs(authed_entry: Moounit):
+    skipped_song = Song(
+        song=InnerSong(id="app.moosync.spotify:skip123", title="Skipped Track"),
+        artists=[Artist(artist_id="skipArtist", artist_name="Skipped Artist")],
+    )
+    completed_song = Song(
+        song=InnerSong(
+            id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+            title="Never Gonna Give You Up",
+        ),
+        artists=[Artist(artist_id="0gxyHStUsqpMadRV0Di1Qt", artist_name="Rick Astley")],
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_listening_history=GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(limit=25)
+            )
+        ),
+        MainCommandResponse(
+            get_listening_history=GetListeningHistoryResponse(
+                entries=[
+                    ListeningHistoryEntry(
+                        id=1,
+                        song_id="app.moosync.spotify:skip123",
+                        skipped=True,
+                        completed=False,
+                        song=skipped_song,
+                    ),
+                    ListeningHistoryEntry(
+                        id=2,
+                        song_id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                        skipped=False,
+                        completed=True,
+                        song=completed_song,
+                    ),
+                ]
+            )
+        ),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(options=AnalyticsQueryOptions(limit=15))
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse()),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_top_artists=GetTopArtistsRequest(options=AnalyticsQueryOptions(limit=5))
+        ),
+        MainCommandResponse(get_top_artists=GetTopArtistsResponse()),
+        times=1,
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].headers", "requests[0].body"],
+    )
+    authed_entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["requests[0].url"],
+        regex=r"api\.spotify\.com/.*",
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url="https://api.spotify.com/", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "tracks": [
+                                        _sample_rspotify_track(
+                                            "5T8EDUDqKcs6OSOwEsfqG7",
+                                            "Together Forever",
+                                            "0gxyHStUsqpMadRV0Di1Qt",
+                                            "Rick Astley",
+                                        )
+                                    ]
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(key="app.moosync.spotify.recommendations")
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=[], refresh=True
+            )
+        )
+    )
+    assert len(ret.requested_recommendations.songs) == 1
+    assert ret.requested_recommendations.songs[0].song.title == "Together Forever"
+
+
+def test_recommendations_ignores_analytics_when_related_songs_passed(entry: Moounit):
+    # Explicitly does NOT register any get_listening_history / get_analytics / get_top_artists
+    # expectations: if analytics were queried when related_songs is non-empty, moounit would fail.
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {},
+        }
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=(
+                    "app.moosync.spotify.spotapi:radio:"
+                    "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(
+                    value="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
+                ).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "recommendedTracks": [
+                                        {
+                                            "id": "2Lz4iCypeUTy62CP3Xwk6i",
+                                            "originalId": (
+                                                "spotify:track:2Lz4iCypeUTy62CP3Xwk6i"
+                                            ),
+                                            "name": "Stayin' Alive",
+                                            "artists": [
+                                                {
+                                                    "id": "1LZEQNv7sE11VDY3SdxQeN",
+                                                    "name": "Bee Gees",
+                                                }
+                                            ],
+                                        }
+                                    ]
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key=(
+                    "app.moosync.spotify.recommendations:"
+                    "app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
+                )
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    history = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC",
+                title="Never Gonna Give You Up",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=history, refresh=True
+            )
+        )
+    )
+    assert len(ret.requested_recommendations.songs) == 1
+    assert ret.requested_recommendations.songs[0].song.title == "Stayin' Alive"

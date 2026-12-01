@@ -68,10 +68,6 @@ def test_login(entry: Moounit):
         "http://www.last.fm/api/auth/?"
         "api_key=85ac9a982f718673f1cdbb9d8d6fba19&cb=https://moosync.app/lastfm"
     )
-    entry.expect_command(
-        MainCommand(open_external_url=pb.OpenExternalUrlRequest(url=url)),
-        MainCommandResponse(open_external_url=pb.OpenExternalUrlResponse(success=True)),
-    )
     ret = entry.send_command(
         ExtensionCommand(
             perform_account_login=pb.PerformAccountLoginRequest(

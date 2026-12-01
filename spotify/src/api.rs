@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
-use moosync_edk::{MoosyncError, MoosyncResult, info};
+use moosync_edk::info;
 use oauth2::{
     AuthUrl, AuthorizationCode, Client, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields,
     EndpointNotSet, EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
@@ -13,9 +13,9 @@ use oauth2::{
 use rspotify::{
     AuthCodePkceSpotify, Token,
     clients::OAuthClient,
-    model::SubscriptionLevel,
     model::{
-        AlbumId, ArtistId, PlaylistId, SearchType, SimplifiedArtist, TrackId,
+        AlbumId, ArtistId, Market, PlaylistId, SearchType,
+        SimplifiedArtist, SubscriptionLevel, TrackId,
     },
     prelude::BaseClient,
 };
@@ -26,7 +26,10 @@ use moosync_edk::types::{
     Album, Artist, Playlist, SearchResult, Song,
 };
 
+use crate::errors::OfficialApiError;
 use crate::utils::{self, Pagination};
+
+pub type OfficialApiResult<T> = Result<T, OfficialApiError>;
 
 pub type OAuth2Client = Client<
     StandardErrorResponse<BasicErrorResponseType>,
@@ -120,7 +123,7 @@ impl ApiClient {
         client
     }
 
-    pub fn login(&mut self) -> MoosyncResult<String> {
+    pub fn login(&mut self) -> OfficialApiResult<String> {
         let client = self.get_oauth_client();
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
 
@@ -142,7 +145,7 @@ impl ApiClient {
         self.api_client = AuthCodePkceSpotify::default();
     }
 
-    pub async fn authorize(&mut self, code: String) -> MoosyncResult<()> {
+    pub async fn authorize(&mut self, code: String) -> OfficialApiResult<()> {
         let code_val = if code.contains("?") || code.contains("code=") || code.contains("&") || code.starts_with("http") || code.starts_with("moosync://") {
             let url_str = if !code.starts_with("http") && !code.starts_with("moosync://") {
                 if code.starts_with("?") {
@@ -226,13 +229,13 @@ impl ApiClient {
         Ok(())
     }
 
-    pub async fn get_username(&mut self) -> MoosyncResult<Option<String>> {
+    pub async fn get_username(&mut self) -> OfficialApiResult<Option<String>> {
         info!("Fetching user details for spotify");
         let user = match self.api_client.current_user().await {
             Ok(u) => u,
             Err(e) => {
                 moosync_edk::error!("Failed to fetch current_user: {:?}", e);
-                return Err(MoosyncError::String(e.to_string()));
+                return Err(OfficialApiError::Client(e.to_string()));
             }
         };
         info!("Got user {:?}", user);
@@ -256,7 +259,7 @@ impl ApiClient {
     pub async fn fetch_user_playlists(
         &self,
         pagination: Pagination,
-    ) -> MoosyncResult<(Vec<Playlist>, Pagination)> {
+    ) -> OfficialApiResult<(Vec<Playlist>, Pagination)> {
         let mut ret = vec![];
         let playlists = self
             .api_client
@@ -275,7 +278,7 @@ impl ApiClient {
         &self,
         playlist: Playlist,
         pagination: Pagination,
-    ) -> MoosyncResult<(Vec<Song>, Pagination)> {
+    ) -> OfficialApiResult<(Vec<Song>, Pagination)> {
         let mut ret = vec![];
         let playlist_id_str = playlist.playlist_id.ok_or("Playlist ID cannot be none")?;
 
@@ -310,7 +313,7 @@ impl ApiClient {
         Ok((ret, pagination.next_page()))
     }
 
-    pub async fn search(&self, term: String) -> MoosyncResult<SearchResult> {
+    pub async fn search(&self, term: String) -> OfficialApiResult<SearchResult> {
         let mut ret = SearchResult {
             songs: vec![],
             albums: vec![],
@@ -375,7 +378,7 @@ impl ApiClient {
         Ok(ret)
     }
 
-    pub async fn song_from_url(&self, url: String) -> MoosyncResult<Song> {
+    pub async fn song_from_url(&self, url: String) -> OfficialApiResult<Song> {
         let track_id_str = Url::parse(&url)
             .map(|u| {
                 let path = u.path().to_string();
@@ -399,7 +402,7 @@ impl ApiClient {
         Ok(utils::parse_track(track))
     }
 
-    pub async fn song_from_id(&self, id: String) -> MoosyncResult<Song> {
+    pub async fn song_from_id(&self, id: String) -> OfficialApiResult<Song> {
         let stripped_id = id
             .strip_prefix("app.moosync.spotify:")
             .or_else(|| id.strip_prefix("spotify:track:"))
@@ -408,26 +411,204 @@ impl ApiClient {
         self.song_from_url(stripped_id.trim().to_string()).await
     }
 
-    pub async fn get_suggestions(&self) -> MoosyncResult<Vec<Song>> {
+    pub async fn get_suggestions(&self) -> OfficialApiResult<Vec<Song>> {
         let mut songs = Vec::new();
         let mut top_tracks = self.api_client.current_user_top_tracks(None);
 
         while songs.len() < 20 {
-            if let Some(Ok(track)) = top_tracks.next().await {
-                songs.push(utils::parse_track(track));
-            } else {
-                break;
+            match top_tracks.next().await {
+                Some(Ok(track)) => songs.push(utils::parse_track(track)),
+                Some(Err(e)) => {
+                    moosync_edk::warn!("get_suggestions top_tracks error: {e}");
+                    break;
+                }
+                None => break,
             }
         }
 
         Ok(songs)
     }
 
+    pub async fn get_recommendations_for_songs(
+        &self,
+        related_songs: &[Song],
+    ) -> OfficialApiResult<Vec<Song>> {
+        if related_songs.is_empty() {
+            return self.get_suggestions().await;
+        }
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_keys = HashSet::new();
+        for song in related_songs {
+            if let Some(id) = song.song.as_ref().and_then(|s| s.id.as_deref()) {
+                let raw = extract_spotify_raw_id(id);
+                if !raw.is_empty() {
+                    seen_ids.insert(raw);
+                }
+            }
+            let key = song_identity_key(song);
+            if key != "|" {
+                seen_keys.insert(key);
+            }
+        }
+
+        // Sample up to 5 diverse seed songs across the listen history
+        let mut seeds: Vec<&Song> = Vec::new();
+        let mut seen_seed_artists = HashSet::new();
+        let step = (related_songs.len() / 5).max(1);
+        for song in related_songs.iter().step_by(step) {
+            if seeds.len() >= 5 {
+                break;
+            }
+            let artist_name = song
+                .artists
+                .first()
+                .and_then(|a| a.artist_name.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if artist_name.is_empty() || seen_seed_artists.insert(artist_name) {
+                seeds.push(song);
+            }
+        }
+        for song in related_songs {
+            if seeds.len() >= 5 {
+                break;
+            }
+            if !seeds
+                .iter()
+                .any(|s| std::ptr::eq(*s, song))
+            {
+                seeds.push(song);
+            }
+        }
+
+        let mut seed_artist_ids: Vec<ArtistId<'static>> = Vec::new();
+        let mut seed_artist_names: Vec<String> = Vec::new();
+
+        for song in &seeds {
+            let mut has_artist_id = false;
+            let mut has_artist_name = false;
+            if let Some(artist) = song.artists.first() {
+                if let Some(name) = artist.artist_name.as_deref() {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        has_artist_name = true;
+                        if !seed_artist_names
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(trimmed))
+                        {
+                            seed_artist_names.push(trimmed.to_string());
+                        }
+                    }
+                }
+                if let Some(aid) = artist.artist_id.as_deref() {
+                    let raw = extract_spotify_raw_id(aid);
+                    if let Ok(parsed) = ArtistId::from_id(raw) {
+                        has_artist_id = true;
+                        let owned = parsed.into_static();
+                        if !seed_artist_ids.contains(&owned) {
+                            seed_artist_ids.push(owned);
+                        }
+                    }
+                }
+            }
+
+            if has_artist_id || has_artist_name {
+                continue;
+            }
+
+            let title = song
+                .song
+                .as_ref()
+                .and_then(|s| s.title.as_deref())
+                .unwrap_or("");
+            let artist = song
+                .artists
+                .first()
+                .and_then(|a| a.artist_name.as_deref())
+                .unwrap_or("");
+            let query = format!("{} {}", artist, title).trim().to_string();
+            if query.is_empty() {
+                continue;
+            }
+            if let Ok(rspotify::model::SearchResult::Tracks(tracks)) = self
+                .api_client
+                .search(&query, SearchType::Track, None, None, Some(3), Some(0))
+                .await
+            {
+                if let Some(first_track) = tracks.items.into_iter().next() {
+                    for a in first_track.artists {
+                        if let Some(aid) = a.id {
+                            let owned = aid.into_static();
+                            if !seed_artist_ids.contains(&owned) {
+                                seed_artist_ids.push(owned);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut results: Vec<Song> = Vec::new();
+
+        // 1. Fetch top tracks for seed artists
+        for artist_id in seed_artist_ids.iter().take(4) {
+            if results.len() >= 30 {
+                break;
+            }
+            if let Ok(tracks) = self
+                .api_client
+                .artist_top_tracks(artist_id.clone(), Some(Market::FromToken))
+                .await
+            {
+                for track in tracks.into_iter().take(5) {
+                    push_unique_recommendation(
+                        utils::parse_track(track),
+                        &mut results,
+                        &mut seen_ids,
+                        &mut seen_keys,
+                    );
+                }
+            }
+        }
+
+        // 2. Supplement with artist search when artist IDs weren't available (e.g. non-Spotify seeds)
+        if results.len() < 15 {
+            for artist_name in seed_artist_names.iter().take(3) {
+                if results.len() >= 30 {
+                    break;
+                }
+                let query = format!("artist:{}", artist_name);
+                if let Ok(rspotify::model::SearchResult::Tracks(tracks)) = self
+                    .api_client
+                    .search(&query, SearchType::Track, None, None, Some(6), Some(0))
+                    .await
+                {
+                    for track in tracks.items {
+                        push_unique_recommendation(
+                            utils::parse_track(track),
+                            &mut results,
+                            &mut seen_ids,
+                            &mut seen_keys,
+                        );
+                    }
+                }
+            }
+        }
+
+        if results.is_empty() {
+            return self.get_suggestions().await;
+        }
+
+        Ok(results)
+    }
+
     pub async fn get_album_content(
         &self,
         album: Album,
         pagination: Pagination,
-    ) -> MoosyncResult<(Vec<Song>, Pagination)> {
+    ) -> OfficialApiResult<(Vec<Song>, Pagination)> {
         let mut raw_id = album.album_id;
 
         // If ID is missing or doesn't look like a spotify ID, search for it
@@ -487,7 +668,7 @@ impl ApiClient {
         &self,
         artist: Artist,
         pagination: Pagination,
-    ) -> MoosyncResult<(Vec<Song>, Pagination)> {
+    ) -> OfficialApiResult<(Vec<Song>, Pagination)> {
         if let Some(next_page_token) = &pagination.token {
             // Handle next page logic if token based
             // For now return empty as per original implementation placeholder
@@ -553,4 +734,39 @@ impl ApiClient {
             Err("Could not find artist ID".into())
         }
     }
+}
+
+fn push_unique_recommendation(
+    song: Song,
+    results: &mut Vec<Song>,
+    seen_ids: &mut HashSet<String>,
+    seen_keys: &mut HashSet<String>,
+) {
+    let raw_id = song
+        .song
+        .as_ref()
+        .and_then(|s| s.id.as_deref())
+        .map(extract_spotify_raw_id)
+        .unwrap_or_default();
+    let key = song_identity_key(&song);
+    if crate::recommendations_helper::accept_unique_recommendation(
+        &raw_id,
+        &key,
+        seen_ids,
+        seen_keys,
+        results.len(),
+        30,
+    ) {
+        results.push(song);
+    }
+}
+
+fn extract_spotify_raw_id(id: &str) -> String {
+    crate::recommendations_helper::extract_spotify_raw_id(id)
+}
+
+fn song_identity_key(song: &Song) -> String {
+    let title = song.song.as_ref().and_then(|s| s.title.as_deref());
+    let artist = song.artists.first().and_then(|a| a.artist_name.as_deref());
+    crate::recommendations_helper::format_song_identity_key(title, artist)
 }
