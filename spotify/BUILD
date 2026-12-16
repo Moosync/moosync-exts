@@ -142,8 +142,24 @@ moounit_test(
 py_binary(
     name = "update_hashes",
     srcs = ["tools/update_hashes.py"],
-    args = ["--aaudio-sink=$(location //spotify/aaudio_sink:aaudio_sink_x86_64)"],
-    data = ["//spotify/aaudio_sink:aaudio_sink_x86_64"],
+    deps = ["@extensions_sdk//tools:elf_align_lib"],
+)
+
+py_binary(
+    name = "update_aaudio_hashes",
+    srcs = ["tools/update_hashes.py"],
+    main = "tools/update_hashes.py",
+    args = [
+        "--binary",
+        "aaudio_sink",
+        "aaudio_sink_arm64",
+        "--aaudio-sink=$(location //spotify/aaudio_sink:aaudio_sink_x86_64)",
+        "--aaudio-sink-arm64=$(location //spotify/aaudio_sink:aaudio_sink_arm64)",
+    ],
+    data = [
+        "//spotify/aaudio_sink:aaudio_sink_x86_64",
+        "//spotify/aaudio_sink:aaudio_sink_arm64",
+    ],
     deps = ["@extensions_sdk//tools:elf_align_lib"],
 )
 

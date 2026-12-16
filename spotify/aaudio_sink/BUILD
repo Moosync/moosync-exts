@@ -97,3 +97,22 @@ rust_binary(
         "//spotify/pipewire_shim:pw_aaudio_shm",
     ],
 )
+
+rust_binary(
+    name = "aaudio_sink_arm64",
+    srcs = [
+        "src/main.rs",
+        "src/ring.rs",
+    ],
+    edition = "2024",
+    platform = "@moosync//:arm64-v8a",
+    link_deps = [
+        ":android_libaaudio",
+        ":android_libc",
+        ":android_libdl",
+        ":android_libm",
+    ],
+    deps = [
+        "//spotify/pipewire_shim:pw_aaudio_shm",
+    ],
+)

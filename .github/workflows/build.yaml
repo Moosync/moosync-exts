@@ -34,21 +34,45 @@ jobs:
           repository-cache: true
 
       - name: Build extensions and manifest
+        id: build
         env:
           MOOSYNC_EXT_SIGNING_KEY: ${{ secrets.MOOSYNC_EXT_SIGNING_KEY }}
           MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE: ${{ secrets.MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE }}
         run: |
-          bazel build --action_env=MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE //:all //:manifest
+          BASE_MANIFEST="https://github.com/${{ github.repository }}/releases/latest/download/manifest.pb"
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/download/release-${{ github.sha }}"
+
+          CHANGED_TARGETS=$(bazel run //tools:gen_manifest -- \
+            --detect-changed \
+            --workspace "$PWD" \
+            --base-manifest "$BASE_MANIFEST")
+
+          if [ -z "$CHANGED_TARGETS" ]; then
+            echo "No extensions changed; skipping build and release."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Building changed targets: $CHANGED_TARGETS"
+          bazel build --action_env=MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE $CHANGED_TARGETS
           mkdir -p dist
-          for path in bazel-bin/*/*.msxt; do
-            [ -e "$path" ] || continue
-            cp -f "$path" "dist/$(basename "$path")"
-            echo "Prepared $(basename "$path") from $path"
-          done
-          cp -f bazel-bin/manifest.pb dist/
-          ls -1 dist/*.msxt dist/manifest.pb
+          bazel run //tools:gen_manifest -- \
+            --out "$PWD/dist/manifest.pb" \
+            --base-manifest "$BASE_MANIFEST" \
+            --release-url "$RELEASE_URL" \
+            --changed-dir "$PWD/dist" \
+            --skip-if-unchanged \
+            "$PWD"/bazel-bin/*/*.msxt
+
+          if [ -f dist/manifest.pb ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            ls -1 dist/*.msxt dist/manifest.pb
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Create Release
+        if: steps.build.outputs.has_changes == 'true'
         uses: actions/github-script@v7
         with:
           github-token: ${{secrets.GITHUB_TOKEN}}

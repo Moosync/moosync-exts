@@ -1,4 +1,4 @@
-"""Bazel tool to regenerate soloist, soloist_android_x86_64, and aaudio_sink hashes in spotify/BUILD."""
+"""Bazel tool to regenerate soloist and aaudio_sink binary hashes in spotify/BUILD."""
 
 import argparse
 import hashlib
@@ -11,6 +11,26 @@ import urllib.request
 from tools.elf_align import align_elf_16k
 
 SOLOIST_X86_64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
+SOLOIST_ARM64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
+
+BINARY_ALIASES = {
+    "soloist": "_SOLOIST_BIN",
+    "_SOLOIST_BIN": "_SOLOIST_BIN",
+    "soloist_android_x86_64": "_SOLOIST_ANDROID_X86_64_BIN",
+    "_SOLOIST_ANDROID_X86_64_BIN": "_SOLOIST_ANDROID_X86_64_BIN",
+    "soloist_arm64": "_SOLOIST_ARM64_BIN",
+    "_SOLOIST_ARM64_BIN": "_SOLOIST_ARM64_BIN",
+    "aaudio_sink": "_AAUDIO_SINK_BIN",
+    "_AAUDIO_SINK_BIN": "_AAUDIO_SINK_BIN",
+    "aaudio_sink_arm64": "_AAUDIO_SINK_ARM64_BIN",
+    "_AAUDIO_SINK_ARM64_BIN": "_AAUDIO_SINK_ARM64_BIN",
+}
+
+SOLOIST_BINARIES = [
+    "_SOLOIST_BIN",
+    "_SOLOIST_ANDROID_X86_64_BIN",
+    "_SOLOIST_ARM64_BIN",
+]
 
 
 def compute_hashes(data: bytes) -> dict[str, str]:
@@ -35,7 +55,7 @@ def fetch_soloist_binary(url: str) -> bytes:
 
 def update_binary_block(build_text: str, name: str, hashes: dict[str, str]) -> str:
     pattern = re.compile(
-        rf'("{re.escape(name)}"\s*:\s*\{{.*?"sha256"\s*:\s*")[^"]*(".*?"sha512"\s*:\s*")[^"]*(".*?"md5"\s*:\s*")[^"]*(")',
+        rf'({re.escape(name)}\s*=\s*\{{.*?"sha256"\s*:\s*")[^"]*(".*?"sha512"\s*:\s*")[^"]*(".*?"md5"\s*:\s*")[^"]*(")',
         re.DOTALL,
     )
     updated, count = pattern.subn(
@@ -48,34 +68,95 @@ def update_binary_block(build_text: str, name: str, hashes: dict[str, str]) -> s
     return updated
 
 
+def bump_minor_version(build_text: str) -> str:
+    pattern = re.compile(r'(version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")')
+    match = pattern.search(build_text)
+    if not match:
+        raise RuntimeError("Failed to find extension version in BUILD")
+    major = int(match.group(2))
+    minor = int(match.group(3)) + 1
+    new_version = f"{major}.{minor}.0"
+    return pattern.sub(rf'\g<1>{new_version}\g<5>', build_text, count=1)
+
+
+def resolve_targets(binaries: list[str] | None) -> set[str]:
+    if not binaries:
+        return set(SOLOIST_BINARIES)
+    targets: set[str] = set()
+    for name in binaries:
+        resolved = BINARY_ALIASES.get(name)
+        if not resolved:
+            valid = ", ".join(sorted(k for k in BINARY_ALIASES if not k.startswith("_")))
+            raise RuntimeError(f"Unknown binary '{name}'. Valid choices: {valid}")
+        targets.add(resolved)
+    return targets
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--aaudio-sink", required=True, help="Path to built aaudio_sink binary")
-    parser.add_argument("--url", default=SOLOIST_X86_64_URL, help="Soloist release tar.gz URL")
+    parser.add_argument(
+        "--binary",
+        nargs="+",
+        action="extend",
+        help="Binary name(s) to update (soloist, soloist_android_x86_64, soloist_arm64, aaudio_sink, aaudio_sink_arm64). Defaults to all soloist binaries.",
+    )
+    parser.add_argument("--aaudio-sink", help="Path to built x86_64 aaudio_sink binary")
+    parser.add_argument("--aaudio-sink-arm64", help="Path to built arm64 aaudio_sink binary")
+    parser.add_argument("--url", default=SOLOIST_X86_64_URL, help="Soloist x86_64 release tar.gz URL")
+    parser.add_argument("--arm64-url", default=SOLOIST_ARM64_URL, help="Soloist arm64 release tar.gz URL")
+    parser.add_argument("--build-file", help="Path to spotify/BUILD (defaults to $BUILD_WORKSPACE_DIRECTORY/spotify/BUILD)")
+    parser.add_argument(
+        "--bump-minor",
+        action="store_true",
+        help="Increment the extension minor version (X.Y.Z -> X.(Y+1).0) when any hash changes",
+    )
     args = parser.parse_args()
 
-    ws = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
-    if not ws:
-        raise RuntimeError("Run this tool via `bazel run //spotify:update_hashes`")
-    build_path = os.path.join(ws, "spotify", "BUILD")
+    targets = resolve_targets(args.binary)
 
-    soloist_raw = fetch_soloist_binary(args.url)
-    soloist_android = align_elf_16k(soloist_raw)
-    with open(args.aaudio_sink, "rb") as f:
-        aaudio_raw = f.read()
+    build_path = args.build_file
+    if not build_path:
+        ws = os.environ.get("BUILD_WORKSPACE_DIRECTORY")
+        if not ws:
+            raise RuntimeError("Run this tool via `bazel run //spotify:update_hashes` or pass --build-file")
+        build_path = os.path.join(ws, "spotify", "BUILD")
 
-    updates = {
-        "soloist": compute_hashes(soloist_raw),
-        "soloist_android_x86_64": compute_hashes(soloist_android),
-        "aaudio_sink": compute_hashes(aaudio_raw),
-    }
+    updates: dict[str, dict[str, str]] = {}
+
+    if "_SOLOIST_BIN" in targets or "_SOLOIST_ANDROID_X86_64_BIN" in targets:
+        soloist_x86_64_raw = fetch_soloist_binary(args.url)
+        if "_SOLOIST_BIN" in targets:
+            updates["_SOLOIST_BIN"] = compute_hashes(soloist_x86_64_raw)
+        if "_SOLOIST_ANDROID_X86_64_BIN" in targets:
+            updates["_SOLOIST_ANDROID_X86_64_BIN"] = compute_hashes(align_elf_16k(soloist_x86_64_raw))
+
+    if "_SOLOIST_ARM64_BIN" in targets:
+        soloist_arm64_raw = fetch_soloist_binary(args.arm64_url)
+        updates["_SOLOIST_ARM64_BIN"] = compute_hashes(align_elf_16k(soloist_arm64_raw))
+
+    if "_AAUDIO_SINK_BIN" in targets:
+        if not args.aaudio_sink:
+            raise RuntimeError("--aaudio-sink is required when updating aaudio_sink")
+        with open(args.aaudio_sink, "rb") as f:
+            updates["_AAUDIO_SINK_BIN"] = compute_hashes(f.read())
+
+    if "_AAUDIO_SINK_ARM64_BIN" in targets:
+        if not args.aaudio_sink_arm64:
+            raise RuntimeError("--aaudio-sink-arm64 is required when updating aaudio_sink_arm64")
+        with open(args.aaudio_sink_arm64, "rb") as f:
+            updates["_AAUDIO_SINK_ARM64_BIN"] = compute_hashes(f.read())
 
     with open(build_path, "r", encoding="utf-8") as f:
-        text = f.read()
+        original_text = f.read()
+    text = original_text
     for name, hashes in updates.items():
         text = update_binary_block(text, name, hashes)
-    with open(build_path, "w", encoding="utf-8") as f:
-        f.write(text)
+    hashes_changed = text != original_text
+    if args.bump_minor and hashes_changed:
+        text = bump_minor_version(text)
+    if text != original_text:
+        with open(build_path, "w", encoding="utf-8") as f:
+            f.write(text)
 
     for name, hashes in updates.items():
         print(f"{name}: sha256={hashes['sha256']}")

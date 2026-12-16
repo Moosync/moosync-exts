@@ -1,9 +1,13 @@
 import argparse
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 
 try:
@@ -44,13 +48,118 @@ def export_public_key(signing_key_path: str) -> bytes:
         return exp.stdout
 
 
+def load_base_manifest(source: str, base_release_url: str) -> tuple[dict[str, extensions_pb2.ExtensionManifest], str]:
+    if not source:
+        return {}, ""
+
+    raw_bytes = b""
+    resolved_base_url = base_release_url.rstrip("/")
+
+    if source.startswith(("http://", "https://")):
+        try:
+            with urllib.request.urlopen(source, timeout=30) as resp:
+                raw_bytes = resp.read()
+                if not resolved_base_url:
+                    resolved_base_url = resp.geturl().rsplit("/", 1)[0]
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"Base manifest not found at {source} (404); treating all extensions as new.")
+                return {}, ""
+            raise
+    elif os.path.isfile(source):
+        with open(source, "rb") as bmf:
+            raw_bytes = bmf.read()
+    else:
+        return {}, ""
+
+    base_manifest = extensions_pb2.ExtensionRegistryManifest.FromString(raw_bytes)
+    entries: dict[str, extensions_pb2.ExtensionManifest] = {}
+    for ext in base_manifest.extensions:
+        entry = extensions_pb2.ExtensionManifest()
+        entry.CopyFrom(ext)
+        if resolved_base_url:
+            for build in entry.builds:
+                if build.url and not build.url.startswith(("http://", "https://")):
+                    build.url = f"{resolved_base_url}/{build.url.lstrip('/')}"
+        entries[entry.package_name] = entry
+    return entries, resolved_base_url
+
+
+def normalize_manifest_for_diff(manifest: extensions_pb2.ExtensionManifest) -> bytes:
+    normalized = extensions_pb2.ExtensionManifest()
+    normalized.CopyFrom(manifest)
+    normalized.registry = ""
+    build_keys = sorted((b.os or "", b.arch or "") for b in normalized.builds)
+    del normalized.builds[:]
+    for os_name, arch_name in build_keys:
+        b = normalized.builds.add()
+        b.os = os_name
+        b.arch = arch_name
+    return normalized.SerializeToString(deterministic=True)
+
+
+def detect_changed_targets(workspace_dir: str, base_entries: dict[str, extensions_pb2.ExtensionManifest]) -> list[str]:
+    res = subprocess.run(
+        ["bazel", "query", 'kind("moosync_extension_package", deps(//:all, 4))', "--output=xml"],
+        cwd=workspace_dir,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"bazel query failed:\n{res.stderr}")
+
+    root = ET.fromstring(res.stdout)
+    changed_targets: list[str] = []
+    seen_targets: set[str] = set()
+
+    for rule in root.findall(".//rule[@class='moosync_extension_package']"):
+        rule_name = rule.attrib.get("name", "")
+        pkg_dir = rule_name.lstrip("/").split(":", 1)[0]
+        attrs = {
+            elem.attrib["name"]: elem.attrib.get("value", "")
+            for elem in rule.findall("string")
+            if "name" in elem.attrib
+        }
+        pkg_name = attrs.get("package_name_val", "")
+        version = attrs.get("version_val", "")
+        target_name = attrs.get("generator_name") or pkg_dir
+        target_label = f"//{pkg_dir}:{target_name}"
+
+        if not pkg_dir or not pkg_name or target_label in seen_targets:
+            continue
+
+        prev = base_entries.get(pkg_name)
+        if prev is None or prev.version != version:
+            seen_targets.add(target_label)
+            changed_targets.append(target_label)
+
+    return changed_targets
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate ExtensionRegistryManifest manifest.pb")
-    parser.add_argument("--out", required=True, help="Output manifest.pb path")
+    parser.add_argument("--out", default="", help="Output manifest.pb path")
     parser.add_argument("--signing-key", default="", help="Optional OpenPGP private key to export public_key")
     parser.add_argument("--public-key", default="", help="Optional OpenPGP public key file")
-    parser.add_argument("extensions", nargs="+", help="Input .msxt files")
+    parser.add_argument("--base-manifest", default="", help="Optional path or URL to previous manifest.pb")
+    parser.add_argument("--base-release-url", default="", help="Base download URL for relative build URLs in --base-manifest")
+    parser.add_argument("--release-url", default="", help="Base download URL for newly built .msxt files")
+    parser.add_argument("--changed-dir", default="", help="Optional directory to copy only changed .msxt files into")
+    parser.add_argument("--skip-if-unchanged", action="store_true", help="Do not write --out if no extensions changed")
+    parser.add_argument("--detect-changed", action="store_true", help="Print changed Bazel extension targets before building")
+    parser.add_argument("--workspace", default="", help="Workspace root directory for --detect-changed")
+    parser.add_argument("extensions", nargs="*", help="Input .msxt files")
     args = parser.parse_args()
+
+    base_entries, _ = load_base_manifest(args.base_manifest, args.base_release_url)
+
+    if args.detect_changed:
+        ws = args.workspace or os.environ.get("BUILD_WORKSPACE_DIRECTORY") or os.getcwd()
+        print(" ".join(detect_changed_targets(ws, base_entries)))
+        return
+
+    if not args.out or not args.extensions:
+        parser.error("--out and at least one .msxt file are required unless --detect-changed is set")
 
     registry_manifest = extensions_pb2.ExtensionRegistryManifest()
     registry_manifest.name = "Moosync Extensions"
@@ -76,8 +185,12 @@ def main():
                 finally:
                     os.unlink(tmp_key_path)
 
-    grouped_manifests = {}
-    seen_builds = {}
+    grouped_manifests: dict[str, extensions_pb2.ExtensionManifest] = dict(base_entries)
+    new_manifests: dict[str, extensions_pb2.ExtensionManifest] = {}
+    new_msxt_paths: dict[str, list[str]] = {}
+    seen_builds: dict[str, set[tuple[str, str]]] = {}
+
+    release_url = args.release_url.rstrip("/")
 
     for msxt_path in sorted(args.extensions):
         if not msxt_path.endswith(".msxt"):
@@ -100,16 +213,19 @@ def main():
                 pb_manifest.registry = "Moosync Extensions"
 
                 msxt_sha256 = compute_sha256(msxt_path)
-                msxt_url = os.path.basename(msxt_path)
+                basename = os.path.basename(msxt_path)
+                msxt_url = f"{release_url}/{basename}" if release_url else basename
 
-                if pkg_name not in grouped_manifests:
+                if pkg_name not in new_manifests:
                     entry = extensions_pb2.ExtensionManifest()
                     entry.CopyFrom(pb_manifest)
                     del entry.builds[:]
-                    grouped_manifests[pkg_name] = entry
+                    new_manifests[pkg_name] = entry
+                    new_msxt_paths[pkg_name] = []
                     seen_builds[pkg_name] = set()
 
-                entry = grouped_manifests[pkg_name]
+                new_msxt_paths[pkg_name].append(msxt_path)
+                entry = new_manifests[pkg_name]
                 source_builds = list(pb_manifest.builds) if pb_manifest.builds else [extensions_pb2.ExtensionBuild()]
                 for src_build in source_builds:
                     build_key = (src_build.os or "", src_build.arch or "")
@@ -124,13 +240,35 @@ def main():
             print(f"Error processing {msxt_path}: {e}", file=sys.stderr)
             sys.exit(1)
 
+    changed_packages: list[str] = []
+    for pkg_name, new_entry in sorted(new_manifests.items()):
+        prev_entry = base_entries.get(pkg_name)
+        is_changed = prev_entry is None or (
+            normalize_manifest_for_diff(new_entry) != normalize_manifest_for_diff(prev_entry)
+        )
+        if is_changed:
+            changed_packages.append(pkg_name)
+            grouped_manifests[pkg_name] = new_entry
+
+    if args.changed_dir:
+        os.makedirs(args.changed_dir, exist_ok=True)
+        for pkg_name in changed_packages:
+            for msxt_path in new_msxt_paths[pkg_name]:
+                dest = os.path.join(args.changed_dir, os.path.basename(msxt_path))
+                shutil.copy2(msxt_path, dest)
+                print(f"Prepared changed asset {os.path.basename(msxt_path)}")
+
+    if args.skip_if_unchanged and not changed_packages:
+        print("No extensions changed; skipping manifest output.")
+        return
+
     for pkg_name in sorted(grouped_manifests):
         registry_manifest.extensions.append(grouped_manifests[pkg_name])
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "wb") as f:
         f.write(registry_manifest.SerializeToString())
-    print(f"Binary manifest successfully written to {args.out}")
+    print(f"Binary manifest successfully written to {args.out} ({len(changed_packages)} changed extension(s))")
 
 
 if __name__ == "__main__":
