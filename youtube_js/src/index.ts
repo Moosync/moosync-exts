@@ -54,9 +54,16 @@ const api = getApi();
 const CACHE_TTL_SECONDS = 3600;
 
 interface PlaybackStreamFormat {
+  itag?: number;
+  lastModified?: string | number;
+  xtags?: string;
   mimeType?: string;
   audioQuality?: string;
   bitrate?: number;
+  approxDurationMs?: string | number;
+  audioTrack?: {
+    audioIsDefault?: boolean;
+  };
   url?: string;
   signatureCipher?: string;
   cipher?: string;
@@ -64,6 +71,8 @@ interface PlaybackStreamFormat {
 
 interface PlaybackStreamCandidate {
   hlsManifestUrl?: string;
+  serverAbrStreamingUrl?: string;
+  expiresInSeconds?: string;
   formats?: PlaybackStreamFormat[];
   adaptiveFormats?: PlaybackStreamFormat[];
 }
@@ -79,14 +88,104 @@ type StreamClient =
 
 const CLIENT_PRIORITY: StreamClient[] = [
   "VISIONOS",
-  "ANDROID_VR",
-  "ANDROID",
-  "IOS",
-  "TV",
-  "TV_EMBEDDED",
   "WEB",
 ];
 
+const CLIENT_INFO_MAP: Record<StreamClient, { clientName: number; clientVersion: string }> = {
+  VISIONOS: { clientName: 101, clientVersion: "0.1" },
+  IOS: { clientName: 5, clientVersion: "20.10.4" },
+  ANDROID: { clientName: 3, clientVersion: "20.10.38" },
+  ANDROID_VR: { clientName: 28, clientVersion: "1.60.19" },
+  TV: { clientName: 7, clientVersion: "7.20250319.10.00" },
+  TV_EMBEDDED: { clientName: 85, clientVersion: "2.0" },
+  WEB: { clientName: 1, clientVersion: "2.20250312.04.00" },
+};
+
+function selectSabrAudioFormat(
+  streamingData: PlaybackStreamCandidate | undefined,
+): PlaybackStreamFormat | undefined {
+  const adaptive = streamingData?.adaptiveFormats;
+  if (!adaptive) return undefined;
+
+  const audioFormats = adaptive.filter(
+    (f) =>
+      f.mimeType?.startsWith("audio/") &&
+      typeof f.itag === "number" &&
+      f.lastModified !== undefined &&
+      f.lastModified !== null,
+  );
+  if (audioFormats.length === 0) return undefined;
+
+  audioFormats.sort((a, b) => {
+    const aMp4 = a.mimeType?.startsWith("audio/mp4") ? 1 : 0;
+    const bMp4 = b.mimeType?.startsWith("audio/mp4") ? 1 : 0;
+    if (aMp4 !== bMp4) return bMp4 - aMp4;
+    const aDefault = a.audioTrack?.audioIsDefault ? 1 : 0;
+    const bDefault = b.audioTrack?.audioIsDefault ? 1 : 0;
+    if (aDefault !== bDefault) return bDefault - aDefault;
+    return (b.bitrate ?? 0) - (a.bitrate ?? 0);
+  });
+  return audioFormats[0];
+}
+
+function buildSabrStreamUrl(
+  responseData: unknown,
+  client: StreamClient,
+  poToken?: string,
+  decipheredUrl?: string,
+): string | undefined {
+  const streamingData = getRecord(responseData, "streamingData") as
+    | PlaybackStreamCandidate
+    | undefined;
+  const serverAbrUrl =
+    decipheredUrl ?? getString(streamingData, "serverAbrStreamingUrl");
+  if (!serverAbrUrl) return undefined;
+
+  const playerConfig = getRecord(responseData, "playerConfig");
+  const mediaCommon = getRecord(playerConfig, "mediaCommonConfig");
+  const ustreamerReq = getRecord(mediaCommon, "mediaUstreamerRequestConfig");
+  const ustreamerConfig = getString(ustreamerReq, "videoPlaybackUstreamerConfig");
+  if (!ustreamerConfig) return undefined;
+
+  const format = selectSabrAudioFormat(streamingData);
+  if (!format || format.itag === undefined || format.lastModified === undefined) {
+    return undefined;
+  }
+
+  const params = new URLSearchParams({
+    url: serverAbrUrl,
+    ustreamer_config: ustreamerConfig,
+    itag: String(format.itag),
+    lmt: String(format.lastModified),
+  });
+  if (format.xtags) {
+    params.set("xtags", format.xtags);
+  }
+  if (format.mimeType) {
+    params.set("mime", format.mimeType);
+  }
+  if (poToken) {
+    params.set("po_token", poToken);
+  }
+  const clientInfo = CLIENT_INFO_MAP[client];
+  let clientVersion = clientInfo.clientVersion;
+  try {
+    const parsedSabrUrl = new URL(serverAbrUrl);
+    const urlCver = parsedSabrUrl.searchParams.get("cver");
+    if (urlCver) {
+      clientVersion = urlCver;
+    }
+  } catch {
+    // Keep fallback clientVersion from CLIENT_INFO_MAP
+  }
+  params.set("client_name", String(clientInfo.clientName));
+  params.set("client_version", clientVersion);
+  if (format.approxDurationMs !== undefined) {
+    params.set("duration_ms", String(format.approxDurationMs));
+  }
+
+  return `sabr://stream?${params.toString()}`;
+}
 function collectAudioFormats(
   streamingData: PlaybackStreamCandidate | undefined,
   client: StreamClient,
@@ -336,6 +435,9 @@ class YoutubeJsExtension {
   private playerPromise?: Promise<Player | undefined>;
   private cachedUsername?: string;
   private poTokenProvider?: PoTokenProvider;
+  private innertubeFetch?: typeof fetch;
+  private baseFetch?: typeof Platform.shim.fetch;
+  private hasRealVisitorData = false;
 
   public async init() {
     this.initPromise = this.performInit();
@@ -376,6 +478,7 @@ class YoutubeJsExtension {
         new RegisterOauthRequest({ url: "app.moosync.youtube.js" }),
       );
       const baseFetch = Platform.shim.fetch;
+      this.baseFetch = baseFetch;
       const fetchWithAuthFallback: typeof Platform.shim.fetch = async (
         input,
         init,
@@ -385,6 +488,9 @@ class YoutubeJsExtension {
           isReq && typeof input.clone === "function" && input.body !== null
             ? await input.clone().text()
             : undefined;
+        const reqHeaders = new Headers(
+          init?.headers ?? (isReq ? input.headers : undefined),
+        );
         const response = await baseFetch(input, init);
         if (
           response.status !== 400 &&
@@ -393,31 +499,32 @@ class YoutubeJsExtension {
         ) {
           return response;
         }
-        const headers = new Headers(
-          init?.headers ?? (isReq ? input.headers : undefined),
-        );
-        if (!headers.has("authorization") && !headers.has("Authorization")) {
+        if (
+          !reqHeaders.has("authorization") &&
+          !reqHeaders.has("Authorization")
+        ) {
           return response;
         }
-        headers.delete("authorization");
-        headers.delete("Authorization");
+        reqHeaders.delete("authorization");
+        reqHeaders.delete("Authorization");
         const retryInput = isReq ? input.url : input;
         const retryInit: RequestInit = isReq
           ? {
               method: init?.method ?? input.method,
-              headers,
+              headers: reqHeaders,
               body: init?.body ?? clonedBody,
             }
-          : { ...init, headers };
+          : { ...init, headers: reqHeaders };
         return baseFetch(retryInput, retryInit);
       };
+      this.innertubeFetch = fetchWithAuthFallback as typeof fetch;
       this.poTokenProvider = new PoTokenProvider(baseFetch);
       this.innertube = await Innertube.create({
         timezone: "UTC",
         generate_session_locally: true,
         retrieve_innertube_config: false,
         retrieve_player: false,
-        fetch: fetchWithAuthFallback,
+        fetch: this.innertubeFetch,
       });
 
       this.innertube.session.on("auth-pending", async (data) => {
@@ -883,12 +990,39 @@ class YoutubeJsExtension {
     return playlists;
   }
 
+  private async extractAudioHlsUrl(masterUrl: string): Promise<string> {
+    if (!this.innertubeFetch) {
+      return masterUrl;
+    }
+    try {
+      const response = await this.innertubeFetch(masterUrl);
+      if (!response.ok) {
+        return masterUrl;
+      }
+      const body = await response.text();
+      let bestAudioUrl: string | undefined;
+      for (const line of body.split(/\r?\n/)) {
+        if (!line.startsWith("#EXT-X-MEDIA:") || !line.includes("TYPE=AUDIO")) {
+          continue;
+        }
+        const match = /URI="([^"]+)"/.exec(line);
+        if (match?.[1]) {
+          bestAudioUrl = match[1];
+        }
+      }
+      return bestAudioUrl ?? masterUrl;
+    } catch (err) {
+      console.warn("Failed to extract audio-only HLS playlist", err);
+      return masterUrl;
+    }
+  }
+
   private async resolveStreamUrl(
     streamingData: PlaybackStreamCandidate | undefined,
     client: StreamClient,
   ): Promise<string | undefined> {
     if (streamingData?.hlsManifestUrl) {
-      return streamingData.hlsManifestUrl;
+      return this.extractAudioHlsUrl(streamingData.hlsManifestUrl);
     }
 
     const candidates = collectAudioFormats(streamingData, client);
@@ -958,6 +1092,74 @@ class YoutubeJsExtension {
     return false;
   }
 
+  private async ensureRealVisitorData(): Promise<boolean> {
+    if (this.hasRealVisitorData || !this.baseFetch || !this.innertube) {
+      return false;
+    }
+    this.hasRealVisitorData = true;
+    try {
+      const response = await this.baseFetch(
+        "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+          },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: "WEB",
+                clientVersion: "2.20250312.04.00",
+                hl: "en",
+                gl: "US",
+              },
+            },
+          }),
+        },
+      );
+      if (!response.ok) {
+        console.warn(`visitor_id request failed with status ${response.status}`);
+        return false;
+      }
+      const data = (await response.json()) as {
+        responseContext?: { visitorData?: string };
+      };
+      const visitorData = data?.responseContext?.visitorData;
+      if (!visitorData) {
+        return false;
+      }
+      this.innertube.session.context.client.visitorData = visitorData;
+      return true;
+    } catch (err) {
+      console.warn("Failed to fetch real Innertube visitorData", err);
+      return false;
+    }
+  }
+
+  private async executePlayer(
+    videoId: string,
+    client: StreamClient,
+    poToken?: string,
+  ) {
+    return this.innertube!.actions.execute("/player", {
+      videoId,
+      client,
+      racyCheckOk: true,
+      contentCheckOk: true,
+      serviceIntegrityDimensions: poToken ? { poToken } : undefined,
+      playbackContext: {
+        contentPlaybackContext: {
+          vis: 0,
+          splay: false,
+          lactMilliseconds: "-1",
+          signatureTimestamp:
+            this.innertube?.session.player?.signature_timestamp,
+        },
+      },
+    });
+  }
+
   private async fetchStreamDetails(
     videoId: string,
     fallbackDuration: number,
@@ -971,6 +1173,13 @@ class YoutubeJsExtension {
     }
     const clients = CLIENT_PRIORITY;
     let durationSeconds = fallbackDuration;
+    let fallbackSabr:
+      | {
+          streamUrl: string;
+          durationSeconds: number;
+          expiresInSeconds?: number;
+        }
+      | undefined;
 
     for (const client of clients) {
       try {
@@ -981,22 +1190,13 @@ class YoutubeJsExtension {
           client === "WEB"
             ? await this.poTokenProvider?.mint(videoId)
             : undefined;
-        const response = await this.innertube.actions.execute("/player", {
-          videoId,
-          client,
-          racyCheckOk: true,
-          contentCheckOk: true,
-          serviceIntegrityDimensions: poToken ? { poToken } : undefined,
-          playbackContext: {
-            contentPlaybackContext: {
-              vis: 0,
-              splay: false,
-              lactMilliseconds: "-1",
-              signatureTimestamp:
-                this.innertube.session.player?.signature_timestamp,
-            },
-          },
-        });
+        let response = await this.executePlayer(videoId, client, poToken);
+        if (
+          !response.data?.streamingData &&
+          (await this.ensureRealVisitorData())
+        ) {
+          response = await this.executePlayer(videoId, client, poToken);
+        }
         const playabilityStatus = response.data?.playabilityStatus?.status;
         if (
           playabilityStatus &&
@@ -1009,6 +1209,14 @@ class YoutubeJsExtension {
           continue;
         }
         const streamingData = response.data?.streamingData;
+        const rawExpires = streamingData?.expiresInSeconds;
+        const expiresInSeconds = rawExpires
+          ? parseInt(rawExpires, 10)
+          : undefined;
+        const clientDuration = response.data?.videoDetails?.lengthSeconds
+          ? Number(response.data.videoDetails.lengthSeconds)
+          : durationSeconds;
+
         let streamUrl = await this.resolveStreamUrl(streamingData, client);
         if (streamUrl) {
           if (poToken && !/[?&]pot=/.test(streamUrl)) {
@@ -1024,20 +1232,62 @@ class YoutubeJsExtension {
               continue;
             }
           }
-          if (response.data?.videoDetails?.lengthSeconds) {
-            durationSeconds = Number(response.data.videoDetails.lengthSeconds);
+          return {
+            streamUrl,
+            durationSeconds: clientDuration,
+            expiresInSeconds,
+          };
+        }
+
+        const visitorData = this.innertube.session.context.client.visitorData;
+        const sabrPoToken =
+          (client === "WEB" && visitorData
+            ? await this.poTokenProvider?.mint(visitorData)
+            : undefined) ??
+          poToken ??
+          this.innertube.session.po_token;
+        const rawSabrUrl = getString(
+          getRecord(response.data, "streamingData"),
+          "serverAbrStreamingUrl",
+        );
+        let decipheredSabrUrl: string | undefined;
+        if (rawSabrUrl && client === "WEB") {
+          const player = await this.ensurePlayer();
+          if (player) {
+            try {
+              decipheredSabrUrl = await player.decipher(rawSabrUrl);
+            } catch (err) {
+              console.warn(`Failed to decipher SABR URL on ${client}`, err);
+            }
           }
-          const rawExpires = streamingData?.expiresInSeconds;
-          const expiresInSeconds = rawExpires
-            ? parseInt(rawExpires, 10)
-            : undefined;
-          return { streamUrl, durationSeconds, expiresInSeconds };
+        }
+        const sabrUrl = buildSabrStreamUrl(
+          response.data,
+          client,
+          sabrPoToken,
+          decipheredSabrUrl,
+        );
+        if (sabrUrl) {
+          console.info(
+            `[youtube_js][SABR] Built SABR fallback URL for ${videoId} using client ${client} (has_po_token=${Boolean(sabrPoToken)})`,
+          );
+          const candidate = {
+            streamUrl: sabrUrl,
+            durationSeconds: clientDuration,
+            expiresInSeconds,
+          };
+          if (client === "WEB") {
+            return candidate;
+          }
+          if (!fallbackSabr) {
+            fallbackSabr = candidate;
+          }
         }
       } catch (err) {
         console.error(`Failed to fetch player data with client ${client}`, err);
       }
     }
-    return { durationSeconds };
+    return fallbackSabr ?? { durationSeconds };
   }
 
   private currentDeviceCode?: {
@@ -1395,6 +1645,9 @@ class YoutubeJsExtension {
         console.error(`No playback stream available for video: ${videoId}`);
         return new PlaybackDetailsRequestedResponse();
       }
+      console.info(
+        `[youtube_js][playback] Resolved ${videoId} via ${streamUrl.startsWith("sabr://") ? "SABR" : "direct/HLS"}`,
+      );
 
       const ttlSeconds =
         expiresInSeconds && expiresInSeconds > 0 ? expiresInSeconds : 20 * 60;
@@ -1402,6 +1655,7 @@ class YoutubeJsExtension {
 
       const resp = new PlaybackDetailsRequestedResponse({
         url: streamUrl,
+        cacheKey: `youtube:${videoId}`,
         duration:
           durationSeconds > 0
             ? new Duration({
