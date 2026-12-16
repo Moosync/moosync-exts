@@ -10,6 +10,7 @@ const DEFAULT_TTL_SECONDS = 43200;
 const REFRESH_MARGIN_SECONDS = 300;
 
 interface CachedMinter {
+  bgClient: BotGuardClient;
   minter: WebPoMinter;
   expiresAtMs: number;
 }
@@ -36,14 +37,19 @@ export class PoTokenProvider {
       return await minter.mintAsWebsafeString(contentBinding);
     } catch (err) {
       console.error("Failed to mint PO token from cached minter", err);
+      await this.cachedMinter?.bgClient.shutdown().catch(() => {});
       this.cachedMinter = undefined;
       return undefined;
     }
   }
 
   private async getOrCreateMinter(): Promise<WebPoMinter | undefined> {
-    if (this.cachedMinter && Date.now() < this.cachedMinter.expiresAtMs) {
-      return this.cachedMinter.minter;
+    if (this.cachedMinter) {
+      if (Date.now() < this.cachedMinter.expiresAtMs) {
+        return this.cachedMinter.minter;
+      }
+      await this.cachedMinter.bgClient.shutdown().catch(() => {});
+      this.cachedMinter = undefined;
     }
 
     installBotGuardPolyfills();
@@ -86,6 +92,7 @@ export class PoTokenProvider {
       program: challenge.program,
     });
 
+    let initialized = false;
     try {
       const webPoSignalOutput: WebPoSignalOutput = [];
       const botguardResponse = await bgClient.snapshot({ webPoSignalOutput });
@@ -134,12 +141,16 @@ export class PoTokenProvider {
         60,
         estimatedTtlSecs - REFRESH_MARGIN_SECONDS,
       );
+      initialized = true;
       return {
+        bgClient,
         minter,
         expiresAtMs: Date.now() + ttlSeconds * 1000,
       };
     } finally {
-      await bgClient.shutdown().catch(() => {});
+      if (!initialized) {
+        await bgClient.shutdown().catch(() => {});
+      }
     }
   }
 }
