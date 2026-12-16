@@ -28,7 +28,7 @@ jobs:
       - name: Update Spotify binary hashes
         id: update
         run: |
-          bazel run //spotify:update_hashes -- --bump-minor
+          bazel run //spotify:update_hashes -- --bump-patch
           if git diff --quiet spotify/BUILD; then
             echo "Spotify binary hashes are already up to date."
             echo "updated=false" >> "$GITHUB_OUTPUT"

@@ -68,14 +68,15 @@ def update_binary_block(build_text: str, name: str, hashes: dict[str, str]) -> s
     return updated
 
 
-def bump_minor_version(build_text: str) -> str:
+def bump_patch_version(build_text: str) -> str:
     pattern = re.compile(r'(version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")')
     match = pattern.search(build_text)
     if not match:
         raise RuntimeError("Failed to find extension version in BUILD")
     major = int(match.group(2))
-    minor = int(match.group(3)) + 1
-    new_version = f"{major}.{minor}.0"
+    minor = int(match.group(3))
+    patch = int(match.group(4)) + 1
+    new_version = f"{major}.{minor}.{patch}"
     return pattern.sub(rf'\g<1>{new_version}\g<5>', build_text, count=1)
 
 
@@ -106,9 +107,9 @@ def main() -> None:
     parser.add_argument("--arm64-url", default=SOLOIST_ARM64_URL, help="Soloist arm64 release tar.gz URL")
     parser.add_argument("--build-file", help="Path to spotify/BUILD (defaults to $BUILD_WORKSPACE_DIRECTORY/spotify/BUILD)")
     parser.add_argument(
-        "--bump-minor",
+        "--bump-patch",
         action="store_true",
-        help="Increment the extension minor version (X.Y.Z -> X.(Y+1).0) when any hash changes",
+        help="Increment the extension patch version (X.Y.Z -> X.Y.(Z+1)) when any hash changes",
     )
     args = parser.parse_args()
 
@@ -152,8 +153,8 @@ def main() -> None:
     for name, hashes in updates.items():
         text = update_binary_block(text, name, hashes)
     hashes_changed = text != original_text
-    if args.bump_minor and hashes_changed:
-        text = bump_minor_version(text)
+    if args.bump_patch and hashes_changed:
+        text = bump_patch_version(text)
     if text != original_text:
         with open(build_path, "w", encoding="utf-8") as f:
             f.write(text)
