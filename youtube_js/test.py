@@ -1,7 +1,11 @@
 # pylint: disable=unused-import,too-many-lines
 import base64
 import json
+import re
+import shutil
+import subprocess
 from urllib.parse import parse_qs, urlparse
+
 import pytest
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.json_format import ParseDict
@@ -454,6 +458,53 @@ def test_playback_details(entry: Moounit):
     assert playback.duration.seconds == 213
     assert playback.HasField("expires_at")
     assert playback.expires_at.seconds > 0
+
+    if entry.recorder.record_mode:
+        _assert_live_stream_playable_and_seekable(
+            playback.url, playback.duration.seconds
+        )
+
+
+def _decode_ffmpeg_duration(url: str, seek_seconds: int | None = None) -> float:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None, "ffmpeg is required to verify live stream playback"
+    cmd = [ffmpeg_bin, "-v", "info"]
+    if seek_seconds is not None:
+        cmd.extend(["-ss", str(seek_seconds)])
+    cmd.extend(["-i", url, "-f", "null", "-"])
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ffmpeg failed (seek={seek_seconds}): {proc.stderr}"
+    matches = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr)
+    assert matches, f"no decoded duration in ffmpeg output: {proc.stderr}"
+    hours, minutes, seconds = matches[-1]
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def _assert_live_stream_playable_and_seekable(
+    url: str, expected_duration_secs: int
+) -> None:
+    full_secs = _decode_ffmpeg_duration(url)
+    assert (
+        abs(full_secs - expected_duration_secs) <= 2.0
+    ), f"full decoded duration {full_secs:.2f}s != reported {expected_duration_secs}s"
+
+    half_seek = expected_duration_secs // 2
+    half_tail_secs = _decode_ffmpeg_duration(url, seek_seconds=half_seek)
+    assert (
+        abs((half_seek + half_tail_secs) - expected_duration_secs) <= 2.0
+    ), f"seek {half_seek}s + tail {half_tail_secs:.2f}s != reported {expected_duration_secs}s"
+
+    late_seek = int(expected_duration_secs * 0.85)
+    late_tail_secs = _decode_ffmpeg_duration(url, seek_seconds=late_seek)
+    assert (
+        abs((late_seek + late_tail_secs) - expected_duration_secs) <= 2.0
+    ), f"seek {late_seek}s + tail {late_tail_secs:.2f}s != reported {expected_duration_secs}s"
 
 
 def test_playback_details_cache_hit(entry: Moounit):
@@ -1304,18 +1355,7 @@ def test_playback_details_web_po_token(moounit: Moounit):
         )
     )
 
-    for _ in range(4):
-        moounit.expect_command(
-            MainCommand(batch_http_request=BatchHttpRequest()),
-            error_player_resp,
-            times=1,
-        )
     for _ in range(2):
-        moounit.expect_command(
-            MainCommand(batch_http_request=BatchHttpRequest()),
-            player_js_fail_resp,
-            times=1,
-        )
         moounit.expect_command(
             MainCommand(batch_http_request=BatchHttpRequest()),
             error_player_resp,
@@ -1479,3 +1519,37 @@ def test_playback_details_web_po_token(moounit: Moounit):
     parsed = parse_qs(urlparse(url).query)
     assert parsed["pot"] == [expected_pot]
     assert ret.playback_details_requested.duration.seconds == 213
+
+
+def test_playback_details_custer(entry: Moounit):
+    entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=[
+            "headers.X-Goog-Visitor-Id",
+            "body",
+            "headers.user-agent",
+        ],
+    )
+    entry.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["data"],
+    )
+    ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(song=InnerSong(id="app.moosync.youtube_js:3pdVtlBYtrc"))
+            )
+        )
+    )
+    playback = ret.playback_details_requested
+    assert playback.url.startswith("https://")
+    assert "googlevideo.com" in playback.url
+    assert playback.url.endswith(".m3u8")
+    assert playback.duration.seconds == 254
+    assert playback.HasField("expires_at")
+    assert playback.expires_at.seconds > 0
+
+    if entry.recorder.record_mode:
+        _assert_live_stream_playable_and_seekable(
+            playback.url, playback.duration.seconds
+        )
