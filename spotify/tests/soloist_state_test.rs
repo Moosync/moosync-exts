@@ -18,7 +18,7 @@ fn parse_event(json: &str) -> SoloistWsResponse {
 fn test_auto_advance_to_unqueued_track_pauses_and_emits_ended() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_a"));
+    state.on_play(Some("spotify:track:track_a"), None);
     state.handle_response(
         parse_event(
             r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":1000}}"#,
@@ -37,7 +37,10 @@ fn test_auto_advance_to_unqueued_track_pauses_and_emits_ended() {
 
     assert_eq!(
         actions,
-        vec![SoloistAction::SendPause, SoloistAction::EmitEnded]
+        vec![
+            SoloistAction::SendPause,
+            SoloistAction::EmitEnded("app.moosync.spotify:track_a".to_string()),
+        ]
     );
 }
 
@@ -45,7 +48,7 @@ fn test_auto_advance_to_unqueued_track_pauses_and_emits_ended() {
 fn test_playback_changed_to_unqueued_track_pauses_and_emits_ended() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_a"));
+    state.on_play(Some("spotify:track:track_a"), None);
     state.handle_response(
         parse_event(
             r#"{"type":"playback_state","device_name":"Moosync","is_active":true,"logged_in":true,"status":"playing","item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":5000}}"#,
@@ -64,7 +67,10 @@ fn test_playback_changed_to_unqueued_track_pauses_and_emits_ended() {
 
     assert_eq!(
         actions,
-        vec![SoloistAction::SendPause, SoloistAction::EmitEnded]
+        vec![
+            SoloistAction::SendPause,
+            SoloistAction::EmitEnded("app.moosync.spotify:track_a".to_string()),
+        ]
     );
 }
 
@@ -72,7 +78,7 @@ fn test_playback_changed_to_unqueued_track_pauses_and_emits_ended() {
 fn test_stale_previous_track_event_before_confirmation_does_not_emit_ended() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_b"));
+    state.on_play(Some("spotify:track:track_b"), None);
 
     let actions = state.handle_response(
         parse_event(
@@ -92,7 +98,7 @@ fn test_stale_previous_track_event_before_confirmation_does_not_emit_ended() {
 fn test_stopped_status_at_end_emits_ended() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_a"));
+    state.on_play(Some("spotify:track:track_a"), None);
     state.handle_response(
         parse_event(
             r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":179500}}"#,
@@ -109,14 +115,19 @@ fn test_stopped_status_at_end_emits_ended() {
         DEVICE,
     );
 
-    assert_eq!(actions, vec![SoloistAction::EmitEnded]);
+    assert_eq!(
+        actions,
+        vec![SoloistAction::EmitEnded(
+            "app.moosync.spotify:track_a".to_string()
+        )]
+    );
 }
 
 #[test]
 fn test_paused_status_at_track_end_emits_ended() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_a"));
+    state.on_play(Some("spotify:track:track_a"), None);
     state.handle_response(
         parse_event(
             r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":179000}}"#,
@@ -133,14 +144,19 @@ fn test_paused_status_at_track_end_emits_ended() {
         DEVICE,
     );
 
-    assert_eq!(actions, vec![SoloistAction::EmitEnded]);
+    assert_eq!(
+        actions,
+        vec![SoloistAction::EmitEnded(
+            "app.moosync.spotify:track_a".to_string()
+        )]
+    );
 }
 
 #[test]
 fn test_user_pause_mid_track_emits_pause_not_ended() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_a"));
+    state.on_play(Some("spotify:track:track_a"), None);
     state.handle_response(
         parse_event(
             r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":60000}}"#,
@@ -167,7 +183,7 @@ fn test_user_pause_mid_track_emits_pause_not_ended() {
 fn test_queued_next_track_transition_emits_ended_without_pause() {
     let mut state = SoloistPlaybackState::new();
     let is_active = AtomicBool::new(true);
-    state.on_play(Some("spotify:track:track_a"));
+    state.on_play(Some("spotify:track:track_a"), None);
     state.handle_response(
         parse_event(
             r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":170000}}"#,
@@ -175,7 +191,7 @@ fn test_queued_next_track_transition_emits_ended_without_pause() {
         &is_active,
         DEVICE,
     );
-    state.on_queue_next("spotify:track:track_b");
+    state.on_queue_next("spotify:track:track_b", None);
 
     let actions = state.handle_response(
         parse_event(
@@ -185,5 +201,10 @@ fn test_queued_next_track_transition_emits_ended_without_pause() {
         DEVICE,
     );
 
-    assert_eq!(actions, vec![SoloistAction::EmitEnded]);
+    assert_eq!(
+        actions,
+        vec![SoloistAction::EmitEnded(
+            "app.moosync.spotify:track_a".to_string()
+        )]
+    );
 }

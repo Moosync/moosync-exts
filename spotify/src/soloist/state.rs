@@ -11,15 +11,24 @@ pub enum SoloistAction {
     EmitPlay,
     EmitPause,
     EmitLoading,
-    EmitEnded,
+    EmitEnded(String),
     EmitTimeUpdate(u64),
+}
+
+pub fn uri_to_song_id(uri: &str) -> String {
+    if let Some(raw_id) = uri.strip_prefix("spotify:track:") {
+        return format!("app.moosync.spotify:{}", raw_id);
+    }
+    uri.to_string()
 }
 
 #[derive(Debug, Default)]
 pub struct SoloistPlaybackState {
     expected_uri: Option<String>,
+    expected_song_id: Option<String>,
     confirmed_uri: bool,
     queued_uri: Option<String>,
+    queued_song_id: Option<String>,
     was_playing: bool,
     last_position_ms: u64,
     last_duration_ms: Option<u64>,
@@ -30,17 +39,31 @@ impl SoloistPlaybackState {
         Self::default()
     }
 
+    pub fn current_song_id(&self) -> Option<String> {
+        self.expected_song_id
+            .clone()
+            .or_else(|| self.expected_uri.as_deref().map(uri_to_song_id))
+            .filter(|id| !id.is_empty())
+    }
+
     pub fn on_load_track(&mut self) {
         self.expected_uri = None;
+        self.expected_song_id = None;
         self.confirmed_uri = false;
         self.was_playing = false;
         self.last_position_ms = 0;
         self.last_duration_ms = None;
     }
 
-    pub fn on_play(&mut self, uri: Option<&str>) {
+    pub fn on_play(&mut self, uri: Option<&str>, song_id: Option<&str>) {
         if let Some(track_uri) = uri {
             self.expected_uri = Some(track_uri.to_string());
+            self.expected_song_id = Some(
+                song_id
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| uri_to_song_id(track_uri)),
+            );
             self.confirmed_uri = false;
             self.was_playing = false;
             self.last_position_ms = 0;
@@ -48,8 +71,14 @@ impl SoloistPlaybackState {
         }
     }
 
-    pub fn on_queue_next(&mut self, uri: &str) {
+    pub fn on_queue_next(&mut self, uri: &str, song_id: Option<&str>) {
         self.queued_uri = Some(uri.to_string());
+        self.queued_song_id = Some(
+            song_id
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| uri_to_song_id(uri)),
+        );
     }
 
     pub fn on_seek(&mut self, position_ms: u64) {
@@ -62,11 +91,21 @@ impl SoloistPlaybackState {
 
     fn reset_playback(&mut self) {
         self.expected_uri = None;
+        self.expected_song_id = None;
         self.confirmed_uri = false;
         self.queued_uri = None;
+        self.queued_song_id = None;
         self.was_playing = false;
         self.last_position_ms = 0;
         self.last_duration_ms = None;
+    }
+
+    fn emit_ended(&mut self, actions: &mut Vec<SoloistAction>) {
+        let ended_id = self.current_song_id();
+        self.reset_playback();
+        if let Some(id) = ended_id {
+            actions.push(SoloistAction::EmitEnded(id));
+        }
     }
 
     fn is_end_of_track_position(&self, pos_ms: u64) -> bool {
@@ -94,17 +133,15 @@ impl SoloistPlaybackState {
                     }
                 } else if self.confirmed_uri {
                     let was_queued = self.queued_uri.as_deref() == Some(uri);
-                    self.reset_playback();
                     if !was_queued {
                         actions.push(SoloistAction::SendPause);
                     }
-                    actions.push(SoloistAction::EmitEnded);
+                    self.emit_ended(actions);
                     return true;
                 }
             }
         } else if allow_none_end && self.confirmed_uri && self.was_playing {
-            self.reset_playback();
-            actions.push(SoloistAction::EmitEnded);
+            self.emit_ended(actions);
             return true;
         }
         false
@@ -119,8 +156,7 @@ impl SoloistPlaybackState {
         if self.confirmed_uri && self.was_playing {
             match status {
                 Some("stopped") => {
-                    self.reset_playback();
-                    actions.push(SoloistAction::EmitEnded);
+                    self.emit_ended(actions);
                     return true;
                 }
                 Some("paused") => {
@@ -128,8 +164,7 @@ impl SoloistPlaybackState {
                         .map(|p| p.position_ms)
                         .unwrap_or(self.last_position_ms);
                     if self.is_end_of_track_position(pos_ms) {
-                        self.reset_playback();
-                        actions.push(SoloistAction::EmitEnded);
+                        self.emit_ended(actions);
                         return true;
                     }
                 }

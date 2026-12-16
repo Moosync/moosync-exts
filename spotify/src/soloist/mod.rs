@@ -35,7 +35,7 @@ pub use downloader::{align_elf_16k_if_needed, extract_soloist_binary, get_solois
 pub use parser::{
     DEFAULT_WS_PORT, is_bind_failure, is_error_line, next_candidate_port, parse_listening_port,
 };
-use state::{SoloistAction, SoloistPlaybackState};
+use state::{SoloistAction, SoloistPlaybackState, uri_to_song_id};
 
 pub const SOLOIST_BIN_PATH: &str = "/cache/bin/soloist";
 pub const SOLOIST_ANDROID_X86_64_BIN_PATH: &str = "/cache/bin/soloist_android_x86_64";
@@ -66,6 +66,7 @@ struct SoloistConnectContext {
     ws_ready: Arc<AtomicBool>,
     bind_failed: Arc<AtomicBool>,
     pending_uri: Arc<Mutex<Option<String>>>,
+    pending_song_id: Arc<Mutex<Option<String>>>,
     pending_play: Arc<AtomicBool>,
     status: Arc<Mutex<SoloistStatus>>,
     is_paired: Arc<Mutex<bool>>,
@@ -153,7 +154,11 @@ impl SoloistConnectContext {
             }
         }
         let uri = self.pending_uri.lock().unwrap().take();
-        self.playback_state.lock().unwrap().on_play(uri.as_deref());
+        let song_id = self.pending_song_id.lock().unwrap().take();
+        self.playback_state
+            .lock()
+            .unwrap()
+            .on_play(uri.as_deref(), song_id.as_deref());
         if send_ws_command(
             &self.ws,
             &SoloistWsCommand {
@@ -208,6 +213,7 @@ impl SoloistConnectContext {
                 ws_ready: Arc::clone(&self.ws_ready),
                 status: Arc::clone(&self.status),
                 pending_uri: Arc::clone(&self.pending_uri),
+                pending_song_id: Arc::clone(&self.pending_song_id),
                 pending_play: Arc::clone(&self.pending_play),
                 restart_attempts: Arc::clone(&self.restart_attempts),
                 last_api_key: Arc::clone(&self.last_api_key),
@@ -252,6 +258,7 @@ struct SharedSoloistState {
     ws_ready: Arc<AtomicBool>,
     status: Arc<Mutex<SoloistStatus>>,
     pending_uri: Arc<Mutex<Option<String>>>,
+    pending_song_id: Arc<Mutex<Option<String>>>,
     pending_play: Arc<AtomicBool>,
     restart_attempts: Arc<AtomicU32>,
     last_api_key: Arc<Mutex<String>>,
@@ -302,6 +309,7 @@ pub struct SoloistPlayer {
     gapless_enabled: AtomicBool,
     status: Arc<Mutex<SoloistStatus>>,
     pending_uri: Arc<Mutex<Option<String>>>,
+    pending_song_id: Arc<Mutex<Option<String>>>,
     pending_play: Arc<AtomicBool>,
     restart_attempts: Arc<AtomicU32>,
     last_api_key: Arc<Mutex<String>>,
@@ -329,6 +337,7 @@ impl SoloistPlayer {
             gapless_enabled: AtomicBool::new(true),
             status: Arc::new(Mutex::new(initial_status)),
             pending_uri: Arc::new(Mutex::new(None)),
+            pending_song_id: Arc::new(Mutex::new(None)),
             pending_play: Arc::new(AtomicBool::new(false)),
             restart_attempts: Arc::new(AtomicU32::new(0)),
             last_api_key: Arc::new(Mutex::new(String::new())),
@@ -348,6 +357,7 @@ impl SoloistPlayer {
             ws_ready: Arc::clone(&self.ws_ready),
             status: Arc::clone(&self.status),
             pending_uri: Arc::clone(&self.pending_uri),
+            pending_song_id: Arc::clone(&self.pending_song_id),
             pending_play: Arc::clone(&self.pending_play),
             restart_attempts: Arc::clone(&self.restart_attempts),
             last_api_key: Arc::clone(&self.last_api_key),
@@ -879,7 +889,9 @@ impl SoloistPlayer {
 
     pub fn load_track(&self, src: &str, song: Option<&Song>) -> MoosyncResult<()> {
         let uri = resolve_spotify_uri(src, song);
+        let song_id = resolve_song_id(&uri, song);
         *self.pending_uri.lock().unwrap() = Some(uri);
+        *self.pending_song_id.lock().unwrap() = Some(song_id);
         self.playback_state.lock().unwrap().on_load_track();
 
         let _ = notify_player_event(NotifyPlayerEventRequest {
@@ -900,11 +912,15 @@ impl SoloistPlayer {
             return Ok(false);
         }
         let uri = resolve_spotify_uri(src, song);
+        let song_id = resolve_song_id(&uri, song);
         self.send_command(&SoloistWsCommand {
             uri: Some(&uri),
             ..SoloistWsCommand::new("add_to_queue")
         })?;
-        self.playback_state.lock().unwrap().on_queue_next(&uri);
+        self.playback_state
+            .lock()
+            .unwrap()
+            .on_queue_next(&uri, Some(&song_id));
         Ok(true)
     }
 
@@ -935,7 +951,11 @@ impl SoloistPlayer {
         }
 
         let uri = self.pending_uri.lock().unwrap().take();
-        self.playback_state.lock().unwrap().on_play(uri.as_deref());
+        let song_id = self.pending_song_id.lock().unwrap().take();
+        self.playback_state
+            .lock()
+            .unwrap()
+            .on_play(uri.as_deref(), song_id.as_deref());
         self.send_command(&SoloistWsCommand {
             uri: uri.as_deref(),
             ..SoloistWsCommand::new("play")
@@ -961,14 +981,25 @@ impl SoloistPlayer {
     pub fn stop(&self) -> MoosyncResult<()> {
         self.pending_play.store(false, Ordering::SeqCst);
         *self.pending_uri.lock().unwrap() = None;
-        self.playback_state.lock().unwrap().on_stop();
+        let ended_song_id = {
+            let mut state = self.playback_state.lock().unwrap();
+            let id = state.current_song_id();
+            state.on_stop();
+            id
+        }
+        .or_else(|| self.pending_song_id.lock().unwrap().take());
+        *self.pending_song_id.lock().unwrap() = None;
         self.send_command(&SoloistWsCommand::new("pause"))?;
 
-        let _ = notify_player_event(NotifyPlayerEventRequest {
-            event: Some(PlayerEvent {
-                event: Some(player_event::Event::Ended(true)),
-            }),
-        });
+        if let Some(song_id) = ended_song_id
+            && !song_id.is_empty()
+        {
+            let _ = notify_player_event(NotifyPlayerEventRequest {
+                event: Some(PlayerEvent {
+                    event: Some(player_event::Event::Ended(song_id)),
+                }),
+            });
+        }
 
         Ok(())
     }
@@ -1147,6 +1178,7 @@ fn spawn_soloist_daemon(
         ws_ready: Arc::clone(&state.ws_ready),
         bind_failed: Arc::new(AtomicBool::new(false)),
         pending_uri: Arc::clone(&state.pending_uri),
+        pending_song_id: Arc::clone(&state.pending_song_id),
         pending_play: Arc::clone(&state.pending_play),
         status: Arc::clone(&state.status),
         is_paired: Arc::clone(&state.is_paired),
@@ -1193,6 +1225,17 @@ fn spawn_soloist_daemon(
     Ok(())
 }
 
+pub fn resolve_song_id(uri: &str, song: Option<&Song>) -> String {
+    if let Some(id) = song
+        .and_then(|s| s.song.as_ref())
+        .and_then(|d| d.id.as_deref())
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_string();
+    }
+    uri_to_song_id(uri)
+}
+
 pub fn resolve_spotify_uri(src: &str, song: Option<&Song>) -> String {
     if src.starts_with("spotify:track:") {
         return src.to_string();
@@ -1237,7 +1280,11 @@ fn execute_soloist_actions(
             SoloistAction::EmitLoading => {
                 emit_player_event(player_event::Event::Loading(LoadingEvent {}))
             }
-            SoloistAction::EmitEnded => emit_player_event(player_event::Event::Ended(true)),
+            SoloistAction::EmitEnded(song_id) => {
+                if !song_id.is_empty() {
+                    emit_player_event(player_event::Event::Ended(song_id));
+                }
+            }
             SoloistAction::EmitTimeUpdate(ms) => {
                 emit_player_event(player_event::Event::TimeUpdate(duration_to_proto(
                     Duration::from_millis(ms),
