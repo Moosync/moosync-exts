@@ -10,9 +10,11 @@ js_extension(
     name = "youtube_js",
     package_name = "app.moosync.youtube.js",
     srcs = [
+        "src/bg_polyfill.ts",
         "src/cache_keys.ts",
         "src/index.ts",
         "src/model.ts",
+        "src/po_token.ts",
     ],
     allowed_hosts = ["*"],
     allowed_paths = {},
@@ -29,7 +31,7 @@ js_extension(
     display_name = "Youtube Js",
     node_modules = ":node_modules",
     tsconfig = "tsconfig.json",
-    version = "0.0.1",
+    version = "0.0.2",
 )
 
 moounit_test(

@@ -11,9 +11,12 @@ importers:
       '@types/node':
         specifier: ^25.0.3
         version: 25.9.8
+      bgutils-js:
+        specifier: ^4.0.3
+        version: 4.0.3
       youtubei.js:
-        specifier: ^18.1.0
-        version: 18.1.0
+        specifier: ^18.3.0
+        version: 18.3.0
 
 packages:
 
@@ -22,6 +25,9 @@ packages:
 
   '@types/node@25.9.8':
     resolution: {integrity: sha512-VfMrScDmMhUJQmd5hArdQnFvK0OIeD36uN2Va1FcpYaLB/BgkgM8Ulc50XtYISPMz7APJ30+N0T5EM0jlcdfRw==}
+
+  bgutils-js@4.0.3:
+    resolution: {integrity: sha512-nvhrzqRYqFcC3AJbf1fENc/jzyMk95wH9UC9ruQzTZCq+itYWuHi2a9leK/bC1lLfi+R4a28wJZxpD5KiTFf+w==}
 
   fflate@0.8.3:
     resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
@@ -33,8 +39,8 @@ packages:
   undici-types@7.24.6:
     resolution: {integrity: sha512-WRNW+sJgj5OBN4/0JpHFqtqzhpbnV0GuB+OozA9gCL7a993SmU+1JBZCzLNxYsbMfIeDL+lTsphD5jN5N+n0zg==}
 
-  youtubei.js@18.1.0:
-    resolution: {integrity: sha512-4Goo3ZeO6/kE8Mq67eC8Z9K1rijeqRwyKxf/YM4lqf8bB4r/s8JC0V3YFx7+l/AJR3LnAsulTsiIj+AFe0cduA==}
+  youtubei.js@18.3.0:
+    resolution: {integrity: sha512-6Cwn/U8a+OjpZp5XgqOjwy7Lk0RrGavm3I5zO7qZWO+fes20vhWMZnlUs0h/97SwjS0AsxAZrZ5bJ85XBJVWTw==}
 
 snapshots:
 
@@ -44,13 +50,15 @@ snapshots:
     dependencies:
       undici-types: 7.24.6
 
+  bgutils-js@4.0.3: {}
+
   fflate@0.8.3: {}
 
   meriyah@7.3.3: {}
 
   undici-types@7.24.6: {}
 
-  youtubei.js@18.1.0:
+  youtubei.js@18.3.0:
     dependencies:
       '@bufbuild/protobuf': 2.15.0
       fflate: 0.8.3

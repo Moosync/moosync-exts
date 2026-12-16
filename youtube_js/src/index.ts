@@ -42,6 +42,7 @@ import {
   searchCacheKey,
   userPlaylistsCacheKey,
 } from "./cache_keys";
+import { PoTokenProvider } from "./po_token";
 
 export { handle_extension_command } from "wasm-extension-js";
 import { Innertube, OAuth2Tokens, Platform, Player, YTNodes } from "youtubei.js";
@@ -68,12 +69,23 @@ interface PlaybackStreamCandidate {
 }
 
 type StreamClient =
+  | "VISIONOS"
   | "IOS"
   | "ANDROID"
   | "ANDROID_VR"
   | "TV"
   | "TV_EMBEDDED"
   | "WEB";
+
+const CLIENT_PRIORITY: StreamClient[] = [
+  "VISIONOS",
+  "ANDROID_VR",
+  "ANDROID",
+  "IOS",
+  "TV",
+  "TV_EMBEDDED",
+  "WEB",
+];
 
 function collectAudioFormats(
   streamingData: PlaybackStreamCandidate | undefined,
@@ -323,6 +335,7 @@ class YoutubeJsExtension {
   private initPromise?: Promise<void>;
   private playerPromise?: Promise<Player | undefined>;
   private cachedUsername?: string;
+  private poTokenProvider?: PoTokenProvider;
 
   public async init() {
     this.initPromise = this.performInit();
@@ -398,6 +411,7 @@ class YoutubeJsExtension {
           : { ...init, headers };
         return baseFetch(retryInput, retryInit);
       };
+      this.poTokenProvider = new PoTokenProvider(baseFetch);
       this.innertube = await Innertube.create({
         timezone: "UTC",
         generate_session_locally: true,
@@ -913,6 +927,37 @@ class YoutubeJsExtension {
     return undefined;
   }
 
+  private async waitForStreamReady(streamUrl: string): Promise<boolean> {
+    if (!this.innertube) return false;
+    const maxAttempts = 10;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const res = await this.innertube.session.http.fetch_function(
+          streamUrl,
+          {
+            method: "GET",
+            headers: {
+              Range: "bytes=0-0",
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            },
+          },
+        );
+        if (res.status === 200 || res.status === 206) {
+          return true;
+        }
+        if (res.status !== 403) {
+          console.warn(
+            `TV stream probe attempt ${attempt} returned status ${res.status}`,
+          );
+          return false;
+        }
+      } catch (err) {
+        console.warn(`TV stream probe attempt ${attempt} failed`, err);
+      }
+    }
+    return false;
+  }
+
   private async fetchStreamDetails(
     videoId: string,
     fallbackDuration: number,
@@ -924,26 +969,24 @@ class YoutubeJsExtension {
     if (!this.innertube) {
       return { durationSeconds: fallbackDuration };
     }
-    const clients: StreamClient[] = [
-      "IOS",
-      "ANDROID",
-      "ANDROID_VR",
-      "TV",
-      "TV_EMBEDDED",
-      "WEB",
-    ];
+    const clients = CLIENT_PRIORITY;
     let durationSeconds = fallbackDuration;
 
     for (const client of clients) {
       try {
-        if (client === "WEB") {
+        if (client === "TV" || client === "TV_EMBEDDED" || client === "WEB") {
           await this.ensurePlayer();
         }
+        const poToken =
+          client === "WEB"
+            ? await this.poTokenProvider?.mint(videoId)
+            : undefined;
         const response = await this.innertube.actions.execute("/player", {
           videoId,
           client,
           racyCheckOk: true,
           contentCheckOk: true,
+          serviceIntegrityDimensions: poToken ? { poToken } : undefined,
           playbackContext: {
             contentPlaybackContext: {
               vis: 0,
@@ -966,8 +1009,21 @@ class YoutubeJsExtension {
           continue;
         }
         const streamingData = response.data?.streamingData;
-        const streamUrl = await this.resolveStreamUrl(streamingData, client);
+        let streamUrl = await this.resolveStreamUrl(streamingData, client);
         if (streamUrl) {
+          if (poToken && !/[?&]pot=/.test(streamUrl)) {
+            const sep = streamUrl.includes("?") ? "&" : "?";
+            streamUrl = `${streamUrl}${sep}pot=${encodeURIComponent(poToken)}`;
+          }
+          if (client === "TV") {
+            const ready = await this.waitForStreamReady(streamUrl);
+            if (!ready) {
+              console.warn(
+                `TV stream remained 403 after probe retries for ${videoId}`,
+              );
+              continue;
+            }
+          }
           if (response.data?.videoDetails?.lengthSeconds) {
             durationSeconds = Number(response.data.videoDetails.lengthSeconds);
           }

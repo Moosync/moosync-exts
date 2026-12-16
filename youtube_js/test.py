@@ -1,5 +1,7 @@
 # pylint: disable=unused-import,too-many-lines
+import base64
 import json
+from urllib.parse import parse_qs, urlparse
 import pytest
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.json_format import ParseDict
@@ -1270,3 +1272,210 @@ def test_playlist_songs_from_url(entry: Moounit):
     assert len(songs) > 0
     assert songs[0].song.id.startswith("app.moosync.youtube.js:youtube:")
     assert songs[0].song.title
+
+
+def test_playback_details_web_po_token(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    moounit.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playback:webPoVid001")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+
+    error_player_resp = MainCommandResponse(
+        batch_http_request=BatchHttpResponse(
+            responses=[
+                HttpResult(
+                    response=HttpResponse(
+                        status_code=200,
+                        body=json.dumps(
+                            {"playabilityStatus": {"status": "ERROR"}}
+                        ).encode("utf-8"),
+                    )
+                )
+            ]
+        )
+    )
+    player_js_fail_resp = MainCommandResponse(
+        batch_http_request=BatchHttpResponse(
+            responses=[HttpResult(response=HttpResponse(status_code=500, body=b""))]
+        )
+    )
+
+    for _ in range(4):
+        moounit.expect_command(
+            MainCommand(batch_http_request=BatchHttpRequest()),
+            error_player_resp,
+            times=1,
+        )
+    for _ in range(2):
+        moounit.expect_command(
+            MainCommand(batch_http_request=BatchHttpRequest()),
+            player_js_fail_resp,
+            times=1,
+        )
+        moounit.expect_command(
+            MainCommand(batch_http_request=BatchHttpRequest()),
+            error_player_resp,
+            times=1,
+        )
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        player_js_fail_resp,
+        times=1,
+    )
+
+    interpreter_js = """
+    globalThis.testBgVm = {
+      a(program, setupCb) {
+        const iframe = document.createElement('iframe');
+        if (iframe.contentWindow !== null) throw new Error('detached iframe');
+        document.body.appendChild(iframe);
+        if (iframe.contentWindow !== globalThis) throw new Error('attached iframe');
+        const img = document.createElement('img');
+        if (
+          typeof img.alt !== 'string' ||
+          img.ELEMENT_NODE !== 1 ||
+          img.DOCUMENT_POSITION_PRECEDING !== 2
+        ) {
+          throw new Error('img WebIDL properties missing');
+        }
+        const ev = document.createEvent('MouseEvents');
+        if (typeof ev.initMouseEvent !== 'function') throw new Error('MouseEvent');
+        document.body.removeChild(iframe);
+        if (iframe.contentWindow !== null) throw new Error('removed iframe');
+
+        const asyncSnapshot = (cb, args) => {
+          const webPoSignalOutput = args[2];
+          webPoSignalOutput.push(async (itBytes) => {
+            return async (contentBindingBytes) => {
+              const out = new Uint8Array(
+                itBytes.length + contentBindingBytes.length
+              );
+              out.set(itBytes, 0);
+              out.set(contentBindingBytes, itBytes.length);
+              return out;
+            };
+          });
+          setTimeout(() => cb('bg-response-' + program), 0);
+        };
+        setupCb(asyncSnapshot, () => {}, () => {}, () => {});
+        return [async () => 'sync'];
+      }
+    };
+    """
+    challenge_resp = [
+        [
+            "msg-id-1",
+            [interpreter_js],
+            None,
+            "hash-1",
+            "prog-1",
+            "testBgVm",
+            None,
+            "exp-blob",
+        ]
+    ]
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(challenge_resp).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+    integrity_token_b64 = base64.b64encode(b"it-prefix:").decode("ascii")
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                [integrity_token_b64, 43200, 100, None]
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "playabilityStatus": {"status": "OK"},
+                                    "videoDetails": {"lengthSeconds": "213"},
+                                    "streamingData": {
+                                        "expiresInSeconds": "3600",
+                                        "adaptiveFormats": [
+                                            {
+                                                "mimeType": 'audio/webm; codecs="opus"',
+                                                "bitrate": 128000,
+                                                "url": (
+                                                    "https://web.googlevideo.com"
+                                                    "/videoplayback?itag=251"
+                                                ),
+                                            }
+                                        ],
+                                    },
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        player_js_fail_resp,
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(set_cache=SetCacheRequest(key="playback:webPoVid001")),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(song=InnerSong(id="app.moosync.youtube_js:webPoVid001"))
+            )
+        )
+    )
+    url = ret.playback_details_requested.url
+    assert url.startswith("https://web.googlevideo.com/videoplayback?itag=251&pot=")
+    expected_pot = (
+        base64.b64encode(b"it-prefix:webPoVid001")
+        .decode("ascii")
+        .replace("+", "-")
+        .replace("/", "_")
+    )
+    parsed = parse_qs(urlparse(url).query)
+    assert parsed["pot"] == [expected_pot]
+    assert ret.playback_details_requested.duration.seconds == 213
