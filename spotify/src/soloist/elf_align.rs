@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use object::LittleEndian;
-use object::elf::{FileHeader64, PF_X, PT_GNU_RELRO, PT_LOAD, ProgramHeader64};
+use object::elf::{FileHeader64, PF_X, PT_GNU_RELRO, PT_LOAD, PT_NULL, ProgramHeader64};
 use object::read::elf::{FileHeader, ProgramHeader};
 
 const PAGE_16K: u64 = 0x4000;
@@ -125,16 +125,19 @@ fn patch_non_load_phdrs(
         }
         if p_type == PT_GNU_RELRO {
             let p_vaddr = ph.p_vaddr(endian);
-            if exec_pages.contains(&(p_vaddr / PAGE_16K)) {
-                let new_vaddr = (p_vaddr + PAGE_16K - 1) & !(PAGE_16K - 1);
-                let delta = new_vaddr - p_vaddr;
-                let new_off = p_offset + delta;
-                let new_paddr = ph.p_paddr(endian) + delta;
-                let p_filesz = ph.p_filesz(endian);
-                let p_memsz = ph.p_memsz(endian);
-                if p_memsz > delta {
+            let p_memsz = ph.p_memsz(endian);
+            let start_pg = p_vaddr / PAGE_16K;
+            if p_memsz > 0 && exec_pages.contains(&start_pg) {
+                let next_pg_addr = (start_pg + 1) * PAGE_16K;
+                let delta = next_pg_addr - p_vaddr;
+                if p_memsz <= delta {
+                    out[ph_off..ph_off + 4].copy_from_slice(&PT_NULL.to_le_bytes());
+                } else {
+                    let new_off = p_offset + delta;
+                    let new_paddr = ph.p_paddr(endian) + delta;
+                    let p_filesz = ph.p_filesz(endian);
                     out[ph_off + 8..ph_off + 16].copy_from_slice(&new_off.to_le_bytes());
-                    out[ph_off + 16..ph_off + 24].copy_from_slice(&new_vaddr.to_le_bytes());
+                    out[ph_off + 16..ph_off + 24].copy_from_slice(&next_pg_addr.to_le_bytes());
                     out[ph_off + 24..ph_off + 32].copy_from_slice(&new_paddr.to_le_bytes());
                     out[ph_off + 32..ph_off + 40]
                         .copy_from_slice(&p_filesz.saturating_sub(delta).to_le_bytes());
@@ -242,5 +245,89 @@ mod tests {
             assert!(ph.p_align(LittleEndian) >= PAGE_16K);
         }
         assert_ne!(phdrs[1].p_flags(LittleEndian) & PF_X, 0);
+    }
+
+    fn build_elf64_with_phdrs(phdrs: &[(u32, u32, u64, u64, u64, u64, u64)], size: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        write_u16(&mut buf, 16, 3);
+        write_u16(&mut buf, 18, 62);
+        write_u32(&mut buf, 20, 1);
+        write_u64(&mut buf, 32, 64);
+        write_u16(&mut buf, 52, 64);
+        write_u16(&mut buf, 54, 56);
+        write_u16(&mut buf, 56, phdrs.len() as u16);
+
+        for (idx, &(p_type, flags, offset, vaddr, filesz, memsz, align)) in phdrs.iter().enumerate() {
+            let off = 64 + idx * 56;
+            write_u32(&mut buf, off, p_type);
+            write_u32(&mut buf, off + 4, flags);
+            write_u64(&mut buf, off + 8, offset);
+            write_u64(&mut buf, off + 16, vaddr);
+            write_u64(&mut buf, off + 24, vaddr);
+            write_u64(&mut buf, off + 32, filesz);
+            write_u64(&mut buf, off + 40, memsz);
+            write_u64(&mut buf, off + 48, align);
+        }
+        buf
+    }
+
+    #[test]
+    fn test_align_elf_16k_propagates_pf_x_to_rw_segment() {
+        let raw = build_elf64_with_phdrs(
+            &[
+                (PT_LOAD, PF_X | 4, 0x1000, 0x1000, 0x0400, 0x0400, 0x1000),
+                (PT_LOAD, 6, 0x2000, 0x2000, 0x0200, 0x0200, 0x1000),
+            ],
+            0x3000,
+        );
+
+        let out = align_elf_16k_if_needed(&raw).expect("expected 16k alignment");
+        let header = FileHeader64::<LittleEndian>::parse(&out[..]).unwrap();
+        let phdrs = header.program_headers(LittleEndian, &out[..]).unwrap();
+        assert_eq!(phdrs[1].p_flags(LittleEndian), 6 | PF_X);
+    }
+
+    #[test]
+    fn test_align_elf_16k_converts_contained_relro_to_pt_null() {
+        let raw = build_elf64_with_phdrs(
+            &[
+                (PT_LOAD, PF_X | 4, 0x1000, 0x1000, 0x0400, 0x0400, 0x1000),
+                (PT_LOAD, 6, 0x2000, 0x2000, 0x0200, 0x0200, 0x1000),
+                (PT_GNU_RELRO, 4, 0x2000, 0x2000, 0x0100, 0x0100, 1),
+            ],
+            0x3000,
+        );
+
+        let out = align_elf_16k_if_needed(&raw).expect("expected 16k alignment");
+        let header = FileHeader64::<LittleEndian>::parse(&out[..]).unwrap();
+        let phdrs = header.program_headers(LittleEndian, &out[..]).unwrap();
+        assert_eq!(phdrs[2].p_type(LittleEndian), PT_NULL);
+    }
+
+    #[test]
+    fn test_align_elf_16k_trims_relro_spanning_past_shared_exec_page() {
+        let raw = build_elf64_with_phdrs(
+            &[
+                (PT_LOAD, PF_X | 4, 0x1000, 0x1000, 0x0400, 0x0400, 0x1000),
+                (PT_LOAD, 6, 0x2000, 0x2000, 0x4000, 0x4000, 0x1000),
+                (PT_GNU_RELRO, 4, 0x2000, 0x2000, 0x3000, 0x3000, 1),
+            ],
+            0x7000,
+        );
+
+        let out = align_elf_16k_if_needed(&raw).expect("expected 16k alignment");
+        let header = FileHeader64::<LittleEndian>::parse(&out[..]).unwrap();
+        let phdrs = header.program_headers(LittleEndian, &out[..]).unwrap();
+        let relro = &phdrs[2];
+        assert_eq!(relro.p_type(LittleEndian), PT_GNU_RELRO);
+        assert_eq!(relro.p_vaddr(LittleEndian), PAGE_16K);
+        assert_eq!(relro.p_paddr(LittleEndian), PAGE_16K);
+        assert_eq!(relro.p_offset(LittleEndian), PAGE_16K);
+        assert_eq!(relro.p_filesz(LittleEndian), 0x1000);
+        assert_eq!(relro.p_memsz(LittleEndian), 0x1000);
     }
 }

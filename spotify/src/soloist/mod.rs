@@ -25,11 +25,19 @@ use moosync_edk::{
     warn, MoosyncError, MoosyncResult,
 };
 
+mod binary_paths;
 mod client;
 mod downloader;
 mod parser;
 mod state;
 
+pub use binary_paths::{
+    LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH, SOLOIST_ALIGNED_BIN_PATH, SOLOIST_BIN_PATH,
+};
+use binary_paths::{
+    cleanup_soloist_binaries, finalize_android_soloist_binary, has_soloist_binary,
+    resolve_soloist_bin_path,
+};
 pub use client::{SoloistPosition, SoloistWsCommand, SoloistWsEvent, SoloistWsResponse};
 pub use downloader::{align_elf_16k_if_needed, extract_soloist_binary, get_soloist_download_url};
 pub use parser::{
@@ -37,8 +45,6 @@ pub use parser::{
 };
 use state::{SoloistAction, SoloistPlaybackState, uri_to_song_id};
 
-pub const SOLOIST_BIN_PATH: &str = "/cache/bin/soloist";
-pub const SOLOIST_ANDROID_X86_64_BIN_PATH: &str = "/cache/bin/soloist_android_x86_64";
 pub const AAUDIO_SINK_BIN_PATH: &str = "/cache/bin/aaudio_sink";
 pub const SOLOIST_GLIBC_DIR: &str = "/cache/glibc";
 pub const PW_ANDROID_SOCK_PATH: &str = "@moosync_pw_aaudio";
@@ -452,12 +458,19 @@ impl SoloistPlayer {
     }
 
     fn soloist_bin_path() -> &'static str {
-        if let Ok(platform) = get_platform() {
-            if platform.os == "android" && platform.arch == "x86_64" {
-                return SOLOIST_ANDROID_X86_64_BIN_PATH;
-            }
+        let is_android = get_platform()
+            .map(|platform| platform.os == "android")
+            .unwrap_or(false);
+        let resolved = resolve_soloist_bin_path(
+            is_android,
+            Path::new(SOLOIST_BIN_PATH),
+            Path::new(SOLOIST_ALIGNED_BIN_PATH),
+        );
+        if resolved == Path::new(SOLOIST_ALIGNED_BIN_PATH) {
+            SOLOIST_ALIGNED_BIN_PATH
+        } else {
+            SOLOIST_BIN_PATH
         }
-        SOLOIST_BIN_PATH
     }
 
     fn bundled_glibc_path(arch: &str) -> Option<&'static str> {
@@ -553,11 +566,13 @@ impl SoloistPlayer {
         }
 
         let platform = get_platform()?;
-        if platform.os == "android" {
+        let is_android = platform.os == "android";
+        if is_android {
             self.ensure_glibc_extracted(&platform.arch)?;
         }
-        let bin_path = Self::soloist_bin_path();
-        if Path::new(bin_path).exists() {
+        let bin_path = Path::new(SOLOIST_BIN_PATH);
+        let aligned_path = Path::new(SOLOIST_ALIGNED_BIN_PATH);
+        if has_soloist_binary(is_android, bin_path, aligned_path) {
             return Ok(());
         }
 
@@ -583,20 +598,24 @@ impl SoloistPlayer {
                 .map_err(|e| MoosyncError::String(format!("Failed to read soloist bytes: {}", e)))
         })?;
 
-        if let Some(parent) = Path::new(bin_path).parent() {
+        if let Some(parent) = bin_path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 MoosyncError::String(format!("Failed to create bin directory: {}", e))
             })?;
         }
 
         let is_zip = target_url.ends_with(".zip");
-        extract_soloist_binary(&bytes, is_zip, Path::new(bin_path))?;
-        if platform.os == "android" {
-            if let Ok(raw) = fs::read(bin_path) {
-                if let Some(aligned) = align_elf_16k_if_needed(&raw) {
-                    let _ = fs::write(bin_path, aligned);
-                }
-            }
+        extract_soloist_binary(&bytes, is_zip, bin_path)?;
+        if is_android {
+            finalize_android_soloist_binary(
+                bin_path,
+                aligned_path,
+                Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
+                align_elf_16k_if_needed,
+            )
+            .map_err(|e| {
+                MoosyncError::String(format!("Failed to finalize Android soloist binary: {}", e))
+            })?;
         }
 
         info!("Spotify Soloist binary downloaded successfully");
@@ -1252,7 +1271,11 @@ pub fn resolve_spotify_uri(src: &str, song: Option<&Song>) -> String {
 
 pub fn handle_expiration_cleanup() {
     warn!("Cleaning up expired Spotify Soloist binary");
-    let _ = fs::remove_file(SOLOIST_BIN_PATH);
+    cleanup_soloist_binaries(
+        Path::new(SOLOIST_BIN_PATH),
+        Path::new(SOLOIST_ALIGNED_BIN_PATH),
+        Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
+    );
 }
 
 fn emit_player_event(event: player_event::Event) {

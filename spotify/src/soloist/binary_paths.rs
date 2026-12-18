@@ -1,0 +1,69 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const SOLOIST_BIN_PATH: &str = "/cache/bin/soloist";
+pub const SOLOIST_ALIGNED_BIN_PATH: &str = "/cache/bin/soloist_aligned";
+pub const LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH: &str = "/cache/bin/soloist_android_x86_64";
+
+pub fn resolve_soloist_bin_path<'a>(
+    is_android: bool,
+    bin_path: &'a Path,
+    aligned_path: &'a Path,
+) -> &'a Path {
+    if is_android && aligned_path.exists() {
+        return aligned_path;
+    }
+    bin_path
+}
+
+pub fn has_soloist_binary(is_android: bool, bin_path: &Path, aligned_path: &Path) -> bool {
+    if is_android {
+        return aligned_path.exists() || bin_path.exists();
+    }
+    bin_path.exists()
+}
+
+fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn finalize_android_soloist_binary<F>(
+    bin_path: &Path,
+    aligned_path: &Path,
+    legacy_path: &Path,
+    align_fn: F,
+) -> io::Result<PathBuf>
+where
+    F: FnOnce(&[u8]) -> Option<Vec<u8>>,
+{
+    let raw = fs::read(bin_path)?;
+    remove_if_exists(legacy_path)?;
+
+    if let Some(aligned) = align_fn(&raw) {
+        let tmp_path = aligned_path.with_extension("tmp");
+        if let Err(err) = fs::write(&tmp_path, aligned) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, aligned_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        remove_if_exists(bin_path)?;
+        return Ok(aligned_path.to_path_buf());
+    }
+
+    remove_if_exists(aligned_path)?;
+    Ok(bin_path.to_path_buf())
+}
+
+pub fn cleanup_soloist_binaries(bin_path: &Path, aligned_path: &Path, legacy_path: &Path) {
+    let _ = fs::remove_file(bin_path);
+    let _ = fs::remove_file(aligned_path);
+    let _ = fs::remove_file(legacy_path);
+}

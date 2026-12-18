@@ -1,7 +1,7 @@
 load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "rust_extension")
 load("@extensions_sdk//moounit:defs.bzl", "moounit_test")
-load("@rules_python//python:defs.bzl", "py_binary")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -13,11 +13,11 @@ _SOLOIST_BIN = {
     "justification": "Spotify Soloist playback daemon for Spotify Premium streaming",
 }
 
-_SOLOIST_ANDROID_X86_64_BIN = {
-    "path": "{DATA_DIR}/bin/soloist_android_x86_64",
-    "sha256": "36c7c743fecf9c73eb6d33f42c150e317a9964aa645c1ea019fa588faddca2ae",
-    "sha512": "650e2152995ca20b5d9d85519a0dd7d9ce88265309a3eb4457f18d555950e6bcec79adeecbae5f613bd01ff51b2ffc7123f0b8da086bfd6797011d8dfd6fcbac",
-    "md5": "313d2510d798f6709f3001bf12760752",
+_SOLOIST_X86_64_ALIGNED_BIN = {
+    "path": "{DATA_DIR}/bin/soloist_aligned",
+    "sha256": "6eda26c037c44166413d89945bf18831c7f0fe24a9dc7db23aa455c4fe1b8e00",
+    "sha512": "f266e7f11347eee745abf0effc0cf6a00242246db92f33900dea29232854cae671e703c785598f42aa97807ba9c688f8f24dd8d617f1dec1097cf8287814fafc",
+    "md5": "65cb987ac4c89eac090cced0dc48cf6b",
     "justification": "16KB-aligned Spotify Soloist playback daemon for Android x86_64",
 }
 
@@ -27,6 +27,14 @@ _SOLOIST_ARM64_BIN = {
     "sha512": "89b669450d7b3fbedb3db154173bc8a587674199169de0b8efc03b56444ec8ea6e84594cabb11cfd0057a86dfea32847eb7cc548a51eec93c0dda91a0fa0095c",
     "md5": "3eb78ed918e8fab134f628c35a0af4ec",
     "justification": "Spotify Soloist playback daemon for Android arm64",
+}
+
+_SOLOIST_ARM64_ALIGNED_BIN = {
+    "path": "{DATA_DIR}/bin/soloist_aligned",
+    "sha256": "1d08565439ea72d1bb7a689a42ef93ee096031258580c469b24f160a4972ba36",
+    "sha512": "89b669450d7b3fbedb3db154173bc8a587674199169de0b8efc03b56444ec8ea6e84594cabb11cfd0057a86dfea32847eb7cc548a51eec93c0dda91a0fa0095c",
+    "md5": "3eb78ed918e8fab134f628c35a0af4ec",
+    "justification": "16KB-aligned Spotify Soloist playback daemon for Android arm64",
 }
 
 _AAUDIO_SINK_BIN = {
@@ -80,7 +88,8 @@ rust_extension(
                 "//spotify/aaudio_sink:aaudio_sink",
             ],
             "binaries": {
-                "soloist_android_x86_64": _SOLOIST_ANDROID_X86_64_BIN,
+                "soloist": _SOLOIST_BIN,
+                "soloist_aligned": _SOLOIST_X86_64_ALIGNED_BIN,
                 "aaudio_sink": _AAUDIO_SINK_BIN,
             },
         },
@@ -91,6 +100,7 @@ rust_extension(
             ],
             "binaries": {
                 "soloist": _SOLOIST_ARM64_BIN,
+                "soloist_aligned": _SOLOIST_ARM64_ALIGNED_BIN,
                 "aaudio_sink": _AAUDIO_SINK_ARM64_BIN,
             },
         },
@@ -139,10 +149,56 @@ moounit_test(
     extension = ":spotify",
 )
 
+rust_library(
+    name = "elf_align_lib",
+    srcs = ["src/soloist/elf_align.rs"],
+    edition = "2024",
+    deps = [
+        "@spotify_crates//:object",
+    ],
+)
+
+rust_binary(
+    name = "elf_align_cli",
+    srcs = ["tools/elf_align_cli.rs"],
+    edition = "2024",
+    deps = [
+        ":elf_align_lib",
+    ],
+)
+
+rust_library(
+    name = "soloist_binary_paths",
+    srcs = ["src/soloist/binary_paths.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "soloist_binary_paths_test",
+    srcs = ["tests/soloist_binary_paths_test.rs"],
+    edition = "2024",
+    deps = [
+        ":elf_align_lib",
+        ":soloist_binary_paths",
+    ],
+)
+
 py_binary(
     name = "update_hashes",
     srcs = ["tools/update_hashes.py"],
-    deps = ["@extensions_sdk//tools:elf_align_lib"],
+    data = [":elf_align_cli"],
+    env = {"ELF_ALIGN_BIN": "$(rootpath :elf_align_cli)"},
+)
+
+py_test(
+    name = "update_hashes_test",
+    srcs = [
+        "tools/update_hashes.py",
+        "tools/update_hashes_test.py",
+    ],
+    data = [":elf_align_cli"],
+    env = {"ELF_ALIGN_BIN": "$(rootpath :elf_align_cli)"},
+    main = "tools/update_hashes_test.py",
 )
 
 py_binary(
@@ -160,7 +216,6 @@ py_binary(
         "//spotify/aaudio_sink:aaudio_sink_x86_64",
         "//spotify/aaudio_sink:aaudio_sink_arm64",
     ],
-    deps = ["@extensions_sdk//tools:elf_align_lib"],
 )
 
 rust_test(
