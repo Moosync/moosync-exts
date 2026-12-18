@@ -230,3 +230,16 @@ rust_test(
     edition = "2024",
     deps = [":spotapi_helpers"],
 )
+
+rust_library(
+    name = "guidance_helper",
+    srcs = ["src/guidance.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "guidance_test",
+    srcs = ["tests/guidance_test.rs"],
+    edition = "2024",
+    deps = [":guidance_helper"],
+)

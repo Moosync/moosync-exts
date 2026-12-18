@@ -2,6 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     api::{ApiClient, SpotifyConfig, TokenHolder},
+    guidance::{
+        MISSING_CREDENTIALS_INSTRUCTIONS, PairingOutcome, is_hash_mismatch_error,
+        pairing_extra_content,
+    },
     soloist::SoloistPlayer,
     spotapi::SpotApi,
     utils::{Pagination, cast_prefdata, parse_next_page_token, serde_to_google_value},
@@ -44,6 +48,7 @@ use moosync_edk::{
 mod api;
 mod cache_keys;
 mod errors;
+mod guidance;
 mod recommendations_helper;
 mod soloist;
 mod spotapi;
@@ -116,13 +121,13 @@ impl SpotifyExtension {
         client
     }
 
-    fn ensure_soloist_pairing(&self) {
+    fn ensure_soloist_pairing(&self) -> PairingOutcome {
         if !self.is_premium() {
             self.soloist_player
                 .set_status(soloist::SoloistStatus::Inactive(
                     "Spotify Premium required".into(),
                 ));
-            return;
+            return PairingOutcome::NotPremium;
         }
         let soloist_api_key = self.get_soloist_api_key();
         if soloist_api_key.is_empty() {
@@ -130,25 +135,34 @@ impl SpotifyExtension {
                 .set_status(soloist::SoloistStatus::Inactive(
                     "Soloist API Key not configured".into(),
                 ));
-            return;
+            return PairingOutcome::MissingApiKey;
         }
         if self.soloist_player.is_paired() {
             if let Err(e) = self.soloist_player.start_soloist(true, &soloist_api_key) {
                 warn!("Failed to start soloist daemon: {}", e);
+                let err_msg = e.to_string();
                 self.soloist_player
-                    .set_status(soloist::SoloistStatus::Error(e.to_string()));
-            } else {
-                self.update_soloist_status();
+                    .set_status(soloist::SoloistStatus::Error(err_msg.clone()));
+                if is_hash_mismatch_error(&err_msg) {
+                    return PairingOutcome::HashMismatch(err_msg);
+                }
+                return PairingOutcome::SpawnFailed(err_msg);
             }
-            return;
+            self.update_soloist_status();
+            return PairingOutcome::AlreadyPaired;
         }
         if let Err(e) = self.soloist_player.start_pairing_mode(true, &soloist_api_key) {
             warn!("Failed to start soloist pairing mode: {}", e);
+            let err_msg = e.to_string();
             self.soloist_player
-                .set_status(soloist::SoloistStatus::Error(e.to_string()));
-        } else {
-            self.update_soloist_status();
+                .set_status(soloist::SoloistStatus::Error(err_msg.clone()));
+            if is_hash_mismatch_error(&err_msg) {
+                return PairingOutcome::HashMismatch(err_msg);
+            }
+            return PairingOutcome::SpawnFailed(err_msg);
         }
+        self.update_soloist_status();
+        PairingOutcome::Spawned
     }
 
     fn update_soloist_status(&self) {
@@ -176,6 +190,8 @@ impl SpotifyExtension {
         if let Ok(config) = self.get_config() {
             *self.api_client.lock().unwrap() = Some(ApiClient::new(config));
             self.set_client_tokens();
+        } else {
+            *self.api_client.lock().unwrap() = None;
         }
     }
 
@@ -830,18 +846,6 @@ impl SpotifyExtension {
     }
 }
 
-const PAIRING_INSTRUCTIONS: &str = "\
-**Complete Spotify Pairing**
-
-To play Spotify tracks in Moosync, pair your Spotify account with the **Moosync** playback device:
-
-1. Open the **Spotify** app on your computer or phone (logged into the same Spotify Premium account).
-2. Open the **Now Playing** bar/screen and click or tap the **Connect to a device** icon.
-3. Select **Moosync** from the list of available devices.
-4. Wait a few seconds for pairing to complete, then click **Done** below and play any Spotify track in Moosync.
-
-If **Moosync** does not appear in the device list, verify your **Soloist API Key** in Spotify extension settings and try playing a Spotify track in Moosync to restart pairing mode.";
-
 impl Accounts for SpotifyExtension {
     fn perform_account_login(&self, args: PerformAccountLoginRequest) -> MoosyncResult<PerformAccountLoginResponse> {
         if self.api_client.lock().unwrap().is_none() {
@@ -854,6 +858,7 @@ impl Accounts for SpotifyExtension {
                 return Ok(PerformAccountLoginResponse {
                     url,
                     device_code: None,
+                    extra_content: None,
                 });
             } else {
                 api_client.logout();
@@ -873,10 +878,22 @@ impl Accounts for SpotifyExtension {
                 return Ok(PerformAccountLoginResponse {
                     url: "".into(),
                     device_code: None,
+                    extra_content: None,
                 });
             }
         }
-        Err("Missing client credentials".into())
+        if args.login_status {
+            return Ok(PerformAccountLoginResponse {
+                url: String::new(),
+                device_code: None,
+                extra_content: Some(MISSING_CREDENTIALS_INSTRUCTIONS.to_string()),
+            });
+        }
+        Ok(PerformAccountLoginResponse {
+            url: String::new(),
+            device_code: None,
+            extra_content: None,
+        })
     }
 
     fn oauth_callback(&self, req: OauthCallbackRequest) -> MoosyncResult<OauthCallbackResponse> {
@@ -896,15 +913,10 @@ impl Accounts for SpotifyExtension {
             };
             drop(guard);
             self.sync_account();
-            let was_paired = self.soloist_player.is_paired();
-            self.ensure_soloist_pairing();
+            let pairing_outcome = self.ensure_soloist_pairing();
             self.update_soloist_status();
 
-            let extra_content = if !was_paired && self.is_premium() {
-                Some(PAIRING_INSTRUCTIONS.to_string())
-            } else {
-                None
-            };
+            let extra_content = pairing_extra_content(&pairing_outcome);
 
             return Ok(OauthCallbackResponse { extra_content });
         }
