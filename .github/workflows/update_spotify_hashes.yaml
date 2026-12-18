@@ -2,7 +2,7 @@ name: "Update Spotify Binary Hashes"
 
 on:
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "30 8,20 * * *"
   workflow_dispatch:
 
 permissions:
