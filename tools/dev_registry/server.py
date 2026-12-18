@@ -97,11 +97,22 @@ class ExtensionRegistry:
 
                     if pkg_name not in grouped_ext_info:
                         icon_url = None
-                        if icon_rel and icon_rel in zf.namelist():
-                            icon_bytes = zf.read(icon_rel)
-                            icon_serve_path = f"icons/{pkg_name}/{os.path.basename(icon_rel)}"
-                            self.file_map[icon_serve_path] = icon_bytes
-                            icon_url = icon_serve_path
+                        if icon_rel:
+                            if icon_rel.startswith(("http://", "https://")):
+                                icon_url = icon_rel
+                            else:
+                                member_name = None
+                                if icon_rel in zf.namelist():
+                                    member_name = icon_rel
+                                else:
+                                    icon_base = os.path.basename(icon_rel)
+                                    if icon_base in zf.namelist():
+                                        member_name = icon_base
+                                if member_name:
+                                    icon_bytes = zf.read(member_name)
+                                    icon_serve_path = f"icons/{pkg_name}/{os.path.basename(member_name)}"
+                                    self.file_map[icon_serve_path] = icon_bytes
+                                    icon_url = icon_serve_path
 
                         grouped_manifest = extensions_pb2.ExtensionManifest()
                         if pb_manifest is not None:

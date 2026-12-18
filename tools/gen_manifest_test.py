@@ -1,7 +1,11 @@
 import http.server
+import os
 import subprocess
+import sys
+import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import patch
 
 try:
@@ -214,6 +218,170 @@ class GenManifestTests(unittest.TestCase):
             changed = gen_manifest.detect_changed_targets("/workspace", base_entries)
 
         self.assertEqual(changed, ["//lyrics:lyrics"])
+
+    def test_has_ephemeral_asset_url_detects_ephemeral_icon(self):
+        broken = make_manifest(
+            "app.moosync.lyrics",
+            "1.0.0",
+            "https://github.com/Moosync/moosync-exts/releases/download/release-abc/app.moosync.lyrics-universal.msxt",
+        )
+        broken.icon = "https://release-assets.githubusercontent.com/github-production-release-asset/479680723/app.moosync.lyrics-icon.png"
+
+        self.assertTrue(gen_manifest.has_ephemeral_asset_url(broken))
+
+    def test_detect_changed_targets_rebuilds_unhosted_icon_file(self):
+        xml_output = """<?xml version="1.1" encoding="UTF-8" standalone="no"?>
+<query version="2">
+  <rule class="moosync_extension_package" name="//discord:discord_pkg">
+    <string name="package_name_val" value="app.moosync.discord.rpc"/>
+    <string name="version_val" value="0.0.2"/>
+    <string name="generator_name" value="discord"/>
+    <label name="icon_file" value="//discord:assets/icon.png"/>
+  </rule>
+  <rule class="moosync_extension_package" name="//koel:koel_pkg">
+    <string name="package_name_val" value="app.moosync.koel"/>
+    <string name="version_val" value="0.0.2"/>
+    <string name="generator_name" value="koel"/>
+    <label name="icon_file" value="//koel:assets/icon.png"/>
+  </rule>
+</query>
+"""
+        discord = make_manifest(
+            "app.moosync.discord.rpc",
+            "0.0.2",
+            "https://github.com/Moosync/moosync-exts/releases/download/release-abc/app.moosync.discord.rpc-universal.msxt",
+        )
+        discord.icon = "assets/icon.png"
+        koel = make_manifest(
+            "app.moosync.koel",
+            "0.0.2",
+            "https://github.com/Moosync/moosync-exts/releases/download/release-abc/app.moosync.koel-universal.msxt",
+        )
+        koel.icon = "https://github.com/Moosync/moosync-exts/releases/download/release-abc/app.moosync.koel-icon.png"
+        base_entries = {
+            "app.moosync.discord.rpc": discord,
+            "app.moosync.koel": koel,
+        }
+
+        with patch.object(
+            gen_manifest.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                args=["bazel"], returncode=0, stdout=xml_output, stderr=""
+            ),
+        ):
+            changed = gen_manifest.detect_changed_targets("/workspace", base_entries)
+
+        self.assertEqual(changed, ["//discord:discord"])
+
+    def test_main_extracts_bundled_icon_asset_and_sets_url(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            msxt_path = os.path.join(tmpdir, "app.moosync.demo-universal.msxt")
+            changed_dir = os.path.join(tmpdir, "dist")
+            out_path = os.path.join(changed_dir, "manifest.pb")
+            icon_bytes = b"\x89PNG\r\n\x1a\nfake"
+            manifest = extensions_pb2.ExtensionManifest()
+            manifest.package_name = "app.moosync.demo"
+            manifest.display_name = "Demo"
+            manifest.version = "1.0.0"
+            manifest.icon = "icon.png"
+            with zipfile.ZipFile(msxt_path, "w") as zf:
+                zf.writestr("manifest.pb", manifest.SerializeToString())
+                zf.writestr("icon.png", icon_bytes)
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "gen_manifest",
+                    "--out",
+                    out_path,
+                    "--release-url",
+                    "https://github.com/Moosync/moosync-exts/releases/download/release-xyz",
+                    "--changed-dir",
+                    changed_dir,
+                    msxt_path,
+                ],
+            ):
+                gen_manifest.main()
+
+            with open(out_path, "rb") as f:
+                registry = extensions_pb2.ExtensionRegistryManifest.FromString(f.read())
+            self.assertEqual(len(registry.extensions), 1)
+            self.assertEqual(
+                registry.extensions[0].icon,
+                "https://github.com/Moosync/moosync-exts/releases/download/release-xyz/app.moosync.demo-icon.png",
+            )
+            icon_out = os.path.join(changed_dir, "app.moosync.demo-icon.png")
+            self.assertTrue(os.path.isfile(icon_out))
+            with open(icon_out, "rb") as f:
+                self.assertEqual(f.read(), icon_bytes)
+
+    def test_main_clears_missing_relative_icon_and_preserves_unchanged_icon_url(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_msxt = os.path.join(tmpdir, "app.moosync.missing-universal.msxt")
+            unchanged_msxt = os.path.join(tmpdir, "app.moosync.same-universal.msxt")
+            base_path = os.path.join(tmpdir, "base.pb")
+            changed_dir = os.path.join(tmpdir, "dist")
+            out_path = os.path.join(changed_dir, "manifest.pb")
+
+            missing_manifest = extensions_pb2.ExtensionManifest()
+            missing_manifest.package_name = "app.moosync.missing"
+            missing_manifest.display_name = "Missing"
+            missing_manifest.version = "1.0.0"
+            missing_manifest.icon = "assets/icon.png"
+            with zipfile.ZipFile(missing_msxt, "w") as zf:
+                zf.writestr("manifest.pb", missing_manifest.SerializeToString())
+
+            same_manifest = extensions_pb2.ExtensionManifest()
+            same_manifest.package_name = "app.moosync.same"
+            same_manifest.display_name = "Same"
+            same_manifest.version = "1.0.0"
+            same_manifest.icon = "icon.png"
+            with zipfile.ZipFile(unchanged_msxt, "w") as zf:
+                zf.writestr("manifest.pb", same_manifest.SerializeToString())
+                zf.writestr("icon.png", b"\x89PNG\r\n\x1a\nsame")
+
+            base_registry = extensions_pb2.ExtensionRegistryManifest()
+            base_registry.name = "Moosync Extensions"
+            prev_same = base_registry.extensions.add()
+            prev_same.package_name = "app.moosync.same"
+            prev_same.display_name = "Same"
+            prev_same.version = "1.0.0"
+            prev_same.icon = "https://github.com/Moosync/moosync-exts/releases/download/release-old/app.moosync.same-icon.png"
+            prev_build = prev_same.builds.add()
+            prev_build.url = "https://github.com/Moosync/moosync-exts/releases/download/release-old/app.moosync.same-universal.msxt"
+            with open(base_path, "wb") as f:
+                f.write(base_registry.SerializeToString())
+
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "gen_manifest",
+                    "--out",
+                    out_path,
+                    "--base-manifest",
+                    base_path,
+                    "--release-url",
+                    "https://github.com/Moosync/moosync-exts/releases/download/release-new",
+                    "--changed-dir",
+                    changed_dir,
+                    missing_msxt,
+                    unchanged_msxt,
+                ],
+            ):
+                gen_manifest.main()
+
+            with open(out_path, "rb") as f:
+                registry = extensions_pb2.ExtensionRegistryManifest.FromString(f.read())
+            by_pkg = {ext.package_name: ext for ext in registry.extensions}
+            self.assertEqual(by_pkg["app.moosync.missing"].icon, "")
+            self.assertEqual(
+                by_pkg["app.moosync.same"].icon,
+                "https://github.com/Moosync/moosync-exts/releases/download/release-old/app.moosync.same-icon.png",
+            )
+            self.assertFalse(os.path.exists(os.path.join(changed_dir, "app.moosync.same-icon.png")))
 
 
 if __name__ == "__main__":

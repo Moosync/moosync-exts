@@ -92,8 +92,9 @@ jobs:
 
             console.log('created release', { release_id: release.data.id });
 
+            const ASSET_EXTENSIONS = ['.msxt', '.pb', '.png', '.webp', '.jpg', '.jpeg'];
             for (const file of await fs.readdir('./dist')) {
-              if (file.endsWith('.msxt') || file.endsWith('.pb')) {
+              if (ASSET_EXTENSIONS.some(ext => file.toLowerCase().endsWith(ext))) {
                 console.log('uploading', file);
 
                 await github.rest.repos.uploadReleaseAsset({

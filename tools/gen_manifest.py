@@ -22,6 +22,23 @@ EPHEMERAL_ASSET_HOSTS = frozenset({
     "github-releases.githubusercontent.com",
 })
 
+ICON_EXTENSIONS = frozenset({".png", ".webp", ".jpg", ".jpeg"})
+
+
+def is_http_url(url: str) -> bool:
+    return url.startswith(("http://", "https://"))
+
+
+def find_icon_member(names: list[str], icon_ref: str) -> str:
+    if not icon_ref or is_http_url(icon_ref):
+        return ""
+    if icon_ref in names:
+        return icon_ref
+    base = os.path.basename(icon_ref)
+    if base in names:
+        return base
+    return ""
+
 
 def is_ephemeral_asset_url(url: str) -> bool:
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
@@ -29,6 +46,8 @@ def is_ephemeral_asset_url(url: str) -> bool:
 
 
 def has_ephemeral_asset_url(manifest: extensions_pb2.ExtensionManifest) -> bool:
+    if manifest.icon and is_ephemeral_asset_url(manifest.icon):
+        return True
     return any(build.url and is_ephemeral_asset_url(build.url) for build in manifest.builds)
 
 
@@ -118,8 +137,14 @@ def load_base_manifest(source: str, base_release_url: str) -> tuple[dict[str, ex
         entry = extensions_pb2.ExtensionManifest()
         entry.CopyFrom(ext)
         if resolved_base_url:
+            if (
+                entry.icon
+                and not is_http_url(entry.icon)
+                and entry.icon.startswith(f"{entry.package_name}-icon.")
+            ):
+                entry.icon = f"{resolved_base_url}/{entry.icon.lstrip('/')}"
             for build in entry.builds:
-                if build.url and not build.url.startswith(("http://", "https://")):
+                if build.url and not is_http_url(build.url):
                     build.url = f"{resolved_base_url}/{build.url.lstrip('/')}"
         entries[entry.package_name] = entry
     return entries, resolved_base_url
@@ -129,6 +154,8 @@ def normalize_manifest_for_diff(manifest: extensions_pb2.ExtensionManifest) -> b
     normalized = extensions_pb2.ExtensionManifest()
     normalized.CopyFrom(manifest)
     normalized.registry = ""
+    if is_http_url(normalized.icon):
+        normalized.icon = os.path.basename(urllib.parse.urlsplit(normalized.icon).path)
     build_keys = sorted((b.os or "", b.arch or "") for b in normalized.builds)
     del normalized.builds[:]
     for os_name, arch_name in build_keys:
@@ -160,8 +187,14 @@ def detect_changed_targets(workspace_dir: str, base_entries: dict[str, extension
             for elem in rule.findall("string")
             if "name" in elem.attrib
         }
+        label_attrs = {
+            elem.attrib["name"]: elem.attrib.get("value", "")
+            for elem in rule.findall("label")
+            if "name" in elem.attrib
+        }
         pkg_name = attrs.get("package_name_val", "")
         version = attrs.get("version_val", "")
+        has_icon = bool(attrs.get("icon_val") or label_attrs.get("icon_file"))
         target_name = attrs.get("generator_name") or pkg_dir
         target_label = f"//{pkg_dir}:{target_name}"
 
@@ -169,7 +202,12 @@ def detect_changed_targets(workspace_dir: str, base_entries: dict[str, extension
             continue
 
         prev = base_entries.get(pkg_name)
-        if prev is None or prev.version != version or has_ephemeral_asset_url(prev):
+        if (
+            prev is None
+            or prev.version != version
+            or has_ephemeral_asset_url(prev)
+            or (has_icon and not is_http_url(prev.icon))
+        ):
             seen_targets.add(target_label)
             changed_targets.append(target_label)
 
@@ -228,6 +266,7 @@ def main():
     grouped_manifests: dict[str, extensions_pb2.ExtensionManifest] = dict(base_entries)
     new_manifests: dict[str, extensions_pb2.ExtensionManifest] = {}
     new_msxt_paths: dict[str, list[str]] = {}
+    new_icon_assets: dict[str, tuple[str, bytes]] = {}
     seen_builds: dict[str, set[tuple[str, str]]] = {}
 
     release_url = args.release_url.rstrip("/")
@@ -260,6 +299,22 @@ def main():
                     entry = extensions_pb2.ExtensionManifest()
                     entry.CopyFrom(pb_manifest)
                     del entry.builds[:]
+                    if pb_manifest.icon and not is_http_url(pb_manifest.icon):
+                        icon_member = find_icon_member(zf.namelist(), pb_manifest.icon)
+                        if icon_member:
+                            ext = os.path.splitext(icon_member)[1].lower()
+                            if ext in ICON_EXTENSIONS:
+                                asset_name = f"{pkg_name}-icon{ext}"
+                                new_icon_assets[pkg_name] = (asset_name, zf.read(icon_member))
+                                entry.icon = f"{release_url}/{asset_name}" if release_url else asset_name
+                            else:
+                                print(
+                                    f"Warning: unsupported icon format '{icon_member}' in {msxt_path}",
+                                    file=sys.stderr,
+                                )
+                                entry.icon = ""
+                        else:
+                            entry.icon = ""
                     new_manifests[pkg_name] = entry
                     new_msxt_paths[pkg_name] = []
                     seen_builds[pkg_name] = set()
@@ -286,6 +341,7 @@ def main():
         is_changed = (
             prev_entry is None
             or has_ephemeral_asset_url(prev_entry)
+            or (bool(new_entry.icon) and not is_http_url(prev_entry.icon))
             or normalize_manifest_for_diff(new_entry) != normalize_manifest_for_diff(prev_entry)
         )
         if is_changed:
@@ -299,6 +355,12 @@ def main():
                 dest = os.path.join(args.changed_dir, os.path.basename(msxt_path))
                 shutil.copy2(msxt_path, dest)
                 print(f"Prepared changed asset {os.path.basename(msxt_path)}")
+            if pkg_name in new_icon_assets:
+                asset_name, icon_bytes = new_icon_assets[pkg_name]
+                icon_dest = os.path.join(args.changed_dir, asset_name)
+                with open(icon_dest, "wb") as icf:
+                    icf.write(icon_bytes)
+                print(f"Prepared changed icon {asset_name}")
 
     if args.skip_if_unchanged and not changed_packages:
         print("No extensions changed; skipping manifest output.")

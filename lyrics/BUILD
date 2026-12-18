@@ -16,6 +16,7 @@ rust_extension(
     ],
     display_name = "Lyrics (LRCLIB & Genius)",
     edition = "2024",
+    icon = "assets/icon.png",
     scopes = [
         PROVIDER_SCOPES.LYRICS,
     ],

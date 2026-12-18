@@ -16,7 +16,7 @@ rust_extension(
     ],
     display_name = "Radio",
     edition = "2024",
-    icon = "assets/icon.svg",
+    icon = "assets/icon.png",
     version = "0.0.2",
     deps = [
         "@radio_crates//:futures",

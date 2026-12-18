@@ -19,6 +19,7 @@ rust_extension(
     ],
     display_name = "Cover Art (Deezer, iTunes, MusicBrainz)",
     edition = "2024",
+    icon = "assets/icon.png",
     scopes = [
         PROVIDER_SCOPES.COVER_ART,
     ],

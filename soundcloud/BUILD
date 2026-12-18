@@ -20,7 +20,7 @@ go_extension(
         PROVIDER_SCOPES.PLAYLIST_SONGS,
     ],
     display_name = "Soundcloud",
-    icon = "assets/icon.svg",
+    icon = "assets/icon.png",
     version = "2.1.2",
     deps = [
         "@com_github_antchfx_htmlquery//:htmlquery",

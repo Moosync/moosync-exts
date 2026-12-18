@@ -29,6 +29,7 @@ js_extension(
         PROVIDER_SCOPES.SEARCH,
     ],
     display_name = "Youtube Js",
+    icon = "assets/icon.png",
     node_modules = ":node_modules",
     tsconfig = "tsconfig.json",
     version = "0.0.2",

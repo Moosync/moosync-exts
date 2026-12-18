@@ -17,7 +17,7 @@ rust_extension(
     ],
     display_name = "LastFM",
     edition = "2021",
-    icon = "assets/icon.svg",
+    icon = "assets/icon.png",
     version = "0.0.3",
     deps = [
         "@lastfm_crates//:lazy_static",
