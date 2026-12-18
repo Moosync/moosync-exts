@@ -922,10 +922,7 @@ pub extern "C" fn init() {
     register_extension(Box::new(extension)).unwrap();
     register_prefs(status_item).unwrap();
     let _ = register_oauth(RegisterOauthRequest {
-        url: "moosync.app".into(),
-    });
-    let _ = register_oauth(RegisterOauthRequest {
-        url: "app.moosync.spotify".into(),
+        url: "spotifyoauthcallback".into(),
     });
 
     info!("Initialized spotify extension");
