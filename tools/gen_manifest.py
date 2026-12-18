@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -14,6 +15,40 @@ try:
     from core.types.protos import extensions_pb2
 except ImportError:
     import extensions_pb2
+
+EPHEMERAL_ASSET_HOSTS = frozenset({
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+
+
+def is_ephemeral_asset_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in EPHEMERAL_ASSET_HOSTS
+
+
+def has_ephemeral_asset_url(manifest: extensions_pb2.ExtensionManifest) -> bool:
+    return any(build.url and is_ephemeral_asset_url(build.url) for build in manifest.builds)
+
+
+def resolve_base_release_url(source: str, redirect_urls: list[str]) -> str:
+    chosen = source
+    for url in redirect_urls:
+        if not is_ephemeral_asset_url(url):
+            chosen = url
+    parts = urllib.parse.urlsplit(chosen)
+    clean_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return clean_url.rsplit("/", 1)[0]
+
+
+class _RecordingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        self.redirect_urls: list[str] = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.redirect_urls.append(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def compute_sha256(file_path: str) -> str:
@@ -57,10 +92,15 @@ def load_base_manifest(source: str, base_release_url: str) -> tuple[dict[str, ex
 
     if source.startswith(("http://", "https://")):
         try:
-            with urllib.request.urlopen(source, timeout=30) as resp:
+            redirect_handler = _RecordingRedirectHandler()
+            opener = urllib.request.build_opener(redirect_handler)
+            with opener.open(source, timeout=30) as resp:
                 raw_bytes = resp.read()
                 if not resolved_base_url:
-                    resolved_base_url = resp.geturl().rsplit("/", 1)[0]
+                    resolved_base_url = resolve_base_release_url(
+                        source,
+                        redirect_handler.redirect_urls,
+                    )
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 print(f"Base manifest not found at {source} (404); treating all extensions as new.")
@@ -129,7 +169,7 @@ def detect_changed_targets(workspace_dir: str, base_entries: dict[str, extension
             continue
 
         prev = base_entries.get(pkg_name)
-        if prev is None or prev.version != version:
+        if prev is None or prev.version != version or has_ephemeral_asset_url(prev):
             seen_targets.add(target_label)
             changed_targets.append(target_label)
 
@@ -243,8 +283,10 @@ def main():
     changed_packages: list[str] = []
     for pkg_name, new_entry in sorted(new_manifests.items()):
         prev_entry = base_entries.get(pkg_name)
-        is_changed = prev_entry is None or (
-            normalize_manifest_for_diff(new_entry) != normalize_manifest_for_diff(prev_entry)
+        is_changed = (
+            prev_entry is None
+            or has_ephemeral_asset_url(prev_entry)
+            or normalize_manifest_for_diff(new_entry) != normalize_manifest_for_diff(prev_entry)
         )
         if is_changed:
             changed_packages.append(pkg_name)
