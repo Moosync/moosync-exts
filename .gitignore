@@ -18,3 +18,5 @@ go.work.sum
 .env.*
 .auth_code
 *.auth_code
+__pycache__/
+*.py[cod]
