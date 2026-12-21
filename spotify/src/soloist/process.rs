@@ -276,6 +276,13 @@ fn ensure_aaudio_sink_started(runtime: &Arc<SoloistRuntime>, allow_retry: bool) 
     Ok(())
 }
 
+fn ensure_soloist_dirs() -> MoosyncResult<()> {
+    fs::create_dir_all(SOLOIST_DATA_DIR)
+        .map_err(|e| MoosyncError::String(format!("Failed to create soloist data dir: {e}")))?;
+    fs::create_dir_all(SOLOIST_CACHE_DIR)
+        .map_err(|e| MoosyncError::String(format!("Failed to create soloist cache dir: {e}")))
+}
+
 pub(super) fn spawn_soloist_daemon(
     runtime: &Arc<SoloistRuntime>,
     port: u16,
@@ -283,8 +290,7 @@ pub(super) fn spawn_soloist_daemon(
     allow_retry_soloist: bool,
     allow_retry_aaudio: bool,
 ) -> MoosyncResult<()> {
-    fs::create_dir_all(SOLOIST_DATA_DIR)
-        .map_err(|e| MoosyncError::String(format!("Failed to create soloist data dir: {e}")))?;
+    ensure_soloist_dirs()?;
 
     let is_android = get_platform()
         .map(|p| p.os == "android")
@@ -395,8 +401,7 @@ pub(super) fn start_pairing_mode(
         }
     };
 
-    fs::create_dir_all(SOLOIST_DATA_DIR)
-        .map_err(|e| MoosyncError::String(format!("Failed to create soloist data dir: {e}")))?;
+    ensure_soloist_dirs()?;
 
     let is_android = get_platform()
         .map(|p| p.os == "android")
