@@ -37,9 +37,8 @@ pub use binary_paths::{
 };
 use crate::guidance::is_hash_mismatch_error;
 use binary_paths::{
-    build_soloist_tag, cleanup_all_soloist_binaries, finalize_android_soloist_binary,
-    find_soloist_binary, parse_changelog_version, parse_http_date_ymd, soloist_binary_filename,
-    spawn_with_hash_mismatch_retry, sync_bundled_binary,
+    cleanup_all_soloist_binaries, find_soloist_binary, install_soloist_binary,
+    parse_changelog_version, spawn_with_hash_mismatch_retry, sync_bundled_binary,
 };
 pub use client::{SoloistPosition, SoloistWsCommand, SoloistWsEvent, SoloistWsResponse};
 pub use downloader::{
@@ -557,7 +556,7 @@ impl SoloistPlayer {
         info!("Downloading Spotify Soloist binary");
         let target_url = get_soloist_download_url(&platform.os, &platform.arch)?;
 
-        let (bytes, last_modified) = block_on(async {
+        let bytes = block_on(async {
             let resp = reqwest::Client::new()
                 .get(&target_url)
                 .send()
@@ -571,16 +570,9 @@ impl SoloistPlayer {
                     resp.status()
                 )));
             }
-            let last_modified = resp
-                .headers()
-                .get("last-modified")
-                .and_then(|val| val.to_str().ok())
-                .map(str::to_string);
-            let bytes = resp
-                .bytes()
+            resp.bytes()
                 .await
-                .map_err(|e| MoosyncError::String(format!("Failed to read soloist bytes: {}", e)))?;
-            Ok((bytes, last_modified))
+                .map_err(|e| MoosyncError::String(format!("Failed to read soloist bytes: {}", e)))
         })?;
 
         fs::create_dir_all(bin_dir).map_err(|e| {
@@ -588,31 +580,28 @@ impl SoloistPlayer {
         })?;
 
         let is_zip = target_url.ends_with(".zip");
+        let staged_path = bin_dir.join(".soloist_extract");
+        extract_soloist_binary(&bytes, is_zip, &staged_path)?;
         let version = extract_soloist_changelog(&bytes, is_zip)
             .and_then(|changelog| parse_changelog_version(&changelog));
-        let build_date = last_modified.as_deref().and_then(parse_http_date_ymd);
-        let tag = build_soloist_tag(version.as_deref(), build_date.as_deref());
-        let bin_path = bin_dir.join(soloist_binary_filename(false, tag.as_deref()));
-        let aligned_path = bin_dir.join(soloist_binary_filename(true, tag.as_deref()));
 
-        cleanup_all_soloist_binaries(bin_dir);
-        extract_soloist_binary(&bytes, is_zip, &bin_path)?;
-        if is_android {
-            finalize_android_soloist_binary(
-                &bin_path,
-                &aligned_path,
-                Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
-                align_elf_16k_if_needed,
-            )
-            .map_err(|e| {
-                MoosyncError::String(format!("Failed to finalize Android soloist binary: {}", e))
-            })?;
-        }
+        let installed_path = install_soloist_binary(
+            bin_dir,
+            &staged_path,
+            version.as_deref(),
+            is_android,
+            align_elf_16k_if_needed,
+        )
+        .map_err(|e| {
+            let _ = fs::remove_file(&staged_path);
+            MoosyncError::String(format!("Failed to install soloist binary: {}", e))
+        })?;
 
-        info!(
-            "Spotify Soloist binary downloaded successfully (tag: {})",
-            tag.as_deref().unwrap_or("unversioned")
-        );
+        let installed_name = installed_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("soloist");
+        info!("Spotify Soloist binary downloaded successfully (file: {installed_name})");
         Ok(())
     }
 

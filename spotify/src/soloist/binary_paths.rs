@@ -2,6 +2,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use sha1::{Digest, Sha1};
+
 pub const SOLOIST_BIN_DIR: &str = "/cache/bin";
 pub const SOLOIST_BIN_PATH: &str = "/cache/bin/soloist";
 pub const SOLOIST_ALIGNED_BIN_PATH: &str = "/cache/bin/soloist_aligned";
@@ -28,48 +30,22 @@ pub fn parse_changelog_version(changelog: &str) -> Option<String> {
     None
 }
 
-fn month_number(abbrev: &str) -> Option<u32> {
-    match abbrev.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
+pub fn short_binary_hash(data: &[u8]) -> String {
+    let digest = Sha1::digest(data);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
-pub fn parse_http_date_ymd(header_value: &str) -> Option<String> {
-    let trimmed = header_value.trim();
-    let without_day = trimmed
-        .split_once(',')
-        .map(|(_, rest)| rest.trim())
-        .unwrap_or(trimmed);
-    let mut parts = without_day.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month = month_number(parts.next()?)?;
-    let year: u32 = parts.next()?.parse().ok()?;
-    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}"))
-}
-
-pub fn build_soloist_tag(version: Option<&str>, build_date: Option<&str>) -> Option<String> {
+pub fn build_soloist_tag(version: Option<&str>, content_hash: Option<&str>) -> Option<String> {
     match (
         version.filter(|v| !v.is_empty()),
-        build_date.filter(|d| !d.is_empty()),
+        content_hash.filter(|h| !h.is_empty()),
     ) {
-        (Some(ver), Some(date)) => Some(format!("{ver}_{date}")),
+        (Some(ver), Some(hash)) => Some(format!("{ver}_{hash}")),
         (Some(ver), None) => Some(ver.to_string()),
-        (None, Some(date)) => Some(date.to_string()),
+        (None, Some(hash)) => Some(hash.to_string()),
         (None, None) => None,
     }
 }
@@ -83,25 +59,7 @@ pub fn soloist_binary_filename(aligned: bool, tag: Option<&str>) -> String {
     }
 }
 
-fn extract_ymd_date(name: &str) -> Option<&str> {
-    if name.len() < 10 {
-        return None;
-    }
-    let tail = &name[name.len() - 10..];
-    let bytes = tail.as_bytes();
-    if bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(idx, b)| idx == 4 || idx == 7 || b.is_ascii_digit())
-    {
-        return Some(tail);
-    }
-    None
-}
-
-fn collect_versioned_candidates(bin_dir: &Path, aligned: bool) -> Vec<(Option<String>, String, PathBuf)> {
+fn collect_versioned_candidates(bin_dir: &Path, aligned: bool) -> Vec<(String, PathBuf)> {
     let Ok(entries) = fs::read_dir(bin_dir) else {
         return Vec::new();
     };
@@ -127,23 +85,22 @@ fn collect_versioned_candidates(bin_dir: &Path, aligned: bool) -> Vec<(Option<St
         if !matches {
             continue;
         }
-        let date_key = extract_ymd_date(name).map(str::to_string);
-        candidates.push((date_key, name.to_string(), path));
+        candidates.push((name.to_string(), path));
     }
-    candidates.sort_by(|a, b| (b.0.as_deref(), b.1.as_str()).cmp(&(a.0.as_deref(), a.1.as_str())));
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
     candidates
 }
 
 pub fn find_soloist_binary(bin_dir: &Path, is_android: bool) -> Option<PathBuf> {
     if is_android {
-        if let Some((_, _, path)) = collect_versioned_candidates(bin_dir, true).into_iter().next() {
+        if let Some((_, path)) = collect_versioned_candidates(bin_dir, true).into_iter().next() {
             return Some(path);
         }
     }
     collect_versioned_candidates(bin_dir, false)
         .into_iter()
         .next()
-        .map(|(_, _, path)| path)
+        .map(|(_, path)| path)
 }
 
 pub fn cleanup_all_soloist_binaries(bin_dir: &Path) {
@@ -194,34 +151,42 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn finalize_android_soloist_binary<F>(
-    bin_path: &Path,
-    aligned_path: &Path,
-    legacy_path: &Path,
+pub fn install_soloist_binary<F>(
+    bin_dir: &Path,
+    staged_path: &Path,
+    version: Option<&str>,
+    is_android: bool,
     align_fn: F,
 ) -> io::Result<PathBuf>
 where
     F: FnOnce(&[u8]) -> Option<Vec<u8>>,
 {
-    let raw = fs::read(bin_path)?;
-    remove_if_exists(legacy_path)?;
+    let raw = fs::read(staged_path)?;
+    let (aligned, final_bytes) = if is_android {
+        match align_fn(&raw) {
+            Some(aligned_bytes) => (true, aligned_bytes),
+            None => (false, raw),
+        }
+    } else {
+        (false, raw)
+    };
 
-    if let Some(aligned) = align_fn(&raw) {
-        let tmp_path = aligned_path.with_extension("tmp");
-        if let Err(err) = fs::write(&tmp_path, aligned) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp_path, aligned_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        remove_if_exists(bin_path)?;
-        return Ok(aligned_path.to_path_buf());
+    let hash_tag = short_binary_hash(&final_bytes);
+    let tag = build_soloist_tag(version, Some(&hash_tag));
+    let dest_path = bin_dir.join(soloist_binary_filename(aligned, tag.as_deref()));
+
+    cleanup_all_soloist_binaries(bin_dir);
+    let tmp_path = dest_path.with_extension("tmp");
+    if let Err(err) = fs::write(&tmp_path, &final_bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-
-    remove_if_exists(aligned_path)?;
-    Ok(bin_path.to_path_buf())
+    if let Err(err) = fs::rename(&tmp_path, &dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    remove_if_exists(staged_path)?;
+    Ok(dest_path)
 }
 
 pub fn cleanup_soloist_binaries(bin_path: &Path, aligned_path: &Path, legacy_path: &Path) {

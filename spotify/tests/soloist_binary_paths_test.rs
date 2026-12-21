@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use elf_align_lib::align_elf_16k_if_needed;
 use soloist_binary_paths::{
     build_soloist_tag, cleanup_all_soloist_binaries, cleanup_soloist_binaries,
-    finalize_android_soloist_binary, find_soloist_binary, has_soloist_binary,
-    parse_changelog_version, parse_http_date_ymd, resolve_soloist_bin_path,
-    soloist_binary_filename, spawn_with_hash_mismatch_retry, sync_bundled_binary,
+    find_soloist_binary, has_soloist_binary, install_soloist_binary, parse_changelog_version,
+    resolve_soloist_bin_path, short_binary_hash, soloist_binary_filename,
+    spawn_with_hash_mismatch_retry, sync_bundled_binary,
 };
 
 const PAGE_16K: u64 = 0x4000;
@@ -69,11 +69,17 @@ fn build_elf64(loads: &[(u32, u64, u64, u64, u64, u64)], size: usize) -> Vec<u8>
 }
 
 #[test]
-fn finalize_writes_aligned_binary_when_alignment_needed() {
-    let dir = temp_dir("needs_align");
-    let bin_path = dir.join("soloist");
-    let aligned_path = dir.join("soloist_aligned");
+fn short_binary_hash_returns_sha1_hex_prefix() {
+    assert_eq!(short_binary_hash(b"hello"), "aaf4c61d");
+    assert_eq!(short_binary_hash(b""), "da39a3ee");
+}
+
+#[test]
+fn install_soloist_binary_aligns_on_android_and_tags_by_hash() {
+    let dir = temp_dir("install_android_aligned");
+    let staged_path = dir.join(".soloist_extract");
     let legacy_path = dir.join("soloist_android_x86_64");
+    let old_path = dir.join("soloist_v2.0.0_00000000");
     let raw = build_elf64(
         &[
             (PF_X | 4, 0x0200, 0x1000, 0x0200, 0x0200, 0x1000),
@@ -82,59 +88,76 @@ fn finalize_writes_aligned_binary_when_alignment_needed() {
         0x1000,
     );
     let expected = align_elf_16k_if_needed(&raw).expect("expected alignment");
-    fs::write(&bin_path, &raw).unwrap();
+    let expected_name = format!("soloist_aligned_v2.0.0_{}", short_binary_hash(&expected));
+    fs::write(&staged_path, &raw).unwrap();
     fs::write(&legacy_path, b"legacy").unwrap();
+    fs::write(&old_path, b"old").unwrap();
 
-    let chosen = finalize_android_soloist_binary(
-        &bin_path,
-        &aligned_path,
-        &legacy_path,
+    let installed = install_soloist_binary(
+        &dir,
+        &staged_path,
+        Some("v2.0.0"),
+        true,
         align_elf_16k_if_needed,
     )
     .unwrap();
 
-    assert_eq!(chosen, aligned_path);
-    assert!(!bin_path.exists());
+    assert_eq!(installed, dir.join(&expected_name));
+    assert!(!staged_path.exists());
     assert!(!legacy_path.exists());
-    assert!(aligned_path.exists());
-    assert_eq!(fs::read(&aligned_path).unwrap(), expected);
-    assert!(has_soloist_binary(true, &bin_path, &aligned_path));
-    assert_eq!(
-        resolve_soloist_bin_path(true, &bin_path, &aligned_path),
-        aligned_path.as_path()
-    );
+    assert!(!old_path.exists());
+    assert_eq!(fs::read(&installed).unwrap(), expected);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn finalize_keeps_unaligned_binary_when_already_aligned() {
-    let dir = temp_dir("already_aligned");
-    let bin_path = dir.join("soloist");
-    let aligned_path = dir.join("soloist_aligned");
+fn install_soloist_binary_keeps_unaligned_on_android_when_already_aligned() {
+    let dir = temp_dir("install_android_already_aligned");
+    let staged_path = dir.join(".soloist_extract");
     let legacy_path = dir.join("soloist_android_x86_64");
+    let stale_aligned = dir.join("soloist_aligned_v2.0.0_deadbeef");
     let raw = build_elf64(&[(PF_X | 4, 0x4000, 0x4000, 0x100, 0x100, PAGE_16K)], 0x5000);
-    fs::write(&bin_path, &raw).unwrap();
-    fs::write(&aligned_path, b"stale").unwrap();
+    let expected_name = format!("soloist_v2.0.0_{}", short_binary_hash(&raw));
+    fs::write(&staged_path, &raw).unwrap();
     fs::write(&legacy_path, b"legacy").unwrap();
+    fs::write(&stale_aligned, b"stale").unwrap();
 
-    let chosen = finalize_android_soloist_binary(
-        &bin_path,
-        &aligned_path,
-        &legacy_path,
+    let installed = install_soloist_binary(
+        &dir,
+        &staged_path,
+        Some("v2.0.0"),
+        true,
         align_elf_16k_if_needed,
     )
     .unwrap();
 
-    assert_eq!(chosen, bin_path);
-    assert!(bin_path.exists());
-    assert!(!aligned_path.exists());
+    assert_eq!(installed, dir.join(&expected_name));
+    assert!(!staged_path.exists());
     assert!(!legacy_path.exists());
-    assert_eq!(fs::read(&bin_path).unwrap(), raw);
-    assert!(has_soloist_binary(true, &bin_path, &aligned_path));
-    assert_eq!(
-        resolve_soloist_bin_path(true, &bin_path, &aligned_path),
-        bin_path.as_path()
-    );
+    assert!(!stale_aligned.exists());
+    assert_eq!(fs::read(&installed).unwrap(), raw);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn install_soloist_binary_skips_alignment_on_non_android() {
+    let dir = temp_dir("install_non_android");
+    let staged_path = dir.join(".soloist_extract");
+    let raw = b"desktop-binary".to_vec();
+    let expected_name = format!("soloist_v2.0.0_{}", short_binary_hash(&raw));
+    let align_called = Cell::new(false);
+    fs::write(&staged_path, &raw).unwrap();
+
+    let installed = install_soloist_binary(&dir, &staged_path, Some("v2.0.0"), false, |_| {
+        align_called.set(true);
+        None
+    })
+    .unwrap();
+
+    assert!(!align_called.get());
+    assert_eq!(installed, dir.join(&expected_name));
+    assert!(!staged_path.exists());
+    assert_eq!(fs::read(&installed).unwrap(), raw);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -330,69 +353,56 @@ fn parse_changelog_version_extracts_first_release() {
 }
 
 #[test]
-fn parse_http_date_ymd_parses_rfc2822_header() {
-    assert_eq!(
-        parse_http_date_ymd("Mon, 21 Dec 2026 00:37:26 GMT"),
-        Some("2026-12-21".to_string())
-    );
-    assert_eq!(
-        parse_http_date_ymd("Tue, 05 Jan 2027 14:22:00 GMT"),
-        Some("2027-01-05".to_string())
-    );
-    assert_eq!(parse_http_date_ymd("not-a-date"), None);
-}
-
-#[test]
 fn build_soloist_tag_and_filenames() {
     assert_eq!(
-        build_soloist_tag(Some("v2.0.0"), Some("2026-12-21")),
-        Some("v2.0.0_2026-12-21".to_string())
+        build_soloist_tag(Some("v2.0.0"), Some("aaf4c61d")),
+        Some("v2.0.0_aaf4c61d".to_string())
     );
     assert_eq!(
         build_soloist_tag(Some("v2.0.0"), None),
         Some("v2.0.0".to_string())
     );
     assert_eq!(
-        build_soloist_tag(None, Some("2026-12-21")),
-        Some("2026-12-21".to_string())
+        build_soloist_tag(None, Some("aaf4c61d")),
+        Some("aaf4c61d".to_string())
     );
     assert_eq!(build_soloist_tag(None, None), None);
     assert_eq!(
-        soloist_binary_filename(false, Some("v2.0.0_2026-12-21")),
-        "soloist_v2.0.0_2026-12-21"
+        soloist_binary_filename(false, Some("v2.0.0_aaf4c61d")),
+        "soloist_v2.0.0_aaf4c61d"
     );
     assert_eq!(
-        soloist_binary_filename(true, Some("v2.0.0_2026-12-21")),
-        "soloist_aligned_v2.0.0_2026-12-21"
+        soloist_binary_filename(true, Some("v2.0.0_aaf4c61d")),
+        "soloist_aligned_v2.0.0_aaf4c61d"
     );
     assert_eq!(soloist_binary_filename(false, None), "soloist");
     assert_eq!(soloist_binary_filename(true, None), "soloist_aligned");
 }
 
 #[test]
-fn find_soloist_binary_prefers_newest_versioned_and_ignores_legacy() {
+fn find_soloist_binary_prefers_versioned_and_ignores_legacy() {
     let dir = temp_dir("find_versioned");
     fs::write(dir.join("aaudio_sink"), b"sink").unwrap();
     fs::write(dir.join("soloist"), b"legacy").unwrap();
     fs::write(dir.join("soloist_android_x86_64"), b"legacy_x86").unwrap();
-    fs::write(dir.join("soloist_v2.0.0_2026-12-20"), b"old").unwrap();
-    fs::write(dir.join("soloist_v2.0.0_2026-12-21"), b"new").unwrap();
-    fs::write(dir.join("soloist_aligned_v2.0.0_2026-12-21"), b"aligned").unwrap();
-    fs::write(dir.join("soloist_v2.0.0_2026-12-22.tmp"), b"partial").unwrap();
+    fs::write(dir.join("soloist_v2.0.0_aaaaaaaa"), b"old").unwrap();
+    fs::write(dir.join("soloist_v2.0.0_bbbbbbbb"), b"new").unwrap();
+    fs::write(dir.join("soloist_aligned_v2.0.0_bbbbbbbb"), b"aligned").unwrap();
+    fs::write(dir.join("soloist_v2.0.0_cccccccc.tmp"), b"partial").unwrap();
 
     assert_eq!(
         find_soloist_binary(&dir, false),
-        Some(dir.join("soloist_v2.0.0_2026-12-21"))
+        Some(dir.join("soloist_v2.0.0_bbbbbbbb"))
     );
     assert_eq!(
         find_soloist_binary(&dir, true),
-        Some(dir.join("soloist_aligned_v2.0.0_2026-12-21"))
+        Some(dir.join("soloist_aligned_v2.0.0_bbbbbbbb"))
     );
 
-    fs::remove_file(dir.join("soloist_aligned_v2.0.0_2026-12-21")).unwrap();
+    fs::remove_file(dir.join("soloist_aligned_v2.0.0_bbbbbbbb")).unwrap();
     assert_eq!(
         find_soloist_binary(&dir, true),
-        Some(dir.join("soloist_v2.0.0_2026-12-21"))
+        Some(dir.join("soloist_v2.0.0_bbbbbbbb"))
     );
 
     let legacy_only = temp_dir("legacy_only");
@@ -409,9 +419,9 @@ fn cleanup_all_soloist_binaries_removes_versioned_and_legacy_but_keeps_aaudio_si
     fs::write(dir.join("soloist"), b"legacy").unwrap();
     fs::write(dir.join("soloist_aligned"), b"legacy_aligned").unwrap();
     fs::write(dir.join("soloist_android_x86_64"), b"legacy_x86").unwrap();
-    fs::write(dir.join("soloist_v2.0.0_2026-12-21"), b"ver").unwrap();
-    fs::write(dir.join("soloist_aligned_v2.0.0_2026-12-21"), b"ver_aligned").unwrap();
-    fs::write(dir.join("soloist_v2.0.0_2026-12-21.tmp"), b"tmp").unwrap();
+    fs::write(dir.join("soloist_v2.0.0_aaf4c61d"), b"ver").unwrap();
+    fs::write(dir.join("soloist_aligned_v2.0.0_aaf4c61d"), b"ver_aligned").unwrap();
+    fs::write(dir.join("soloist_v2.0.0_aaf4c61d.tmp"), b"tmp").unwrap();
     fs::write(dir.join("aaudio_sink"), b"sink").unwrap();
 
     cleanup_all_soloist_binaries(&dir);
@@ -419,9 +429,9 @@ fn cleanup_all_soloist_binaries_removes_versioned_and_legacy_but_keeps_aaudio_si
     assert!(!dir.join("soloist").exists());
     assert!(!dir.join("soloist_aligned").exists());
     assert!(!dir.join("soloist_android_x86_64").exists());
-    assert!(!dir.join("soloist_v2.0.0_2026-12-21").exists());
-    assert!(!dir.join("soloist_aligned_v2.0.0_2026-12-21").exists());
-    assert!(!dir.join("soloist_v2.0.0_2026-12-21.tmp").exists());
+    assert!(!dir.join("soloist_v2.0.0_aaf4c61d").exists());
+    assert!(!dir.join("soloist_aligned_v2.0.0_aaf4c61d").exists());
+    assert!(!dir.join("soloist_v2.0.0_aaf4c61d.tmp").exists());
     assert!(dir.join("aaudio_sink").exists());
     let _ = fs::remove_dir_all(&dir);
 }
