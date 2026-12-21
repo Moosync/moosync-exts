@@ -8,7 +8,7 @@ use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::{get_platform, spawn_process},
     info,
-    types::{ChildProcess, player_event},
+    types::ChildProcess,
     warn,
 };
 
@@ -18,7 +18,6 @@ use super::binary_paths::{
     SOLOIST_BIN_DIR, cleanup_all_soloist_binaries, spawn_with_hash_mismatch_retry,
 };
 use super::parser::{is_bind_failure, is_error_line, next_candidate_port, parse_listening_port};
-use super::protocol::SoloistWsCommand;
 use super::provision::{
     SOLOIST_PROVISION_STATE, build_soloist_env, ensure_binary_downloaded, extract_aaudio_sink,
     refresh_soloist_binary, soloist_bin_path,
@@ -28,7 +27,7 @@ use super::runtime::{
     SOLOIST_CACHE_DIR, SOLOIST_DATA_DIR, SOLOIST_DEVICE_NAME, SoloistRuntime, SoloistStatus,
     cleanup_expired_binaries,
 };
-use super::ws::{connect_socket_once, emit_player_event, send_ws_command};
+use super::ws::connect_socket_once;
 
 struct DaemonContext {
     process_id: usize,
@@ -78,6 +77,7 @@ impl DaemonContext {
         // Drop any WebSocket that may have accidentally connected to another instance on this port.
         *self.runtime.ws.lock().unwrap() = None;
         self.runtime.is_active.store(false, Ordering::SeqCst);
+        self.runtime.awaiting_auth.store(false, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
     }
 
@@ -94,37 +94,8 @@ impl DaemonContext {
             self.runtime.session.lock().unwrap().is_paired = true;
             self.runtime
                 .set_status(SoloistStatus::Connected("Paired and ready".into()));
-            self.flush_pending_play();
         } else if self.runtime.ws.lock().unwrap().is_some() {
             self.runtime.ws_ready.store(true, Ordering::SeqCst);
-            self.flush_pending_play();
-        }
-    }
-
-    fn flush_pending_play(&self) {
-        if !self.runtime.pending_play.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        if !self.runtime.is_active.load(Ordering::SeqCst)
-            && send_ws_command(&self.runtime, &SoloistWsCommand::new("activate")).is_ok()
-        {
-            self.runtime.is_active.store(true, Ordering::SeqCst);
-        }
-        let (uri, song_id) = {
-            let mut session = self.runtime.session.lock().unwrap();
-            (session.pending_uri.take(), session.pending_song_id.take())
-        };
-        self.runtime
-            .playback
-            .lock()
-            .unwrap()
-            .on_play(uri.as_deref(), song_id.as_deref());
-        let play_cmd = SoloistWsCommand {
-            uri: uri.as_deref(),
-            ..SoloistWsCommand::new("play")
-        };
-        if send_ws_command(&self.runtime, &play_cmd).is_ok() {
-            emit_player_event(player_event::Event::Play(true));
         }
     }
 
@@ -587,7 +558,8 @@ pub(super) fn start_soloist(
             if connect_socket_once(runtime, port).is_ok() {
                 runtime.restart_attempts.store(0, Ordering::SeqCst);
                 runtime.set_status(SoloistStatus::Connected("Paired and ready".into()));
-                return Ok(runtime.pending_play.swap(false, Ordering::SeqCst));
+                return Ok(!runtime.awaiting_auth.load(Ordering::SeqCst)
+                    && runtime.pending_play.swap(false, Ordering::SeqCst));
             }
         }
         return Ok(false);

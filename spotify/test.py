@@ -8,6 +8,7 @@ from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
     BatchHttpResponse,
     CanPlayRequest,
+    Error,
     ExtensionAccountDetail,
     ExtensionCommand,
     ExtensionCommandResponse,
@@ -28,16 +29,22 @@ from core.types.protos.extensions_pb2 import (
     HttpRequest,
     HttpResponse,
     HttpResult,
+    LoadingEvent,
     MainCommand,
     MainCommandResponse,
+    NotifyPlayerEventRequest,
+    NotifyPlayerEventResponse,
     OauthCallbackRequest,
     PerformAccountLoginRequest,
+    PlayerEvent,
     PlayerLoadTrackRequest,
     PlayerLoadTrackResponse,
     PlayerPauseRequest,
     PlayerPauseResponse,
     PlayerPlayRequest,
     PlayerPlayResponse,
+    PlayerQueueNextTrackRequest,
+    PlayerQueueNextTrackResponse,
     PlayerSeekRequest,
     PlayerSeekResponse,
     PlayerSetVolumeRequest,
@@ -45,6 +52,8 @@ from core.types.protos.extensions_pb2 import (
     PlayerStopRequest,
     PlayerStopResponse,
     PreferenceData,
+    ProcessEventRequest,
+    ProcessOutput,
     RegisterOauthRequest,
     RegisterOauthResponse,
     RegisterUserPreferenceRequest,
@@ -62,6 +71,14 @@ from core.types.protos.extensions_pb2 import (
     SetCacheResponse,
     SetSecureRequest,
     SetSecureResponse,
+    SpawnProcessRequest,
+    SpawnProcessResponse,
+    WsClosed,
+    WsConnectRequest,
+    WsConnectResponse,
+    WsEventRequest,
+    WsSendRequest,
+    WsSendResponse,
 )
 from core.types.protos.preferences_pb2 import (
     PreferenceItem,
@@ -297,6 +314,7 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
     moounit.replay_ignore(
         MainCommand(),
         ignore_fields=[
+            "spawn_process.path",
             "spawn_process.env.SPOTIFY_SOLOIST_API_KEY",
             "register_user_preference.prefs.value",
         ],
@@ -3058,3 +3076,914 @@ def test_recommendations_ignores_analytics_when_related_songs_passed(entry: Moou
     )
     assert len(ret.requested_recommendations.songs) == 1
     assert ret.requested_recommendations.songs[0].song.title == "Stayin' Alive"
+
+
+def _ws_cmd_json(
+    command: str, uri: str | None = None, position_ms: int | None = None
+) -> str:
+    payload: dict[str, object] = {"type": "command", "command": command}
+    if uri is not None:
+        payload["uri"] = uri
+    if position_ms is not None:
+        payload["position_ms"] = position_ms
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _expect_ws_send(
+    entry: Moounit,
+    command: str,
+    *,
+    uri: str | None = None,
+    position_ms: int | None = None,
+    connection_id: int = 1,
+):
+    entry.expect_command(
+        MainCommand(
+            ws_send=WsSendRequest(
+                connection_id=connection_id,
+                text=_ws_cmd_json(command, uri=uri, position_ms=position_ms),
+            )
+        ),
+        MainCommandResponse(ws_send=WsSendResponse(success=True)),
+        times=1,
+    )
+
+
+def _expect_player_event(entry: Moounit, event: PlayerEvent, *, times: int = 1):
+    entry.expect_command(
+        MainCommand(notify_player_event=NotifyPlayerEventRequest(event=event)),
+        MainCommandResponse(notify_player_event=NotifyPlayerEventResponse()),
+        times=times,
+    )
+
+
+def _send_ws_event(
+    entry: Moounit, payload: dict[str, object], *, connection_id: int = 1
+):
+    entry.send_command(
+        ExtensionCommand(
+            ws_event=WsEventRequest(
+                connection_id=connection_id,
+                text=json.dumps(payload, separators=(",", ":")),
+            )
+        )
+    )
+
+
+def _send_soloist_stdout(entry: Moounit, line: str):
+    entry.send_command(
+        ExtensionCommand(
+            process_event=ProcessEventRequest(
+                process_id=1,
+                output=ProcessOutput(stdout=(line + "\n").encode("utf-8")),
+            )
+        )
+    )
+
+
+def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> Moounit:
+    bin_dir = moounit._mapped_paths["/cache/bin"]
+    data_dir = moounit._mapped_paths["/cache/soloist_data"]
+    os.makedirs(bin_dir, exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
+    with open(os.path.join(bin_dir, "soloist_v1.4.0_test"), "wb") as f:
+        f.write(b"fake-soloist-bin")
+    with open(os.path.join(data_dir, "session.json"), "w", encoding="utf-8") as f:
+        f.write("{}")
+
+    tokens_struct = Struct()
+    tokens_struct["access_token"] = "fake_token"
+    tokens_struct["refresh_token"] = "fake_refresh"
+    tokens_struct["expires_in"] = 3600
+    tokens_struct["expires_at"] = 2500000000000
+    tokens_struct["scope"] = "user-read-private"
+
+    moounit.replay_ignore(
+        BatchHttpRequest(),
+        ignore_fields=["requests[0].headers", "requests[0].body"],
+    )
+    moounit.replay_ignore(
+        MainCommand(spawn_process=SpawnProcessRequest()),
+        ignore_fields=["spawn_process.args", "spawn_process.env"],
+    )
+    moounit.replay_ignore(
+        MainCommand(set_account=SetAccountRequest()),
+        ignore_fields=[
+            "set_account.account.package_name",
+            "set_account.account.name",
+            "set_account.account.bg_color",
+            "set_account.account.logged_in",
+            "set_account.account.username",
+            "set_account.account.icon",
+        ],
+    )
+    moounit.replay_ignore(
+        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
+        ignore_fields=[
+            "register_user_preference.prefs[0].pref_type",
+            "register_user_preference.prefs[0].title",
+            "register_user_preference.prefs[0].subtitle",
+            "register_user_preference.prefs[0].value",
+            "register_user_preference.prefs[0].default",
+            "register_user_preference.prefs[1].pref_type",
+            "register_user_preference.prefs[1].title",
+            "register_user_preference.prefs[1].subtitle",
+            "register_user_preference.prefs[1].value",
+            "register_user_preference.prefs[1].default",
+            "register_user_preference.prefs[2].pref_type",
+            "register_user_preference.prefs[2].title",
+            "register_user_preference.prefs[2].subtitle",
+            "register_user_preference.prefs[2].value",
+            "register_user_preference.prefs[2].default",
+            "register_user_preference.prefs[3].pref_type",
+            "register_user_preference.prefs[3].title",
+            "register_user_preference.prefs[3].subtitle",
+            "register_user_preference.prefs[3].value",
+            "register_user_preference.prefs[3].default",
+            "register_user_preference.prefs[4].pref_type",
+            "register_user_preference.prefs[4].title",
+            "register_user_preference.prefs[4].subtitle",
+            "register_user_preference.prefs[4].value",
+            "register_user_preference.prefs[4].default",
+        ],
+    )
+
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="client_secret"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="client_secret", value=Value(string_value="fake_secret")
+                )
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key="client_id"))),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="client_id", value=Value(string_value="fake_id")
+                )
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key="tokens"))),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="tokens", value=Value(struct_value=tokens_struct)
+                )
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_ws_port")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(
+                data=PreferenceData(
+                    key="soloist_ws_port", value=Value(string_value="9090")
+                )
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="soloist_api_key"))
+        ),
+        MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_api_key")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(
+                data=PreferenceData(
+                    key="soloist_api_key", value=Value(string_value="fake_api_key")
+                )
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="client_secret")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(data=PreferenceData(key="client_id"))
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    premium_user_body = json.dumps(
+        {
+            "country": "US",
+            "display_name": "Test User",
+            "email": "test@example.com",
+            "external_urls": {"spotify": "https://open.spotify.com/user/testuser"},
+            "followers": {"href": None, "total": 0},
+            "href": "https://api.spotify.com/v1/users/testuser",
+            "id": "testuser",
+            "images": [],
+            "product": "premium",
+            "type": "user",
+            "uri": "spotify:user:testuser",
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://api.spotify.com/v1/me/",
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(status_code=200, body=premium_user_body)
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(account=ExtensionAccountDetail(id="spotify"))
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            register_user_preference=RegisterUserPreferenceRequest(
+                prefs=[PreferenceItem(id="soloist_status")]
+            )
+        ),
+        MainCommandResponse(
+            register_user_preference=RegisterUserPreferenceResponse(success=True)
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            register_user_preference=RegisterUserPreferenceRequest(
+                prefs=[
+                    PreferenceItem(id="soloist_status"),
+                    PreferenceItem(id="client_id"),
+                    PreferenceItem(id="client_secret"),
+                    PreferenceItem(id="soloist_api_key"),
+                    PreferenceItem(id="soloist_ws_port"),
+                ]
+            )
+        ),
+        MainCommandResponse(
+            register_user_preference=RegisterUserPreferenceResponse(success=True)
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="spotifyoauthcallback")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            spawn_process=SpawnProcessRequest(path="/cache/bin/soloist_v1.4.0_test")
+        ),
+        MainCommandResponse(spawn_process=SpawnProcessResponse(process_id=1, pid=1234)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(get_process_status=GetProcessStatusRequest(process_id=1)),
+        MainCommandResponse(
+            get_process_status=GetProcessStatusResponse(is_running=True)
+        ),
+        times=-1,
+    )
+    if connect_on_spawn:
+        moounit.expect_command(
+            MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+            MainCommandResponse(ws_connect=WsConnectResponse(connection_id=1)),
+            times=1,
+        )
+        _expect_ws_send(moounit, "get_state")
+    else:
+        moounit.expect_command(
+            MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+            MainCommandResponse(error=Error(message="connection refused")),
+            times=1,
+        )
+    moounit.call_entry()
+    return moounit
+
+
+def _assert_no_pending_expectations(entry: Moounit):
+    remaining = [
+        exp
+        for exp in (
+            entry.manager.local_expectations + entry.manager.session_expectations
+        )
+        if exp.times > 0
+    ]
+    assert not remaining, f"Unused expectations remaining: {remaining}"
+
+
+def _login_and_start_track(
+    entry: Moounit,
+    track_uri: str,
+    *,
+    duration_ms: int = 180000,
+    is_active: bool = True,
+):
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": True,
+            "is_active": is_active,
+            "device_name": "Moosync",
+        },
+    )
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    entry.send_command(
+        ExtensionCommand(player_load_track=PlayerLoadTrackRequest(src=track_uri))
+    )
+    if not is_active:
+        _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri=track_uri)
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=0)))
+    _send_ws_event(
+        entry,
+        {
+            "type": "track_changed",
+            "item": {"uri": track_uri, "duration_ms": duration_ms},
+            "position": {"position_ms": 0},
+        },
+    )
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_changed",
+            "status": "playing",
+        },
+    )
+
+
+def test_moounit_soloist_track_end_unqueued_emits_correct_id_and_pauses(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(
+        entry, "spotify:track:3rYZNvm6IXPIPIx9BPBQ18", duration_ms=384000
+    )
+
+    _expect_ws_send(entry, "pause")
+    _expect_player_event(
+        entry,
+        PlayerEvent(ended="app.moosync.spotify:spotify:track:3rYZNvm6IXPIPIx9BPBQ18"),
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "track_changed",
+            "item": {
+                "uri": "spotify:track:5luCaDrc2ttzEjNp4ivaW0",
+                "duration_ms": 405000,
+            },
+            "position": {"position_ms": 0},
+        },
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": True,
+            "logged_in": True,
+            "status": "buffering",
+            "item": {"uri": "spotify:track:5luCaDrc2ttzEjNp4ivaW0"},
+            "position": {"position_ms": 0},
+        },
+    )
+    _send_ws_event(
+        entry,
+        {"type": "position_sync", "position": {"position_ms": 0}},
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_track_end_queued_emits_ended_without_pause(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_ws_send(entry, "add_to_queue", uri="spotify:track:track_b")
+    q_ret = entry.send_command(
+        ExtensionCommand(
+            player_queue_next_track=PlayerQueueNextTrackRequest(
+                src="spotify:track:track_b"
+            )
+        )
+    )
+    assert q_ret.player_queue_next_track.queued is True
+
+    _expect_player_event(
+        entry, PlayerEvent(ended="app.moosync.spotify:spotify:track:track_a")
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "track_changed",
+            "item": {"uri": "spotify:track:track_b", "duration_ms": 200000},
+            "position": {"position_ms": 0},
+        },
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_queue_next_track_deduplicates(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_ws_send(entry, "add_to_queue", uri="spotify:track:track_b")
+    for _ in range(3):
+        q_ret = entry.send_command(
+            ExtensionCommand(
+                player_queue_next_track=PlayerQueueNextTrackRequest(
+                    src="spotify:track:track_b"
+                )
+            )
+        )
+        assert q_ret.player_queue_next_track.queued is True
+
+    _expect_ws_send(entry, "add_to_queue", uri="spotify:track:track_c")
+    q_ret2 = entry.send_command(
+        ExtensionCommand(
+            player_queue_next_track=PlayerQueueNextTrackRequest(
+                src="spotify:track:track_c"
+            )
+        )
+    )
+    assert q_ret2.player_queue_next_track.queued is True
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_track_end_idle_status_and_empty_uri(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_player_event(
+        entry, PlayerEvent(ended="app.moosync.spotify:spotify:track:track_a")
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": True,
+            "logged_in": True,
+            "status": "idle",
+            "item": {"uri": ""},
+            "position": {"position_ms": 0},
+        },
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_track_end_paused_at_zero_near_duration(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=179)))
+    _send_ws_event(
+        entry,
+        {"type": "position_sync", "position": {"position_ms": 179000}},
+    )
+    _expect_player_event(
+        entry, PlayerEvent(ended="app.moosync.spotify:spotify:track:track_a")
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_changed",
+            "status": "paused",
+            "position": {"position_ms": 0},
+        },
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_stop_does_not_emit_ended_and_suppresses_delayed_events(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=236000)
+
+    _expect_ws_send(entry, "pause")
+    entry.send_command(ExtensionCommand(player_stop=PlayerStopRequest()))
+
+    _send_ws_event(entry, {"type": "playback_changed", "status": "paused"})
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": True,
+            "logged_in": True,
+            "status": "paused",
+            "item": {"uri": "spotify:track:track_a"},
+            "position": {"position_ms": 29771},
+        },
+    )
+    _send_ws_event(
+        entry,
+        {"type": "position_sync", "position": {"position_ms": 29771}},
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_pending_play_waits_for_auth_logged_in(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit, connect_on_spawn=False)
+
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    entry.send_command(
+        ExtensionCommand(
+            player_load_track=PlayerLoadTrackRequest(src="spotify:track:track_a")
+        )
+    )
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    entry.expect_command(
+        MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+        MainCommandResponse(ws_connect=WsConnectResponse(connection_id=1)),
+        times=1,
+    )
+    _expect_ws_send(entry, "get_state")
+    _send_soloist_stdout(
+        entry,
+        "2026-12-21 21:27:53.928: api: websocket server listening on 127.0.0.1:9090",
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": False,
+            "is_active": False,
+            "device_name": "Moosync",
+        },
+    )
+    _assert_no_pending_expectations(entry)
+
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri="spotify:track:track_a")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": True,
+            "is_active": False,
+            "device_name": "Moosync",
+        },
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_transient_inactive_during_activation_stays_playing(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    _send_ws_event(
+        entry,
+        {"type": "device_changed", "is_active": False, "device_name": "Moosync"},
+    )
+
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=18)))
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": False,
+            "logged_in": True,
+            "status": "buffering",
+            "item": {"uri": "spotify:track:track_a"},
+            "position": {"position_ms": 18000},
+        },
+    )
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=18)))
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": False,
+            "logged_in": True,
+            "status": "playing",
+            "item": {"uri": "spotify:track:track_a"},
+            "position": {"position_ms": 18000},
+        },
+    )
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _send_ws_event(
+        entry,
+        {"type": "device_changed", "is_active": True, "device_name": "Moosync"},
+    )
+
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    _send_ws_event(
+        entry,
+        {"type": "device_changed", "is_active": False, "device_name": "Moosync"},
+    )
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    entry.send_command(
+        ExtensionCommand(
+            player_load_track=PlayerLoadTrackRequest(src="spotify:track:track_b")
+        )
+    )
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri="spotify:track:track_b")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=0)))
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": False,
+            "logged_in": True,
+            "status": "playing",
+            "item": {"uri": "spotify:track:track_b"},
+            "position": {"position_ms": 0},
+        },
+    )
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _send_ws_event(
+        entry,
+        {"type": "device_changed", "is_active": True, "device_name": "Moosync"},
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_lazy_recovery_on_mismatched_song_and_idle_on_play(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_ws_send(entry, "pause")
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    entry.send_command(ExtensionCommand(player_pause=PlayerPauseRequest()))
+
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=10)))
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": True,
+            "logged_in": True,
+            "status": "paused",
+            "item": {"uri": "spotify:track:track_a"},
+            "position": {"position_ms": 10000},
+        },
+    )
+    _expect_ws_send(entry, "play")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    _expect_ws_send(entry, "pause")
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    entry.send_command(ExtensionCommand(player_pause=PlayerPauseRequest()))
+
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    _send_ws_event(
+        entry,
+        {"type": "device_changed", "is_active": False, "device_name": "Moosync"},
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": False,
+            "logged_in": True,
+            "status": "paused",
+            "item": {"uri": "spotify:track:track_b"},
+            "position": {"position_ms": 5000},
+        },
+    )
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri="spotify:track:track_a")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    _send_ws_event(
+        entry,
+        {"type": "device_changed", "is_active": False, "device_name": "Moosync"},
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": False,
+            "logged_in": True,
+            "status": "idle",
+            "item": {"uri": ""},
+            "position": {"position_ms": 0},
+        },
+    )
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri="spotify:track:track_a")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_uri_normalization_no_double_prefix(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": True,
+            "is_active": True,
+            "device_name": "Moosync",
+        },
+    )
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    entry.send_command(
+        ExtensionCommand(
+            player_load_track=PlayerLoadTrackRequest(
+                src="app.moosync.spotify:spotify:track:abc123"
+            )
+        )
+    )
+    _expect_ws_send(entry, "play", uri="spotify:track:abc123")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_auth_required_error_replays_on_login(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    entry.send_command(
+        ExtensionCommand(
+            player_load_track=PlayerLoadTrackRequest(src="spotify:track:track_a")
+        )
+    )
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri="spotify:track:track_a")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+
+    _send_ws_event(
+        entry,
+        {"type": "error", "message": "command requires authentication"},
+    )
+    _assert_no_pending_expectations(entry)
+
+    _expect_ws_send(entry, "activate")
+    _expect_ws_send(entry, "play", uri="spotify:track:track_a")
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": True,
+            "is_active": False,
+            "device_name": "Moosync",
+        },
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_ws_close_resets_state_and_reconnect_replays(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    entry.send_command(
+        ExtensionCommand(
+            ws_event=WsEventRequest(
+                connection_id=1,
+                closed=WsClosed(code=1006, reason="eof"),
+            )
+        )
+    )
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+    _assert_no_pending_expectations(entry)
+
+    entry.expect_command(
+        MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+        MainCommandResponse(ws_connect=WsConnectResponse(connection_id=2)),
+        times=1,
+    )
+    _expect_ws_send(entry, "get_state", connection_id=2)
+    _send_soloist_stdout(
+        entry,
+        "2026-12-21 21:27:53.928: api: websocket server listening on 127.0.0.1:9090",
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": False,
+            "is_active": False,
+            "device_name": "Moosync",
+        },
+        connection_id=2,
+    )
+    _assert_no_pending_expectations(entry)
+
+    _expect_ws_send(entry, "activate", connection_id=2)
+    _expect_ws_send(entry, "play", uri="spotify:track:track_a", connection_id=2)
+    _expect_player_event(entry, PlayerEvent(play=True))
+    _send_ws_event(
+        entry,
+        {
+            "type": "auth_state",
+            "logged_in": True,
+            "is_active": False,
+            "device_name": "Moosync",
+        },
+        connection_id=2,
+    )
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_seek_near_end_then_pause_at_zero_emits_ended(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_ws_send(entry, "seek", position_ms=179000)
+    _expect_player_event(entry, PlayerEvent(time_update=Duration(seconds=179)))
+    entry.send_command(
+        ExtensionCommand(player_seek=PlayerSeekRequest(position=Duration(seconds=179)))
+    )
+
+    _expect_player_event(
+        entry, PlayerEvent(ended="app.moosync.spotify:spotify:track:track_a")
+    )
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_changed",
+            "status": "paused",
+            "position": {"position_ms": 0},
+        },
+    )
+    _assert_no_pending_expectations(entry)

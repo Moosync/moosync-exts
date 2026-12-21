@@ -51,6 +51,7 @@ pub(super) struct SoloistRuntime {
     pub(super) playback: Mutex<SoloistPlaybackState>,
     pub(super) session: Mutex<SoloistSession>,
     pub(super) is_active: AtomicBool,
+    pub(super) awaiting_auth: AtomicBool,
     pub(super) ws_ready: AtomicBool,
     pub(super) gapless_enabled: AtomicBool,
     pub(super) pending_play: AtomicBool,
@@ -81,6 +82,7 @@ impl SoloistRuntime {
                 last_api_key: String::new(),
             }),
             is_active: AtomicBool::new(false),
+            awaiting_auth: AtomicBool::new(false),
             ws_ready: AtomicBool::new(false),
             gapless_enabled: AtomicBool::new(true),
             pending_play: AtomicBool::new(false),
@@ -170,7 +172,9 @@ impl SoloistRuntime {
     pub(super) fn clear_connection_state(&self) {
         *self.ws.lock().unwrap() = None;
         self.is_active.store(false, Ordering::SeqCst);
+        self.awaiting_auth.store(false, Ordering::SeqCst);
         self.ws_ready.store(false, Ordering::SeqCst);
+        self.playback.lock().unwrap().on_disconnect();
     }
 
     pub(super) fn is_own_process_running(&self) -> bool {

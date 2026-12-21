@@ -34,19 +34,59 @@ pub(super) fn send_ws_command(runtime: &SoloistRuntime, cmd: &SoloistWsCommand) 
     Ok(())
 }
 
+pub(super) fn flush_pending_play(runtime: &SoloistRuntime) {
+    if runtime.awaiting_auth.load(Ordering::SeqCst) || runtime.ws.lock().unwrap().is_none() {
+        return;
+    }
+    if !runtime.pending_play.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if !runtime.is_active.load(Ordering::SeqCst) {
+        runtime.playback.lock().unwrap().on_activate();
+        if send_ws_command(runtime, &SoloistWsCommand::new("activate")).is_ok() {
+            runtime.is_active.store(true, Ordering::SeqCst);
+        }
+    }
+    let (pending_uri, pending_song_id) = {
+        let mut session = runtime.session.lock().unwrap();
+        (session.pending_uri.take(), session.pending_song_id.take())
+    };
+    let (uri, song_id) = if pending_uri.is_some() {
+        (pending_uri, pending_song_id)
+    } else {
+        let recovery_uri = runtime.playback.lock().unwrap().recovery_uri();
+        (recovery_uri, None)
+    };
+    runtime
+        .playback
+        .lock()
+        .unwrap()
+        .on_play(uri.as_deref(), song_id.as_deref());
+    let play_cmd = SoloistWsCommand {
+        uri: uri.as_deref(),
+        ..SoloistWsCommand::new("play")
+    };
+    if send_ws_command(runtime, &play_cmd).is_ok() {
+        emit_player_event(player_event::Event::Play(true));
+    }
+}
+
 fn execute_soloist_actions(
     actions: Vec<SoloistAction>,
     client: &WebSocketClient,
-    status_cmd: &str,
     pause_cmd: &str,
+    runtime: &SoloistRuntime,
 ) {
     for action in actions {
         match action {
-            SoloistAction::SendGetState => {
-                let _ = client.send_text(status_cmd);
-            }
             SoloistAction::SendPause => {
                 let _ = client.send_text(pause_cmd);
+            }
+            SoloistAction::DeferPlayUntilAuth => {
+                runtime.pending_play.store(true, Ordering::SeqCst);
+            }
+            SoloistAction::FlushPendingPlay => {
+                flush_pending_play(runtime);
             }
             SoloistAction::EmitPlay => emit_player_event(player_event::Event::Play(true)),
             SoloistAction::EmitPause => emit_player_event(player_event::Event::Pause(true)),
@@ -70,20 +110,19 @@ fn execute_soloist_actions(
 fn handle_ws_message(
     text: &str,
     client: &WebSocketClient,
-    status_cmd: &str,
     pause_cmd: &str,
     runtime: &SoloistRuntime,
 ) {
     let Ok(resp) = serde_json::from_str::<SoloistWsResponse>(text) else {
         return;
     };
-    let actions =
-        runtime
-            .playback
-            .lock()
-            .unwrap()
-            .handle_response(resp, &runtime.is_active, SOLOIST_DEVICE_NAME);
-    execute_soloist_actions(actions, client, status_cmd, pause_cmd);
+    let actions = runtime.playback.lock().unwrap().handle_response(
+        resp,
+        &runtime.is_active,
+        &runtime.awaiting_auth,
+        SOLOIST_DEVICE_NAME,
+    );
+    execute_soloist_actions(actions, client, pause_cmd, runtime);
 }
 
 pub(super) fn connect_socket_once(runtime: &Arc<SoloistRuntime>, port: u16) -> MoosyncResult<()> {
@@ -98,14 +137,12 @@ pub(super) fn connect_socket_once(runtime: &Arc<SoloistRuntime>, port: u16) -> M
     let client = WebSocketClient::connect(&ws_url)?;
     let client_for_msg = client.clone();
     let runtime_for_msg = Arc::clone(runtime);
-    let status_cmd_for_msg = status_cmd.clone();
     client.on_message(move |msg| {
         if let WebSocketMessage::Text(text) = msg {
             info!("Received msg from Soloist WebSocket: {text}");
             handle_ws_message(
                 &text,
                 &client_for_msg,
-                &status_cmd_for_msg,
                 &pause_cmd,
                 &runtime_for_msg,
             );
@@ -117,6 +154,10 @@ pub(super) fn connect_socket_once(runtime: &Arc<SoloistRuntime>, port: u16) -> M
         warn!("Soloist WebSocket closed: {:?}", event);
         *runtime_for_close.ws.lock().unwrap() = None;
         runtime_for_close.is_active.store(false, Ordering::SeqCst);
+        runtime_for_close
+            .awaiting_auth
+            .store(false, Ordering::SeqCst);
+        runtime_for_close.playback.lock().unwrap().on_disconnect();
     });
 
     client.send_text(&status_cmd)?;

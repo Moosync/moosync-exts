@@ -89,6 +89,10 @@ pub enum SoloistWsEvent {
         #[serde(default)]
         position: Option<SoloistPosition>,
     },
+    Error {
+        #[serde(default)]
+        message: Option<String>,
+    },
     #[serde(other)]
     Unknown,
 }
