@@ -232,7 +232,7 @@ impl SoloistConnectContext {
                 last_is_premium: Arc::clone(&self.last_is_premium),
                 playback_state: Arc::clone(&self.playback_state),
             };
-            if let Err(err) = spawn_soloist_daemon(&state, port, &api_key) {
+            if let Err(err) = spawn_soloist_daemon(&state, port, &api_key, true, true) {
                 let status = SoloistStatus::Error(format!(
                     "Spotify Soloist exited (code: {}) and restart failed: {}",
                     code, err
@@ -621,7 +621,7 @@ impl SoloistPlayer {
         Self::download_soloist_binary()
     }
 
-    pub fn ensure_binary_downloaded(&self, is_premium: bool) -> MoosyncResult<()> {
+    pub fn ensure_binary_downloaded(&self, is_premium: bool) -> MoosyncResult<bool> {
         if !is_premium {
             return Err(MoosyncError::String(
                 "Spotify Premium is required to download and use Spotify Soloist".into(),
@@ -634,10 +634,10 @@ impl SoloistPlayer {
             self.ensure_glibc_extracted(&platform.arch)?;
         }
         if find_soloist_binary(Path::new(SOLOIST_BIN_DIR), is_android).is_some() {
-            return Ok(());
+            return Ok(false);
         }
 
-        Self::download_soloist_binary()
+        Self::download_soloist_binary().map(|()| true)
     }
 
     fn build_soloist_env(api_key: Option<&str>) -> MoosyncResult<HashMap<String, String>> {
@@ -692,10 +692,13 @@ impl SoloistPlayer {
             *pairing_guard = None;
         }
 
-        if let Err(e) = self.ensure_binary_downloaded(is_premium) {
-            self.set_status(SoloistStatus::Error(e.to_string()));
-            return Err(e);
-        }
+        let freshly_downloaded = match self.ensure_binary_downloaded(is_premium) {
+            Ok(downloaded) => downloaded,
+            Err(e) => {
+                self.set_status(SoloistStatus::Error(e.to_string()));
+                return Err(e);
+            }
+        };
 
         fs::create_dir_all(SOLOIST_DATA_DIR).map_err(|e| {
             MoosyncError::String(format!("Failed to create soloist data dir: {}", e))
@@ -722,7 +725,7 @@ impl SoloistPlayer {
 
         let env = Self::build_soloist_env(None)?;
         info!("Spawning Spotify Soloist in pairing mode");
-        let child = match spawn_soloist_process(&args, &env) {
+        let child = match spawn_soloist_process(&args, &env, !freshly_downloaded) {
             Ok(c) => c,
             Err(e) => {
                 self.set_status(SoloistStatus::Error(e.to_string()));
@@ -846,7 +849,7 @@ impl SoloistPlayer {
         self.last_is_premium.store(is_premium, Ordering::SeqCst);
         *self.last_api_key.lock().unwrap() = api_key.to_string();
 
-        self.ensure_binary_downloaded(is_premium)?;
+        let mut freshly_downloaded = self.ensure_binary_downloaded(is_premium)?;
 
         // Stop any lingering pairing process before starting the playback daemon
         if let Some(pairing_proc) = self.pairing_process.lock().unwrap().take() {
@@ -867,7 +870,7 @@ impl SoloistPlayer {
                     if exit_code == Some(EXPIRATION_EXIT_CODE) {
                         handle_expiration_cleanup();
                         drop(proc_guard);
-                        self.ensure_binary_downloaded(is_premium)?;
+                        freshly_downloaded = self.ensure_binary_downloaded(is_premium)?;
                     }
                     false
                 }
@@ -902,7 +905,7 @@ impl SoloistPlayer {
 
         self.restart_attempts.store(0, Ordering::SeqCst);
         let port = self.get_port();
-        spawn_soloist_daemon(&self.shared_state(), port, api_key)
+        spawn_soloist_daemon(&self.shared_state(), port, api_key, !freshly_downloaded, false)
     }
 
     fn recover_soloist(&self) -> MoosyncResult<()> {
@@ -1119,8 +1122,10 @@ fn send_ws_command(
 fn spawn_soloist_process(
     args: &[&str],
     env: &HashMap<String, String>,
+    allow_retry: bool,
 ) -> MoosyncResult<ChildProcess> {
     spawn_with_hash_mismatch_retry(
+        allow_retry,
         || {
             let bin_path = SoloistPlayer::soloist_bin_path();
             spawn_process(&bin_path, args, env)
@@ -1139,6 +1144,7 @@ fn spawn_soloist_process(
 
 fn ensure_aaudio_sink_started_for(
     aaudio_process: &Arc<Mutex<Option<ChildProcess>>>,
+    allow_retry: bool,
 ) -> MoosyncResult<()> {
     let mut sink_guard = aaudio_process.lock().unwrap();
     if let Some(proc) = sink_guard.as_ref() {
@@ -1151,6 +1157,7 @@ fn ensure_aaudio_sink_started_for(
     let env = HashMap::new();
     info!("Spawning AAudio sink for Spotify Soloist");
     let child = spawn_with_hash_mismatch_retry(
+        allow_retry,
         || spawn_process(AAUDIO_SINK_BIN_PATH, &args, &env),
         |err| is_hash_mismatch_error(&err.to_string()),
         || {
@@ -1189,6 +1196,8 @@ fn spawn_soloist_daemon(
     state: &SharedSoloistState,
     port: u16,
     api_key: &str,
+    allow_retry_soloist: bool,
+    allow_retry_aaudio: bool,
 ) -> MoosyncResult<()> {
     fs::create_dir_all(SOLOIST_DATA_DIR).map_err(|e| {
         MoosyncError::String(format!("Failed to create soloist data dir: {}", e))
@@ -1212,13 +1221,13 @@ fn spawn_soloist_daemon(
     ];
 
     if is_android {
-        ensure_aaudio_sink_started_for(&state.aaudio_process)?;
+        ensure_aaudio_sink_started_for(&state.aaudio_process, allow_retry_aaudio)?;
     }
 
     let env = SoloistPlayer::build_soloist_env(Some(api_key))?;
 
     info!("Spawning Spotify Soloist on ws port {}", port);
-    let child = spawn_soloist_process(&args, &env)?;
+    let child = spawn_soloist_process(&args, &env, allow_retry_soloist)?;
 
     let (running, exit_code) = child.get_status().unwrap_or((true, None));
     if !running {

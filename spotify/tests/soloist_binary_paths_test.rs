@@ -197,6 +197,7 @@ fn spawn_with_hash_mismatch_retry_refreshes_and_retries_once() {
     let cleanup_calls = Cell::new(0usize);
 
     let result = spawn_with_hash_mismatch_retry(
+        true,
         || {
             let count = spawn_calls.get() + 1;
             spawn_calls.set(count);
@@ -229,6 +230,7 @@ fn spawn_with_hash_mismatch_retry_does_not_retry_non_hash_error() {
     let cleanup_calls = Cell::new(0usize);
 
     let result: Result<&str, &str> = spawn_with_hash_mismatch_retry(
+        true,
         || {
             spawn_calls.set(spawn_calls.get() + 1);
             Err("permission denied")
@@ -256,6 +258,7 @@ fn spawn_with_hash_mismatch_retry_returns_error_if_second_attempt_also_mismatche
     let cleanup_calls = Cell::new(0usize);
 
     let result: Result<&str, &str> = spawn_with_hash_mismatch_retry(
+        true,
         || {
             let count = spawn_calls.get() + 1;
             spawn_calls.set(count);
@@ -281,6 +284,37 @@ fn spawn_with_hash_mismatch_retry_returns_error_if_second_attempt_also_mismatche
     );
     assert_eq!(spawn_calls.get(), 2);
     assert_eq!(refresh_calls.get(), 1);
+    assert_eq!(cleanup_calls.get(), 1);
+}
+
+#[test]
+fn spawn_with_hash_mismatch_retry_skips_refresh_when_freshly_downloaded() {
+    let spawn_calls = Cell::new(0usize);
+    let refresh_calls = Cell::new(0usize);
+    let cleanup_calls = Cell::new(0usize);
+
+    let result: Result<&str, &str> = spawn_with_hash_mismatch_retry(
+        false,
+        || {
+            spawn_calls.set(spawn_calls.get() + 1);
+            Err("Binary hash new is not declared in manifest permissions")
+        },
+        |err| err.contains("Binary hash"),
+        || {
+            refresh_calls.set(refresh_calls.get() + 1);
+            Ok(())
+        },
+        || {
+            cleanup_calls.set(cleanup_calls.get() + 1);
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err("Binary hash new is not declared in manifest permissions")
+    );
+    assert_eq!(spawn_calls.get(), 1);
+    assert_eq!(refresh_calls.get(), 0);
     assert_eq!(cleanup_calls.get(), 1);
 }
 

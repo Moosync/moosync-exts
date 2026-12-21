@@ -251,6 +251,7 @@ pub fn sync_bundled_binary(src: &Path, dst: &Path) -> io::Result<bool> {
 }
 
 pub fn spawn_with_hash_mismatch_retry<T, E, FSpawn, FIsMismatch, FRefresh, FCleanup>(
+    allow_retry: bool,
     mut spawn: FSpawn,
     is_hash_mismatch: FIsMismatch,
     refresh: FRefresh,
@@ -267,6 +268,10 @@ where
         Err(err) => err,
     };
     if !is_hash_mismatch(&first_err) {
+        return Err(first_err);
+    }
+    if !allow_retry {
+        on_persistent_mismatch();
         return Err(first_err);
     }
     refresh()?;
