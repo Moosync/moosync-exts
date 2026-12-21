@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use elf_align_lib::align_elf_16k_if_needed;
 use soloist_binary_paths::{
     cleanup_soloist_binaries, finalize_android_soloist_binary, has_soloist_binary,
-    resolve_soloist_bin_path,
+    resolve_soloist_bin_path, spawn_with_hash_mismatch_retry, sync_bundled_binary,
 };
 
 const PAGE_16K: u64 = 0x4000;
@@ -166,4 +167,117 @@ fn cleanup_removes_all_soloist_binary_paths() {
     assert!(!aligned_path.exists());
     assert!(!legacy_path.exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_bundled_binary_writes_when_missing_and_updates_when_stale() {
+    let dir = temp_dir("sync_bundled");
+    let src = dir.join("src_bin");
+    let dst = dir.join("nested").join("dst_bin");
+    fs::write(&src, b"v1").unwrap();
+
+    let first = sync_bundled_binary(&src, &dst).unwrap();
+    let second = sync_bundled_binary(&src, &dst).unwrap();
+    fs::write(&src, b"v2").unwrap();
+    let third = sync_bundled_binary(&src, &dst).unwrap();
+
+    assert!(first);
+    assert!(!second);
+    assert!(third);
+    assert_eq!(fs::read(&dst).unwrap(), b"v2");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_with_hash_mismatch_retry_refreshes_and_retries_once() {
+    let spawn_calls = Cell::new(0usize);
+    let refresh_calls = Cell::new(0usize);
+    let cleanup_calls = Cell::new(0usize);
+
+    let result = spawn_with_hash_mismatch_retry(
+        || {
+            let count = spawn_calls.get() + 1;
+            spawn_calls.set(count);
+            if count == 1 {
+                Err("Binary hash old is not declared in manifest permissions")
+            } else {
+                Ok("spawned")
+            }
+        },
+        |err| err.contains("Binary hash"),
+        || {
+            refresh_calls.set(refresh_calls.get() + 1);
+            Ok(())
+        },
+        || {
+            cleanup_calls.set(cleanup_calls.get() + 1);
+        },
+    );
+
+    assert_eq!(result, Ok("spawned"));
+    assert_eq!(spawn_calls.get(), 2);
+    assert_eq!(refresh_calls.get(), 1);
+    assert_eq!(cleanup_calls.get(), 0);
+}
+
+#[test]
+fn spawn_with_hash_mismatch_retry_does_not_retry_non_hash_error() {
+    let spawn_calls = Cell::new(0usize);
+    let refresh_calls = Cell::new(0usize);
+    let cleanup_calls = Cell::new(0usize);
+
+    let result: Result<&str, &str> = spawn_with_hash_mismatch_retry(
+        || {
+            spawn_calls.set(spawn_calls.get() + 1);
+            Err("permission denied")
+        },
+        |err| err.contains("Binary hash"),
+        || {
+            refresh_calls.set(refresh_calls.get() + 1);
+            Ok(())
+        },
+        || {
+            cleanup_calls.set(cleanup_calls.get() + 1);
+        },
+    );
+
+    assert_eq!(result, Err("permission denied"));
+    assert_eq!(spawn_calls.get(), 1);
+    assert_eq!(refresh_calls.get(), 0);
+    assert_eq!(cleanup_calls.get(), 0);
+}
+
+#[test]
+fn spawn_with_hash_mismatch_retry_returns_error_if_second_attempt_also_mismatches() {
+    let spawn_calls = Cell::new(0usize);
+    let refresh_calls = Cell::new(0usize);
+    let cleanup_calls = Cell::new(0usize);
+
+    let result: Result<&str, &str> = spawn_with_hash_mismatch_retry(
+        || {
+            let count = spawn_calls.get() + 1;
+            spawn_calls.set(count);
+            if count == 1 {
+                Err("Binary hash first is not declared in manifest permissions")
+            } else {
+                Err("Binary hash second is not declared in manifest permissions")
+            }
+        },
+        |err| err.contains("Binary hash"),
+        || {
+            refresh_calls.set(refresh_calls.get() + 1);
+            Ok(())
+        },
+        || {
+            cleanup_calls.set(cleanup_calls.get() + 1);
+        },
+    );
+
+    assert_eq!(
+        result,
+        Err("Binary hash second is not declared in manifest permissions")
+    );
+    assert_eq!(spawn_calls.get(), 2);
+    assert_eq!(refresh_calls.get(), 1);
+    assert_eq!(cleanup_calls.get(), 1);
 }

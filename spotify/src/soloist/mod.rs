@@ -34,9 +34,10 @@ mod state;
 pub use binary_paths::{
     LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH, SOLOIST_ALIGNED_BIN_PATH, SOLOIST_BIN_PATH,
 };
+use crate::guidance::is_hash_mismatch_error;
 use binary_paths::{
     cleanup_soloist_binaries, finalize_android_soloist_binary, has_soloist_binary,
-    resolve_soloist_bin_path,
+    resolve_soloist_bin_path, spawn_with_hash_mismatch_retry, sync_bundled_binary,
 };
 pub use client::{SoloistPosition, SoloistWsCommand, SoloistWsEvent, SoloistWsResponse};
 pub use downloader::{align_elf_16k_if_needed, extract_soloist_binary, get_soloist_download_url};
@@ -536,19 +537,11 @@ impl SoloistPlayer {
 
     fn extract_aaudio_sink(arch: &str) -> MoosyncResult<()> {
         let sink_path = Path::new(AAUDIO_SINK_BIN_PATH);
-        if sink_path.exists() {
-            return Ok(());
-        }
         let Some(bundled_path) = Self::bundled_aaudio_sink_path(arch) else {
             return Ok(());
         };
-        if let Some(parent) = sink_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                MoosyncError::String(format!("Failed to create aaudio_sink directory: {}", e))
-            })?;
-        }
-        fs::copy(bundled_path, sink_path).map_err(|e| {
-            MoosyncError::String(format!("Failed to copy aaudio_sink binary: {}", e))
+        sync_bundled_binary(Path::new(bundled_path), sink_path).map_err(|e| {
+            MoosyncError::String(format!("Failed to sync aaudio_sink binary: {}", e))
         })?;
         Ok(())
     }
@@ -558,23 +551,11 @@ impl SoloistPlayer {
         Self::extract_aaudio_sink(arch)
     }
 
-    pub fn ensure_binary_downloaded(&self, is_premium: bool) -> MoosyncResult<()> {
-        if !is_premium {
-            return Err(MoosyncError::String(
-                "Spotify Premium is required to download and use Spotify Soloist".into(),
-            ));
-        }
-
+    fn download_soloist_binary() -> MoosyncResult<()> {
         let platform = get_platform()?;
         let is_android = platform.os == "android";
-        if is_android {
-            self.ensure_glibc_extracted(&platform.arch)?;
-        }
         let bin_path = Path::new(SOLOIST_BIN_PATH);
         let aligned_path = Path::new(SOLOIST_ALIGNED_BIN_PATH);
-        if has_soloist_binary(is_android, bin_path, aligned_path) {
-            return Ok(());
-        }
 
         info!("Downloading Spotify Soloist binary");
         let target_url = get_soloist_download_url(&platform.os, &platform.arch)?;
@@ -620,6 +601,32 @@ impl SoloistPlayer {
 
         info!("Spotify Soloist binary downloaded successfully");
         Ok(())
+    }
+
+    fn refresh_soloist_binary() -> MoosyncResult<()> {
+        handle_expiration_cleanup();
+        Self::download_soloist_binary()
+    }
+
+    pub fn ensure_binary_downloaded(&self, is_premium: bool) -> MoosyncResult<()> {
+        if !is_premium {
+            return Err(MoosyncError::String(
+                "Spotify Premium is required to download and use Spotify Soloist".into(),
+            ));
+        }
+
+        let platform = get_platform()?;
+        let is_android = platform.os == "android";
+        if is_android {
+            self.ensure_glibc_extracted(&platform.arch)?;
+        }
+        let bin_path = Path::new(SOLOIST_BIN_PATH);
+        let aligned_path = Path::new(SOLOIST_ALIGNED_BIN_PATH);
+        if has_soloist_binary(is_android, bin_path, aligned_path) {
+            return Ok(());
+        }
+
+        Self::download_soloist_binary()
     }
 
     fn build_soloist_env(api_key: Option<&str>) -> MoosyncResult<HashMap<String, String>> {
@@ -704,7 +711,7 @@ impl SoloistPlayer {
 
         let env = Self::build_soloist_env(None)?;
         info!("Spawning Spotify Soloist in pairing mode");
-        let child = match spawn_process(Self::soloist_bin_path(), &args, &env) {
+        let child = match spawn_soloist_process(&args, &env) {
             Ok(c) => c,
             Err(e) => {
                 self.set_status(SoloistStatus::Error(e.to_string()));
@@ -1098,6 +1105,28 @@ fn send_ws_command(
     Ok(())
 }
 
+fn spawn_soloist_process(
+    args: &[&str],
+    env: &HashMap<String, String>,
+) -> MoosyncResult<ChildProcess> {
+    spawn_with_hash_mismatch_retry(
+        || spawn_process(SoloistPlayer::soloist_bin_path(), args, env),
+        |err| is_hash_mismatch_error(&err.to_string()),
+        || {
+            warn!("Soloist binary hash mismatch; refreshing cached binary and retrying once");
+            SoloistPlayer::refresh_soloist_binary()
+        },
+        || {
+            warn!("Soloist binary hash mismatch persisted after refresh; removing cached binaries");
+            cleanup_soloist_binaries(
+                Path::new(SOLOIST_BIN_PATH),
+                Path::new(SOLOIST_ALIGNED_BIN_PATH),
+                Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
+            );
+        },
+    )
+}
+
 fn ensure_aaudio_sink_started_for(
     aaudio_process: &Arc<Mutex<Option<ChildProcess>>>,
 ) -> MoosyncResult<()> {
@@ -1111,7 +1140,19 @@ fn ensure_aaudio_sink_started_for(
     let args = ["--socket", PW_ANDROID_SOCK_PATH];
     let env = HashMap::new();
     info!("Spawning AAudio sink for Spotify Soloist");
-    let child = spawn_process(AAUDIO_SINK_BIN_PATH, &args, &env)?;
+    let child = spawn_with_hash_mismatch_retry(
+        || spawn_process(AAUDIO_SINK_BIN_PATH, &args, &env),
+        |err| is_hash_mismatch_error(&err.to_string()),
+        || {
+            warn!("AAudio sink binary hash mismatch; re-syncing bundled binary and retrying once");
+            let platform = get_platform()?;
+            SoloistPlayer::extract_aaudio_sink(&platform.arch)
+        },
+        || {
+            warn!("AAudio sink binary hash mismatch persisted after refresh; removing cached binary");
+            let _ = fs::remove_file(AAUDIO_SINK_BIN_PATH);
+        },
+    )?;
     let sink_slot = Arc::clone(aaudio_process);
     let child_id = child.id;
     child.on_stderr(|data| {
@@ -1167,7 +1208,7 @@ fn spawn_soloist_daemon(
     let env = SoloistPlayer::build_soloist_env(Some(api_key))?;
 
     info!("Spawning Spotify Soloist on ws port {}", port);
-    let child = spawn_process(SoloistPlayer::soloist_bin_path(), &args, &env)?;
+    let child = spawn_soloist_process(&args, &env)?;
 
     let (running, exit_code) = child.get_status().unwrap_or((true, None));
     if !running {

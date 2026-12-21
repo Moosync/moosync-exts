@@ -1,4 +1,4 @@
-"""Bazel tool to regenerate soloist and aaudio_sink binary hashes in spotify/BUILD."""
+"""Bazel tool to regenerate soloist binary hashes in spotify/BUILD."""
 
 import argparse
 import hashlib
@@ -23,10 +23,6 @@ BINARY_ALIASES = {
     "_SOLOIST_ARM64_BIN": "_SOLOIST_ARM64_BIN",
     "soloist_arm64_aligned": "_SOLOIST_ARM64_ALIGNED_BIN",
     "_SOLOIST_ARM64_ALIGNED_BIN": "_SOLOIST_ARM64_ALIGNED_BIN",
-    "aaudio_sink": "_AAUDIO_SINK_BIN",
-    "_AAUDIO_SINK_BIN": "_AAUDIO_SINK_BIN",
-    "aaudio_sink_arm64": "_AAUDIO_SINK_ARM64_BIN",
-    "_AAUDIO_SINK_ARM64_BIN": "_AAUDIO_SINK_ARM64_BIN",
 }
 
 SOLOIST_BINARIES = [
@@ -140,10 +136,8 @@ def main() -> None:
         "--binary",
         nargs="+",
         action="extend",
-        help="Binary name(s) to update (soloist, soloist_x86_64_aligned, soloist_arm64, soloist_arm64_aligned, aaudio_sink, aaudio_sink_arm64). Defaults to all soloist binaries.",
+        help="Binary name(s) to update (soloist, soloist_x86_64_aligned, soloist_arm64, soloist_arm64_aligned). Defaults to all soloist binaries.",
     )
-    parser.add_argument("--aaudio-sink", help="Path to built x86_64 aaudio_sink binary")
-    parser.add_argument("--aaudio-sink-arm64", help="Path to built arm64 aaudio_sink binary")
     parser.add_argument(
         "--elf-align-bin",
         default=os.environ.get("ELF_ALIGN_BIN"),
@@ -193,18 +187,6 @@ def main() -> None:
             updates["_SOLOIST_ARM64_ALIGNED_BIN"] = compute_hashes(
                 align_elf_16k(soloist_arm64_raw, elf_align_bin)
             )
-
-    if "_AAUDIO_SINK_BIN" in targets:
-        if not args.aaudio_sink:
-            raise RuntimeError("--aaudio-sink is required when updating aaudio_sink")
-        with open(args.aaudio_sink, "rb") as f:
-            updates["_AAUDIO_SINK_BIN"] = compute_hashes(f.read())
-
-    if "_AAUDIO_SINK_ARM64_BIN" in targets:
-        if not args.aaudio_sink_arm64:
-            raise RuntimeError("--aaudio-sink-arm64 is required when updating aaudio_sink_arm64")
-        with open(args.aaudio_sink_arm64, "rb") as f:
-            updates["_AAUDIO_SINK_ARM64_BIN"] = compute_hashes(f.read())
 
     with open(build_path, "r", encoding="utf-8") as f:
         original_text = f.read()

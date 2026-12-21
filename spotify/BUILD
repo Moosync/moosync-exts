@@ -39,17 +39,13 @@ _SOLOIST_ARM64_ALIGNED_BIN = {
 
 _AAUDIO_SINK_BIN = {
     "path": "{DATA_DIR}/bin/aaudio_sink",
-    "sha256": "78257a16e2454ff955327c28378dc725be4d3822363b3af022bb0534c00a1c8f",
-    "sha512": "3b617f6982978072bea4f30b97a6dc6d7347b28dda29657c1a24c96ada3ee38653291f87f1300626f358e1147e2988c75e9670e45887267c14dea8286109e2a7",
-    "md5": "8ad94c62707d55320211736335818d99",
+    "bundle_file": "aaudio_sink",
     "justification": "AAudio shared-memory audio sink for Spotify Soloist on Android x86_64",
 }
 
 _AAUDIO_SINK_ARM64_BIN = {
     "path": "{DATA_DIR}/bin/aaudio_sink",
-    "sha256": "b8bfd9231e3e42d36cbc9e26787e495c2c2f9b601f65f20c32de9a23d50a9337",
-    "sha512": "7c49509724b363662e8a3298ac7cdeb074f08275177456fe7bd94beafc12c5b602e15c776f1e254816306685ba2c39805ae0193792ed235c4e1687a540880fa4",
-    "md5": "bc6b5d70dcebbd99738d984e28606f7b",
+    "bundle_file": "aaudio_sink",
     "justification": "AAudio shared-memory audio sink for Spotify Soloist on Android arm64",
 }
 
@@ -121,7 +117,7 @@ rust_extension(
     display_name = "Spotify",
     edition = "2024",
     icon = "assets/icon.png",
-    version = "0.1.4",
+    version = "0.1.5",
     deps = [
         "@spotify_crates//:chrono",
         "@spotify_crates//:flate2",
@@ -199,23 +195,6 @@ py_test(
     data = [":elf_align_cli"],
     env = {"ELF_ALIGN_BIN": "$(rootpath :elf_align_cli)"},
     main = "tools/update_hashes_test.py",
-)
-
-py_binary(
-    name = "update_aaudio_hashes",
-    srcs = ["tools/update_hashes.py"],
-    main = "tools/update_hashes.py",
-    args = [
-        "--binary",
-        "aaudio_sink",
-        "aaudio_sink_arm64",
-        "--aaudio-sink=$(location //spotify/aaudio_sink:aaudio_sink_x86_64)",
-        "--aaudio-sink-arm64=$(location //spotify/aaudio_sink:aaudio_sink_arm64)",
-    ],
-    data = [
-        "//spotify/aaudio_sink:aaudio_sink_x86_64",
-        "//spotify/aaudio_sink:aaudio_sink_arm64",
-    ],
 )
 
 rust_test(
