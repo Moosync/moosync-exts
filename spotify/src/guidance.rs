@@ -37,6 +37,7 @@ pub fn is_hash_mismatch_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("binary hash")
         || lower.contains("not declared in manifest permissions")
+        || lower.contains("outside allowed extension paths")
         || lower.contains("hash mismatch")
         || lower.contains("checksum")
 }

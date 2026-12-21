@@ -32,15 +32,20 @@ mod parser;
 mod state;
 
 pub use binary_paths::{
-    LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH, SOLOIST_ALIGNED_BIN_PATH, SOLOIST_BIN_PATH,
+    LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH, SOLOIST_ALIGNED_BIN_PATH, SOLOIST_BIN_DIR,
+    SOLOIST_BIN_PATH,
 };
 use crate::guidance::is_hash_mismatch_error;
 use binary_paths::{
-    cleanup_soloist_binaries, finalize_android_soloist_binary, has_soloist_binary,
-    resolve_soloist_bin_path, spawn_with_hash_mismatch_retry, sync_bundled_binary,
+    build_soloist_tag, cleanup_all_soloist_binaries, finalize_android_soloist_binary,
+    find_soloist_binary, parse_changelog_version, parse_http_date_ymd, soloist_binary_filename,
+    spawn_with_hash_mismatch_retry, sync_bundled_binary,
 };
 pub use client::{SoloistPosition, SoloistWsCommand, SoloistWsEvent, SoloistWsResponse};
-pub use downloader::{align_elf_16k_if_needed, extract_soloist_binary, get_soloist_download_url};
+pub use downloader::{
+    align_elf_16k_if_needed, extract_soloist_binary, extract_soloist_changelog,
+    get_soloist_download_url,
+};
 pub use parser::{
     DEFAULT_WS_PORT, is_bind_failure, is_error_line, next_candidate_port, parse_listening_port,
 };
@@ -458,20 +463,13 @@ impl SoloistPlayer {
         *self.port.lock().unwrap()
     }
 
-    fn soloist_bin_path() -> &'static str {
+    fn soloist_bin_path() -> String {
         let is_android = get_platform()
             .map(|platform| platform.os == "android")
             .unwrap_or(false);
-        let resolved = resolve_soloist_bin_path(
-            is_android,
-            Path::new(SOLOIST_BIN_PATH),
-            Path::new(SOLOIST_ALIGNED_BIN_PATH),
-        );
-        if resolved == Path::new(SOLOIST_ALIGNED_BIN_PATH) {
-            SOLOIST_ALIGNED_BIN_PATH
-        } else {
-            SOLOIST_BIN_PATH
-        }
+        find_soloist_binary(Path::new(SOLOIST_BIN_DIR), is_android)
+            .map(|path| path.to_string_lossy().to_string())
+            .unwrap_or_else(|| SOLOIST_BIN_PATH.to_string())
     }
 
     fn bundled_glibc_path(arch: &str) -> Option<&'static str> {
@@ -554,13 +552,12 @@ impl SoloistPlayer {
     fn download_soloist_binary() -> MoosyncResult<()> {
         let platform = get_platform()?;
         let is_android = platform.os == "android";
-        let bin_path = Path::new(SOLOIST_BIN_PATH);
-        let aligned_path = Path::new(SOLOIST_ALIGNED_BIN_PATH);
+        let bin_dir = Path::new(SOLOIST_BIN_DIR);
 
         info!("Downloading Spotify Soloist binary");
         let target_url = get_soloist_download_url(&platform.os, &platform.arch)?;
 
-        let bytes = block_on(async {
+        let (bytes, last_modified) = block_on(async {
             let resp = reqwest::Client::new()
                 .get(&target_url)
                 .send()
@@ -574,23 +571,36 @@ impl SoloistPlayer {
                     resp.status()
                 )));
             }
-            resp.bytes()
+            let last_modified = resp
+                .headers()
+                .get("last-modified")
+                .and_then(|val| val.to_str().ok())
+                .map(str::to_string);
+            let bytes = resp
+                .bytes()
                 .await
-                .map_err(|e| MoosyncError::String(format!("Failed to read soloist bytes: {}", e)))
+                .map_err(|e| MoosyncError::String(format!("Failed to read soloist bytes: {}", e)))?;
+            Ok((bytes, last_modified))
         })?;
 
-        if let Some(parent) = bin_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                MoosyncError::String(format!("Failed to create bin directory: {}", e))
-            })?;
-        }
+        fs::create_dir_all(bin_dir).map_err(|e| {
+            MoosyncError::String(format!("Failed to create bin directory: {}", e))
+        })?;
 
         let is_zip = target_url.ends_with(".zip");
-        extract_soloist_binary(&bytes, is_zip, bin_path)?;
+        let version = extract_soloist_changelog(&bytes, is_zip)
+            .and_then(|changelog| parse_changelog_version(&changelog));
+        let build_date = last_modified.as_deref().and_then(parse_http_date_ymd);
+        let tag = build_soloist_tag(version.as_deref(), build_date.as_deref());
+        let bin_path = bin_dir.join(soloist_binary_filename(false, tag.as_deref()));
+        let aligned_path = bin_dir.join(soloist_binary_filename(true, tag.as_deref()));
+
+        cleanup_all_soloist_binaries(bin_dir);
+        extract_soloist_binary(&bytes, is_zip, &bin_path)?;
         if is_android {
             finalize_android_soloist_binary(
-                bin_path,
-                aligned_path,
+                &bin_path,
+                &aligned_path,
                 Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
                 align_elf_16k_if_needed,
             )
@@ -599,7 +609,10 @@ impl SoloistPlayer {
             })?;
         }
 
-        info!("Spotify Soloist binary downloaded successfully");
+        info!(
+            "Spotify Soloist binary downloaded successfully (tag: {})",
+            tag.as_deref().unwrap_or("unversioned")
+        );
         Ok(())
     }
 
@@ -620,9 +633,7 @@ impl SoloistPlayer {
         if is_android {
             self.ensure_glibc_extracted(&platform.arch)?;
         }
-        let bin_path = Path::new(SOLOIST_BIN_PATH);
-        let aligned_path = Path::new(SOLOIST_ALIGNED_BIN_PATH);
-        if has_soloist_binary(is_android, bin_path, aligned_path) {
+        if find_soloist_binary(Path::new(SOLOIST_BIN_DIR), is_android).is_some() {
             return Ok(());
         }
 
@@ -1110,7 +1121,10 @@ fn spawn_soloist_process(
     env: &HashMap<String, String>,
 ) -> MoosyncResult<ChildProcess> {
     spawn_with_hash_mismatch_retry(
-        || spawn_process(SoloistPlayer::soloist_bin_path(), args, env),
+        || {
+            let bin_path = SoloistPlayer::soloist_bin_path();
+            spawn_process(&bin_path, args, env)
+        },
         |err| is_hash_mismatch_error(&err.to_string()),
         || {
             warn!("Soloist binary hash mismatch; refreshing cached binary and retrying once");
@@ -1118,11 +1132,7 @@ fn spawn_soloist_process(
         },
         || {
             warn!("Soloist binary hash mismatch persisted after refresh; removing cached binaries");
-            cleanup_soloist_binaries(
-                Path::new(SOLOIST_BIN_PATH),
-                Path::new(SOLOIST_ALIGNED_BIN_PATH),
-                Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
-            );
+            cleanup_all_soloist_binaries(Path::new(SOLOIST_BIN_DIR));
         },
     )
 }
@@ -1312,11 +1322,7 @@ pub fn resolve_spotify_uri(src: &str, song: Option<&Song>) -> String {
 
 pub fn handle_expiration_cleanup() {
     warn!("Cleaning up expired Spotify Soloist binary");
-    cleanup_soloist_binaries(
-        Path::new(SOLOIST_BIN_PATH),
-        Path::new(SOLOIST_ALIGNED_BIN_PATH),
-        Path::new(LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH),
-    );
+    cleanup_all_soloist_binaries(Path::new(SOLOIST_BIN_DIR));
 }
 
 fn emit_player_event(event: player_event::Event) {

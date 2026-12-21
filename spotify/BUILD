@@ -5,36 +5,44 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
-_SOLOIST_BIN = {
-    "path": "{DATA_DIR}/bin/soloist",
-    "sha256": "3a6746224091b07ac3071291175f480c953c4b13cac4a009b0b894dbaeda84e5",
-    "sha512": "8e1503228b3ad0f5350f3c6d311d1324d28bbec45034ea352948925d1fbadbb68b7135f9b5ef07dc298be306e870af910216472273eea00d9b0679f6eaa08a05",
-    "md5": "a2f1629c703e1c82a8c25be02c87b08e",
-    "justification": "Spotify Soloist playback daemon for Spotify Premium streaming",
+_SOLOIST_X86_64_BINS = {
+    "soloist_v2.0.0_2026-12-21": {
+        "path": "{DATA_DIR}/bin/soloist_v2.0.0_2026-12-21",
+        "sha256": "3a6746224091b07ac3071291175f480c953c4b13cac4a009b0b894dbaeda84e5",
+        "sha512": "8e1503228b3ad0f5350f3c6d311d1324d28bbec45034ea352948925d1fbadbb68b7135f9b5ef07dc298be306e870af910216472273eea00d9b0679f6eaa08a05",
+        "md5": "a2f1629c703e1c82a8c25be02c87b08e",
+        "justification": "Spotify Soloist playback daemon (v2.0.0_2026-12-21)",
+    },
 }
 
-_SOLOIST_X86_64_ALIGNED_BIN = {
-    "path": "{DATA_DIR}/bin/soloist_aligned",
-    "sha256": "6eda26c037c44166413d89945bf18831c7f0fe24a9dc7db23aa455c4fe1b8e00",
-    "sha512": "f266e7f11347eee745abf0effc0cf6a00242246db92f33900dea29232854cae671e703c785598f42aa97807ba9c688f8f24dd8d617f1dec1097cf8287814fafc",
-    "md5": "65cb987ac4c89eac090cced0dc48cf6b",
-    "justification": "16KB-aligned Spotify Soloist playback daemon for Android x86_64",
+_SOLOIST_X86_64_ALIGNED_BINS = {
+    "soloist_aligned_v2.0.0_2026-12-21": {
+        "path": "{DATA_DIR}/bin/soloist_aligned_v2.0.0_2026-12-21",
+        "sha256": "6eda26c037c44166413d89945bf18831c7f0fe24a9dc7db23aa455c4fe1b8e00",
+        "sha512": "f266e7f11347eee745abf0effc0cf6a00242246db92f33900dea29232854cae671e703c785598f42aa97807ba9c688f8f24dd8d617f1dec1097cf8287814fafc",
+        "md5": "65cb987ac4c89eac090cced0dc48cf6b",
+        "justification": "16KB-aligned Spotify Soloist playback daemon for Android x86_64 (v2.0.0_2026-12-21)",
+    },
 }
 
-_SOLOIST_ARM64_BIN = {
-    "path": "{DATA_DIR}/bin/soloist",
-    "sha256": "1d08565439ea72d1bb7a689a42ef93ee096031258580c469b24f160a4972ba36",
-    "sha512": "89b669450d7b3fbedb3db154173bc8a587674199169de0b8efc03b56444ec8ea6e84594cabb11cfd0057a86dfea32847eb7cc548a51eec93c0dda91a0fa0095c",
-    "md5": "3eb78ed918e8fab134f628c35a0af4ec",
-    "justification": "Spotify Soloist playback daemon for Android arm64",
+_SOLOIST_ARM64_BINS = {
+    "soloist_v2.0.0_2026-12-21": {
+        "path": "{DATA_DIR}/bin/soloist_v2.0.0_2026-12-21",
+        "sha256": "1d08565439ea72d1bb7a689a42ef93ee096031258580c469b24f160a4972ba36",
+        "sha512": "89b669450d7b3fbedb3db154173bc8a587674199169de0b8efc03b56444ec8ea6e84594cabb11cfd0057a86dfea32847eb7cc548a51eec93c0dda91a0fa0095c",
+        "md5": "3eb78ed918e8fab134f628c35a0af4ec",
+        "justification": "Spotify Soloist playback daemon for Android arm64 (v2.0.0_2026-12-21)",
+    },
 }
 
-_SOLOIST_ARM64_ALIGNED_BIN = {
-    "path": "{DATA_DIR}/bin/soloist_aligned",
-    "sha256": "1d08565439ea72d1bb7a689a42ef93ee096031258580c469b24f160a4972ba36",
-    "sha512": "89b669450d7b3fbedb3db154173bc8a587674199169de0b8efc03b56444ec8ea6e84594cabb11cfd0057a86dfea32847eb7cc548a51eec93c0dda91a0fa0095c",
-    "md5": "3eb78ed918e8fab134f628c35a0af4ec",
-    "justification": "16KB-aligned Spotify Soloist playback daemon for Android arm64",
+_SOLOIST_ARM64_ALIGNED_BINS = {
+    "soloist_aligned_v2.0.0_2026-12-21": {
+        "path": "{DATA_DIR}/bin/soloist_aligned_v2.0.0_2026-12-21",
+        "sha256": "1d08565439ea72d1bb7a689a42ef93ee096031258580c469b24f160a4972ba36",
+        "sha512": "89b669450d7b3fbedb3db154173bc8a587674199169de0b8efc03b56444ec8ea6e84594cabb11cfd0057a86dfea32847eb7cc548a51eec93c0dda91a0fa0095c",
+        "md5": "3eb78ed918e8fab134f628c35a0af4ec",
+        "justification": "16KB-aligned Spotify Soloist playback daemon for Android arm64 (v2.0.0_2026-12-21)",
+    },
 }
 
 _AAUDIO_SINK_BIN = {
@@ -64,28 +72,20 @@ rust_extension(
     },
     platforms = {
         "linux/x86_64": {
-            "binaries": {
-                "soloist": _SOLOIST_BIN,
-            },
+            "binaries": _SOLOIST_X86_64_BINS,
         },
         "macos/x86_64": {
-            "binaries": {
-                "soloist": _SOLOIST_BIN,
-            },
+            "binaries": _SOLOIST_X86_64_BINS,
         },
         "windows/x86_64": {
-            "binaries": {
-                "soloist": _SOLOIST_BIN,
-            },
+            "binaries": _SOLOIST_X86_64_BINS,
         },
         "android/x86_64": {
             "bundle_files": [
                 "//spotify/glibc:glibc_x86_64_tar_gz",
                 "//spotify/aaudio_sink:aaudio_sink",
             ],
-            "binaries": {
-                "soloist": _SOLOIST_BIN,
-                "soloist_aligned": _SOLOIST_X86_64_ALIGNED_BIN,
+            "binaries": _SOLOIST_X86_64_BINS | _SOLOIST_X86_64_ALIGNED_BINS | {
                 "aaudio_sink": _AAUDIO_SINK_BIN,
             },
         },
@@ -94,9 +94,7 @@ rust_extension(
                 "//spotify/glibc:glibc_arm64_tar_gz",
                 "//spotify/aaudio_sink:aaudio_sink",
             ],
-            "binaries": {
-                "soloist": _SOLOIST_ARM64_BIN,
-                "soloist_aligned": _SOLOIST_ARM64_ALIGNED_BIN,
+            "binaries": _SOLOIST_ARM64_BINS | _SOLOIST_ARM64_ALIGNED_BINS | {
                 "aaudio_sink": _AAUDIO_SINK_ARM64_BIN,
             },
         },

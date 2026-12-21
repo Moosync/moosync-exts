@@ -1,6 +1,7 @@
 """Bazel tool to regenerate soloist binary hashes in spotify/BUILD."""
 
 import argparse
+import email.utils
 import hashlib
 import io
 import os
@@ -12,17 +13,22 @@ import urllib.request
 
 SOLOIST_X86_64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
 SOLOIST_ARM64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
+MAX_HISTORY_ENTRIES = 7
 
 BINARY_ALIASES = {
-    "soloist": "_SOLOIST_BIN",
-    "_SOLOIST_BIN": "_SOLOIST_BIN",
-    "soloist_x86_64_aligned": "_SOLOIST_X86_64_ALIGNED_BIN",
-    "soloist_android_x86_64": "_SOLOIST_X86_64_ALIGNED_BIN",
-    "_SOLOIST_X86_64_ALIGNED_BIN": "_SOLOIST_X86_64_ALIGNED_BIN",
-    "soloist_arm64": "_SOLOIST_ARM64_BIN",
-    "_SOLOIST_ARM64_BIN": "_SOLOIST_ARM64_BIN",
-    "soloist_arm64_aligned": "_SOLOIST_ARM64_ALIGNED_BIN",
-    "_SOLOIST_ARM64_ALIGNED_BIN": "_SOLOIST_ARM64_ALIGNED_BIN",
+    "soloist": "_SOLOIST_X86_64_BINS",
+    "_SOLOIST_BIN": "_SOLOIST_X86_64_BINS",
+    "_SOLOIST_X86_64_BINS": "_SOLOIST_X86_64_BINS",
+    "soloist_x86_64_aligned": "_SOLOIST_X86_64_ALIGNED_BINS",
+    "soloist_android_x86_64": "_SOLOIST_X86_64_ALIGNED_BINS",
+    "_SOLOIST_X86_64_ALIGNED_BIN": "_SOLOIST_X86_64_ALIGNED_BINS",
+    "_SOLOIST_X86_64_ALIGNED_BINS": "_SOLOIST_X86_64_ALIGNED_BINS",
+    "soloist_arm64": "_SOLOIST_ARM64_BINS",
+    "_SOLOIST_ARM64_BIN": "_SOLOIST_ARM64_BINS",
+    "_SOLOIST_ARM64_BINS": "_SOLOIST_ARM64_BINS",
+    "soloist_arm64_aligned": "_SOLOIST_ARM64_ALIGNED_BINS",
+    "_SOLOIST_ARM64_ALIGNED_BIN": "_SOLOIST_ARM64_ALIGNED_BINS",
+    "_SOLOIST_ARM64_ALIGNED_BINS": "_SOLOIST_ARM64_ALIGNED_BINS",
 }
 
 SOLOIST_BINARIES = [
@@ -32,9 +38,23 @@ SOLOIST_BINARIES = [
     "_SOLOIST_ARM64_ALIGNED_BIN",
 ]
 
+SOLOIST_VERSIONED_BINARIES = [
+    "_SOLOIST_X86_64_BINS",
+    "_SOLOIST_X86_64_ALIGNED_BINS",
+    "_SOLOIST_ARM64_BINS",
+    "_SOLOIST_ARM64_ALIGNED_BINS",
+]
+
 ALIGNED_SOLOIST_BINARIES = {
-    "_SOLOIST_X86_64_ALIGNED_BIN",
-    "_SOLOIST_ARM64_ALIGNED_BIN",
+    "_SOLOIST_X86_64_ALIGNED_BINS",
+    "_SOLOIST_ARM64_ALIGNED_BINS",
+}
+
+JUSTIFICATION_TEMPLATES = {
+    "_SOLOIST_X86_64_BINS": "Spotify Soloist playback daemon",
+    "_SOLOIST_X86_64_ALIGNED_BINS": "16KB-aligned Spotify Soloist playback daemon for Android x86_64",
+    "_SOLOIST_ARM64_BINS": "Spotify Soloist playback daemon for Android arm64",
+    "_SOLOIST_ARM64_ALIGNED_BINS": "16KB-aligned Spotify Soloist playback daemon for Android arm64",
 }
 
 
@@ -78,18 +98,6 @@ def compute_hashes(data: bytes) -> dict[str, str]:
     }
 
 
-def fetch_soloist_binary(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=60) as resp:
-        archive_bytes = resp.read()
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            if member.isfile() and (member.name == "soloist" or member.name.endswith("/soloist")):
-                fobj = tf.extractfile(member)
-                if fobj is not None:
-                    return fobj.read()
-    raise RuntimeError(f"soloist binary not found in {url}")
-
-
 def update_binary_block(build_text: str, name: str, hashes: dict[str, str]) -> str:
     pattern = re.compile(
         rf'({re.escape(name)}\s*=\s*\{{.*?"sha256"\s*:\s*")[^"]*(".*?"sha512"\s*:\s*")[^"]*(".*?"md5"\s*:\s*")[^"]*(")',
@@ -117,9 +125,126 @@ def bump_patch_version(build_text: str) -> str:
     return pattern.sub(rf'\g<1>{new_version}\g<5>', build_text, count=1)
 
 
+def parse_changelog_version(changelog: str) -> str | None:
+    for line in changelog.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## Release "):
+            parts = stripped[len("## Release "):].split()
+            if parts and re.fullmatch(r"[A-Za-z0-9.+\-]+", parts[0]):
+                return parts[0]
+    return None
+
+
+def parse_http_date_ymd(header_value: str | None) -> str | None:
+    if not header_value:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(header_value.strip())
+    except (TypeError, ValueError):
+        return None
+    return dt.strftime("%Y-%m-%d")
+
+
+def build_soloist_tag(version: str | None, build_date: str | None) -> str | None:
+    if version and build_date:
+        return f"{version}_{build_date}"
+    return version or build_date or None
+
+
+def soloist_binary_filename(aligned: bool, tag: str | None) -> str:
+    prefix = "soloist_aligned" if aligned else "soloist"
+    return f"{prefix}_{tag}" if tag else prefix
+
+
+def _extract_ymd_sort_key(name: str) -> tuple[str, str]:
+    match = re.search(r"(\d{4}-\d{2}-\d{2})$", name)
+    return (match.group(1) if match else "", name)
+
+
+def fetch_soloist_release(url: str) -> tuple[bytes, str | None]:
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        archive_bytes = resp.read()
+        last_modified = resp.headers.get("Last-Modified")
+    binary_bytes: bytes | None = None
+    changelog_text: str | None = None
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            if member.name == "soloist" or member.name.endswith("/soloist"):
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    binary_bytes = fobj.read()
+            elif member.name == "CHANGELOG.md" or member.name.endswith("/CHANGELOG.md"):
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    changelog_text = fobj.read().decode("utf-8", errors="replace")
+    if binary_bytes is None:
+        raise RuntimeError(f"soloist binary not found in {url}")
+    version = parse_changelog_version(changelog_text) if changelog_text else None
+    build_date = parse_http_date_ymd(last_modified)
+    return binary_bytes, build_soloist_tag(version, build_date)
+
+
+def _format_versioned_entries(entries: list[tuple[str, dict[str, str]]]) -> str:
+    lines: list[str] = []
+    for key, fields in entries:
+        lines.append(f'    "{key}": {{')
+        for field in ("path", "sha256", "sha512", "md5", "justification"):
+            if field in fields:
+                lines.append(f'        "{field}": "{fields[field]}",')
+        lines.append("    },")
+    return "\n".join(lines) + "\n"
+
+
+def upsert_versioned_binary_block(
+    build_text: str,
+    dict_name: str,
+    entry_key: str,
+    hashes: dict[str, str],
+    justification: str,
+    max_entries: int = MAX_HISTORY_ENTRIES,
+) -> str:
+    block_pattern = re.compile(
+        rf"({re.escape(dict_name)}\s*=\s*\{{\n)(.*?)(\n\}})",
+        re.DOTALL,
+    )
+    match = block_pattern.search(build_text)
+    if not match:
+        raise RuntimeError(f"Failed to find versioned binary dict '{dict_name}' in BUILD")
+
+    entry_pattern = re.compile(
+        r'^\s*"([^"]+)"\s*:\s*\{\n(.*?)\n\s*\},',
+        re.DOTALL | re.MULTILINE,
+    )
+    field_pattern = re.compile(r'"([^"]+)"\s*:\s*"([^"]*)"')
+    entries: dict[str, dict[str, str]] = {}
+    for entry_match in entry_pattern.finditer(match.group(2)):
+        key = entry_match.group(1)
+        entries[key] = dict(field_pattern.findall(entry_match.group(2)))
+
+    new_fields = {
+        "path": f"{{DATA_DIR}}/bin/{entry_key}",
+        "sha256": hashes["sha256"],
+        "sha512": hashes["sha512"],
+        "md5": hashes["md5"],
+        "justification": justification,
+    }
+    if entries.get(entry_key) == new_fields:
+        return build_text
+
+    entries[entry_key] = new_fields
+    sorted_items = sorted(entries.items(), key=lambda item: _extract_ymd_sort_key(item[0]))
+    if len(sorted_items) > max_entries:
+        sorted_items = sorted_items[-max_entries:]
+
+    body = _format_versioned_entries(sorted_items)
+    return build_text[: match.start(2)] + body.rstrip("\n") + build_text[match.end(2) :]
+
+
 def resolve_targets(binaries: list[str] | None) -> set[str]:
     if not binaries:
-        return set(SOLOIST_BINARIES)
+        return set(SOLOIST_VERSIONED_BINARIES)
     targets: set[str] = set()
     for name in binaries:
         resolved = BINARY_ALIASES.get(name)
@@ -166,33 +291,51 @@ def main() -> None:
     if targets & ALIGNED_SOLOIST_BINARIES:
         elf_align_bin = resolve_elf_align_bin(args.elf_align_bin)
 
-    updates: dict[str, dict[str, str]] = {}
+    updates: dict[str, tuple[str, dict[str, str], str]] = {}
 
-    if "_SOLOIST_BIN" in targets or "_SOLOIST_X86_64_ALIGNED_BIN" in targets:
-        soloist_x86_64_raw = fetch_soloist_binary(args.url)
-        if "_SOLOIST_BIN" in targets:
-            updates["_SOLOIST_BIN"] = compute_hashes(soloist_x86_64_raw)
-        if "_SOLOIST_X86_64_ALIGNED_BIN" in targets:
+    if "_SOLOIST_X86_64_BINS" in targets or "_SOLOIST_X86_64_ALIGNED_BINS" in targets:
+        soloist_x86_64_raw, tag = fetch_soloist_release(args.url)
+        suffix = f" ({tag})" if tag else ""
+        if "_SOLOIST_X86_64_BINS" in targets:
+            entry_key = soloist_binary_filename(False, tag)
+            updates["_SOLOIST_X86_64_BINS"] = (
+                entry_key,
+                compute_hashes(soloist_x86_64_raw),
+                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_X86_64_BINS']}{suffix}",
+            )
+        if "_SOLOIST_X86_64_ALIGNED_BINS" in targets:
             assert elf_align_bin is not None
-            updates["_SOLOIST_X86_64_ALIGNED_BIN"] = compute_hashes(
-                align_elf_16k(soloist_x86_64_raw, elf_align_bin)
+            entry_key = soloist_binary_filename(True, tag)
+            updates["_SOLOIST_X86_64_ALIGNED_BINS"] = (
+                entry_key,
+                compute_hashes(align_elf_16k(soloist_x86_64_raw, elf_align_bin)),
+                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_X86_64_ALIGNED_BINS']}{suffix}",
             )
 
-    if "_SOLOIST_ARM64_BIN" in targets or "_SOLOIST_ARM64_ALIGNED_BIN" in targets:
-        soloist_arm64_raw = fetch_soloist_binary(args.arm64_url)
-        if "_SOLOIST_ARM64_BIN" in targets:
-            updates["_SOLOIST_ARM64_BIN"] = compute_hashes(soloist_arm64_raw)
-        if "_SOLOIST_ARM64_ALIGNED_BIN" in targets:
+    if "_SOLOIST_ARM64_BINS" in targets or "_SOLOIST_ARM64_ALIGNED_BINS" in targets:
+        soloist_arm64_raw, tag = fetch_soloist_release(args.arm64_url)
+        suffix = f" ({tag})" if tag else ""
+        if "_SOLOIST_ARM64_BINS" in targets:
+            entry_key = soloist_binary_filename(False, tag)
+            updates["_SOLOIST_ARM64_BINS"] = (
+                entry_key,
+                compute_hashes(soloist_arm64_raw),
+                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_ARM64_BINS']}{suffix}",
+            )
+        if "_SOLOIST_ARM64_ALIGNED_BINS" in targets:
             assert elf_align_bin is not None
-            updates["_SOLOIST_ARM64_ALIGNED_BIN"] = compute_hashes(
-                align_elf_16k(soloist_arm64_raw, elf_align_bin)
+            entry_key = soloist_binary_filename(True, tag)
+            updates["_SOLOIST_ARM64_ALIGNED_BINS"] = (
+                entry_key,
+                compute_hashes(align_elf_16k(soloist_arm64_raw, elf_align_bin)),
+                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_ARM64_ALIGNED_BINS']}{suffix}",
             )
 
     with open(build_path, "r", encoding="utf-8") as f:
         original_text = f.read()
     text = original_text
-    for name, hashes in updates.items():
-        text = update_binary_block(text, name, hashes)
+    for dict_name, (entry_key, hashes, justification) in updates.items():
+        text = upsert_versioned_binary_block(text, dict_name, entry_key, hashes, justification)
     hashes_changed = text != original_text
     if args.bump_patch and hashes_changed:
         text = bump_patch_version(text)
@@ -200,8 +343,8 @@ def main() -> None:
         with open(build_path, "w", encoding="utf-8") as f:
             f.write(text)
 
-    for name, hashes in updates.items():
-        print(f"{name}: sha256={hashes['sha256']}")
+    for dict_name, (entry_key, hashes, _) in updates.items():
+        print(f"{dict_name}[{entry_key}]: sha256={hashes['sha256']}")
 
 
 if __name__ == "__main__":

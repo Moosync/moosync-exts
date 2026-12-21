@@ -61,3 +61,10 @@ fn test_missing_credentials_instructions_mentions_dashboard_and_settings() {
     assert!(MISSING_CREDENTIALS_INSTRUCTIONS.contains("Client Secret"));
     assert!(MISSING_CREDENTIALS_INSTRUCTIONS.contains("Settings > Extensions > Spotify"));
 }
+
+#[test]
+fn test_is_hash_mismatch_error_detects_undeclared_versioned_binary() {
+    assert!(is_hash_mismatch_error(
+        "Binary at /data/extension_data/app.moosync.spotify/bin/soloist_v2.0.0_2026-12-22 is outside allowed extension paths"
+    ));
+}

@@ -115,6 +115,88 @@ version = "0.1.2",
             self.assertIn(f'"md5": "md5_{idx}"', updated)
         self.assertIn('version = "0.1.3",', updated)
 
+    def test_parse_changelog_version_and_http_date(self) -> None:
+        changelog = "# Soloist Changelog\n\n## Release v2.0.0\n\n## Release v1.4.0\n"
+        self.assertEqual(update_hashes.parse_changelog_version(changelog), "v2.0.0")
+        self.assertIsNone(update_hashes.parse_changelog_version("# Empty\n"))
+        self.assertEqual(
+            update_hashes.parse_http_date_ymd("Mon, 21 Dec 2026 00:37:26 GMT"),
+            "2026-12-21",
+        )
+        self.assertIsNone(update_hashes.parse_http_date_ymd("invalid"))
+        self.assertEqual(
+            update_hashes.build_soloist_tag("v2.0.0", "2026-12-21"),
+            "v2.0.0_2026-12-21",
+        )
+        self.assertEqual(
+            update_hashes.soloist_binary_filename(False, "v2.0.0_2026-12-21"),
+            "soloist_v2.0.0_2026-12-21",
+        )
+        self.assertEqual(
+            update_hashes.soloist_binary_filename(True, "v2.0.0_2026-12-21"),
+            "soloist_aligned_v2.0.0_2026-12-21",
+        )
+
+    def test_upsert_versioned_binary_block_preserves_history_and_prunes(self) -> None:
+        build_text = """_SOLOIST_X86_64_BINS = {
+    "soloist_v2.0.0_2026-12-20": {
+        "path": "{DATA_DIR}/bin/soloist_v2.0.0_2026-12-20",
+        "sha256": "h20",
+        "sha512": "s20",
+        "md5": "m20",
+        "justification": "Spotify Soloist playback daemon (v2.0.0_2026-12-20)",
+    },
+}
+"""
+        h21 = {"sha256": "h21", "sha512": "s21", "md5": "m21"}
+        with_two = update_hashes.upsert_versioned_binary_block(
+            build_text,
+            "_SOLOIST_X86_64_BINS",
+            "soloist_v2.0.0_2026-12-21",
+            h21,
+            "Spotify Soloist playback daemon (v2.0.0_2026-12-21)",
+            max_entries=2,
+        )
+        self.assertIn('"soloist_v2.0.0_2026-12-20"', with_two)
+        self.assertIn('"soloist_v2.0.0_2026-12-21"', with_two)
+        self.assertIn('"sha256": "h20"', with_two)
+        self.assertIn('"sha256": "h21"', with_two)
+
+        noop = update_hashes.upsert_versioned_binary_block(
+            with_two,
+            "_SOLOIST_X86_64_BINS",
+            "soloist_v2.0.0_2026-12-21",
+            h21,
+            "Spotify Soloist playback daemon (v2.0.0_2026-12-21)",
+            max_entries=2,
+        )
+        self.assertEqual(noop, with_two)
+
+        h21_new = {"sha256": "h21b", "sha512": "s21b", "md5": "m21b"}
+        replaced = update_hashes.upsert_versioned_binary_block(
+            with_two,
+            "_SOLOIST_X86_64_BINS",
+            "soloist_v2.0.0_2026-12-21",
+            h21_new,
+            "Spotify Soloist playback daemon (v2.0.0_2026-12-21)",
+            max_entries=2,
+        )
+        self.assertEqual(replaced.count('"soloist_v2.0.0_2026-12-21"'), 1)
+        self.assertIn('"sha256": "h21b"', replaced)
+
+        h22 = {"sha256": "h22", "sha512": "s22", "md5": "m22"}
+        pruned = update_hashes.upsert_versioned_binary_block(
+            replaced,
+            "_SOLOIST_X86_64_BINS",
+            "soloist_v2.0.0_2026-12-22",
+            h22,
+            "Spotify Soloist playback daemon (v2.0.0_2026-12-22)",
+            max_entries=2,
+        )
+        self.assertNotIn('"soloist_v2.0.0_2026-12-20"', pruned)
+        self.assertIn('"soloist_v2.0.0_2026-12-21"', pruned)
+        self.assertIn('"soloist_v2.0.0_2026-12-22"', pruned)
+
 
 if __name__ == "__main__":
     unittest.main()

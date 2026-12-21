@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use moosync_edk::{MoosyncError, MoosyncResult};
@@ -108,4 +108,33 @@ pub fn extract_soloist_binary(
         let _ = fs::remove_file(&tmp_path);
         MoosyncError::String(format!("Failed to finalize soloist binary: {}", e))
     })
+}
+
+pub fn extract_soloist_changelog(archive_bytes: &[u8], is_zip: bool) -> Option<String> {
+    if is_zip {
+        let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes)).ok()?;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).ok()?;
+            let name = file.name();
+            if name == "CHANGELOG.md" || name.ends_with("/CHANGELOG.md") {
+                let mut contents = String::new();
+                file.read_to_string(&mut contents).ok()?;
+                return Some(contents);
+            }
+        }
+        return None;
+    }
+
+    let gz = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
+    let mut archive = tar::Archive::new(gz);
+    for entry in archive.entries().ok()? {
+        let mut entry = entry.ok()?;
+        let path = entry.path().ok()?;
+        if path.file_name().and_then(|n| n.to_str()) == Some("CHANGELOG.md") {
+            let mut contents = String::new();
+            entry.read_to_string(&mut contents).ok()?;
+            return Some(contents);
+        }
+    }
+    None
 }
