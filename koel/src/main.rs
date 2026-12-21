@@ -213,6 +213,7 @@ impl Accounts for KoelExtension {
         Ok(PerformAccountLoginResponse {
             url: resp?,
             device_code: None,
+            extra_content: None,
         })
     }
 }

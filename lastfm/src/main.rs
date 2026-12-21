@@ -122,6 +122,7 @@ impl Accounts for LastFMExtension {
             Ok(PerformAccountLoginResponse {
                 url: res,
                 device_code: None,
+                extra_content: None,
             })
         } else {
             {
@@ -138,6 +139,7 @@ impl Accounts for LastFMExtension {
             Ok(PerformAccountLoginResponse {
                 url: String::new(),
                 device_code: None,
+                extra_content: None,
             })
         }
     }
