@@ -67,52 +67,9 @@ class UpdateHashesTest(unittest.TestCase):
 
         self.assertEqual(aligned, raw)
 
-    def test_update_binary_blocks_and_bump_patch_version(self) -> None:
-        build_text = """
-_SOLOIST_BIN = {
-    "path": "{DATA_DIR}/bin/soloist",
-    "sha256": "old0",
-    "sha512": "old0",
-    "md5": "old0",
-}
-_SOLOIST_X86_64_ALIGNED_BIN = {
-    "path": "{DATA_DIR}/bin/soloist_aligned",
-    "sha256": "old1",
-    "sha512": "old1",
-    "md5": "old1",
-}
-_SOLOIST_ARM64_BIN = {
-    "path": "{DATA_DIR}/bin/soloist",
-    "sha256": "old2",
-    "sha512": "old2",
-    "md5": "old2",
-}
-_SOLOIST_ARM64_ALIGNED_BIN = {
-    "path": "{DATA_DIR}/bin/soloist_aligned",
-    "sha256": "old3",
-    "sha512": "old3",
-    "md5": "old3",
-}
-version = "0.1.2",
-"""
-
-        updated = build_text
-        for idx, name in enumerate(update_hashes.SOLOIST_BINARIES):
-            updated = update_hashes.update_binary_block(
-                updated,
-                name,
-                {
-                    "sha256": f"s256_{idx}",
-                    "sha512": f"s512_{idx}",
-                    "md5": f"md5_{idx}",
-                },
-            )
-        updated = update_hashes.bump_patch_version(updated)
-
-        for idx in range(4):
-            self.assertIn(f'"sha256": "s256_{idx}"', updated)
-            self.assertIn(f'"sha512": "s512_{idx}"', updated)
-            self.assertIn(f'"md5": "md5_{idx}"', updated)
+    def test_bump_patch_version(self) -> None:
+        build_text = '    version = "0.1.2",\n'
+        updated = update_hashes.bump_patch_version(build_text)
         self.assertIn('version = "0.1.3",', updated)
 
     def test_parse_changelog_version_and_short_hash(self) -> None:

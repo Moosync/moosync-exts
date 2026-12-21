@@ -16,26 +16,14 @@ MAX_HISTORY_ENTRIES = 7
 
 BINARY_ALIASES = {
     "soloist": "_SOLOIST_X86_64_BINS",
-    "_SOLOIST_BIN": "_SOLOIST_X86_64_BINS",
     "_SOLOIST_X86_64_BINS": "_SOLOIST_X86_64_BINS",
     "soloist_x86_64_aligned": "_SOLOIST_X86_64_ALIGNED_BINS",
-    "soloist_android_x86_64": "_SOLOIST_X86_64_ALIGNED_BINS",
-    "_SOLOIST_X86_64_ALIGNED_BIN": "_SOLOIST_X86_64_ALIGNED_BINS",
     "_SOLOIST_X86_64_ALIGNED_BINS": "_SOLOIST_X86_64_ALIGNED_BINS",
     "soloist_arm64": "_SOLOIST_ARM64_BINS",
-    "_SOLOIST_ARM64_BIN": "_SOLOIST_ARM64_BINS",
     "_SOLOIST_ARM64_BINS": "_SOLOIST_ARM64_BINS",
     "soloist_arm64_aligned": "_SOLOIST_ARM64_ALIGNED_BINS",
-    "_SOLOIST_ARM64_ALIGNED_BIN": "_SOLOIST_ARM64_ALIGNED_BINS",
     "_SOLOIST_ARM64_ALIGNED_BINS": "_SOLOIST_ARM64_ALIGNED_BINS",
 }
-
-SOLOIST_BINARIES = [
-    "_SOLOIST_BIN",
-    "_SOLOIST_X86_64_ALIGNED_BIN",
-    "_SOLOIST_ARM64_BIN",
-    "_SOLOIST_ARM64_ALIGNED_BIN",
-]
 
 SOLOIST_VERSIONED_BINARIES = [
     "_SOLOIST_X86_64_BINS",
@@ -95,21 +83,6 @@ def compute_hashes(data: bytes) -> dict[str, str]:
         "sha512": hashlib.sha512(data).hexdigest(),
         "md5": hashlib.md5(data).hexdigest(),
     }
-
-
-def update_binary_block(build_text: str, name: str, hashes: dict[str, str]) -> str:
-    pattern = re.compile(
-        rf'({re.escape(name)}\s*=\s*\{{.*?"sha256"\s*:\s*")[^"]*(".*?"sha512"\s*:\s*")[^"]*(".*?"md5"\s*:\s*")[^"]*(")',
-        re.DOTALL,
-    )
-    updated, count = pattern.subn(
-        rf'\g<1>{hashes["sha256"]}\g<2>{hashes["sha512"]}\g<3>{hashes["md5"]}\g<4>',
-        build_text,
-        count=1,
-    )
-    if count != 1:
-        raise RuntimeError(f"Failed to update hash block for '{name}' in BUILD")
-    return updated
 
 
 def bump_patch_version(build_text: str) -> str:
@@ -279,50 +252,33 @@ def main() -> None:
 
     updates: dict[str, tuple[str, dict[str, str], str]] = {}
 
-    if "_SOLOIST_X86_64_BINS" in targets or "_SOLOIST_X86_64_ALIGNED_BINS" in targets:
-        soloist_x86_64_raw, version = fetch_soloist_release(args.url)
-        if "_SOLOIST_X86_64_BINS" in targets:
-            raw_tag = build_soloist_tag(version, short_binary_hash(soloist_x86_64_raw))
+    arch_specs = [
+        (args.url, "_SOLOIST_X86_64_BINS", "_SOLOIST_X86_64_ALIGNED_BINS"),
+        (args.arm64_url, "_SOLOIST_ARM64_BINS", "_SOLOIST_ARM64_ALIGNED_BINS"),
+    ]
+    for url, raw_key, aligned_key in arch_specs:
+        if raw_key not in targets and aligned_key not in targets:
+            continue
+        raw_bytes, version = fetch_soloist_release(url)
+        if raw_key in targets:
+            raw_tag = build_soloist_tag(version, short_binary_hash(raw_bytes))
             entry_key = soloist_binary_filename(False, raw_tag)
             suffix = f" ({raw_tag})" if raw_tag else ""
-            updates["_SOLOIST_X86_64_BINS"] = (
+            updates[raw_key] = (
                 entry_key,
-                compute_hashes(soloist_x86_64_raw),
-                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_X86_64_BINS']}{suffix}",
+                compute_hashes(raw_bytes),
+                f"{JUSTIFICATION_TEMPLATES[raw_key]}{suffix}",
             )
-        if "_SOLOIST_X86_64_ALIGNED_BINS" in targets:
+        if aligned_key in targets:
             assert elf_align_bin is not None
-            aligned_bytes = align_elf_16k(soloist_x86_64_raw, elf_align_bin)
+            aligned_bytes = align_elf_16k(raw_bytes, elf_align_bin)
             aligned_tag = build_soloist_tag(version, short_binary_hash(aligned_bytes))
             entry_key = soloist_binary_filename(True, aligned_tag)
             suffix = f" ({aligned_tag})" if aligned_tag else ""
-            updates["_SOLOIST_X86_64_ALIGNED_BINS"] = (
+            updates[aligned_key] = (
                 entry_key,
                 compute_hashes(aligned_bytes),
-                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_X86_64_ALIGNED_BINS']}{suffix}",
-            )
-
-    if "_SOLOIST_ARM64_BINS" in targets or "_SOLOIST_ARM64_ALIGNED_BINS" in targets:
-        soloist_arm64_raw, version = fetch_soloist_release(args.arm64_url)
-        if "_SOLOIST_ARM64_BINS" in targets:
-            raw_tag = build_soloist_tag(version, short_binary_hash(soloist_arm64_raw))
-            entry_key = soloist_binary_filename(False, raw_tag)
-            suffix = f" ({raw_tag})" if raw_tag else ""
-            updates["_SOLOIST_ARM64_BINS"] = (
-                entry_key,
-                compute_hashes(soloist_arm64_raw),
-                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_ARM64_BINS']}{suffix}",
-            )
-        if "_SOLOIST_ARM64_ALIGNED_BINS" in targets:
-            assert elf_align_bin is not None
-            aligned_bytes = align_elf_16k(soloist_arm64_raw, elf_align_bin)
-            aligned_tag = build_soloist_tag(version, short_binary_hash(aligned_bytes))
-            entry_key = soloist_binary_filename(True, aligned_tag)
-            suffix = f" ({aligned_tag})" if aligned_tag else ""
-            updates["_SOLOIST_ARM64_ALIGNED_BINS"] = (
-                entry_key,
-                compute_hashes(aligned_bytes),
-                f"{JUSTIFICATION_TEMPLATES['_SOLOIST_ARM64_ALIGNED_BINS']}{suffix}",
+                f"{JUSTIFICATION_TEMPLATES[aligned_key]}{suffix}",
             )
 
     with open(build_path, "r", encoding="utf-8") as f:

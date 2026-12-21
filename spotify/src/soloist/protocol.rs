@@ -29,10 +29,6 @@ impl<'a> SoloistWsCommand<'a> {
 pub struct SoloistPosition {
     #[serde(default)]
     pub position_ms: u64,
-    #[serde(default)]
-    pub timestamp_ms: Option<u64>,
-    #[serde(default)]
-    pub speed: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -40,25 +36,7 @@ pub struct SoloistTrackItem {
     #[serde(default)]
     pub uri: Option<String>,
     #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
     pub duration_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SoloistContext {
-    #[serde(default)]
-    pub uri: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct SoloistOptions {
-    #[serde(default)]
-    pub shuffling: Option<bool>,
-    #[serde(default)]
-    pub repeating_context: Option<bool>,
-    #[serde(default)]
-    pub repeating_track: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,13 +62,7 @@ pub enum SoloistWsEvent {
         #[serde(default)]
         item: Option<SoloistTrackItem>,
         #[serde(default)]
-        context: Option<SoloistContext>,
-        #[serde(default)]
         position: Option<SoloistPosition>,
-        #[serde(default)]
-        volume: Option<u32>,
-        #[serde(default)]
-        options: Option<SoloistOptions>,
     },
     PlaybackChanged {
         #[serde(default)]
@@ -117,19 +89,6 @@ pub enum SoloistWsEvent {
         #[serde(default)]
         position: Option<SoloistPosition>,
     },
-    ContextChanged {
-        #[serde(default)]
-        context: Option<SoloistContext>,
-    },
-    OptionsChanged {
-        #[serde(default)]
-        options: Option<SoloistOptions>,
-    },
-    QueueChanged {},
-    VolumeChanged {
-        #[serde(default)]
-        volume: Option<u32>,
-    },
     #[serde(other)]
     Unknown,
 }
@@ -147,13 +106,7 @@ pub struct SoloistSnapshot {
     #[serde(default)]
     pub item: Option<SoloistTrackItem>,
     #[serde(default)]
-    pub context: Option<SoloistContext>,
-    #[serde(default)]
     pub position: Option<SoloistPosition>,
-    #[serde(default)]
-    pub volume: Option<u32>,
-    #[serde(default)]
-    pub options: Option<SoloistOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

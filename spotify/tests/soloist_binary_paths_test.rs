@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use elf_align_lib::align_elf_16k_if_needed;
 use soloist_binary_paths::{
-    build_soloist_tag, cleanup_all_soloist_binaries, cleanup_soloist_binaries,
-    find_soloist_binary, has_soloist_binary, install_soloist_binary, parse_changelog_version,
-    resolve_soloist_bin_path, short_binary_hash, soloist_binary_filename,
+    build_soloist_tag, cleanup_all_soloist_binaries, find_soloist_binary, install_soloist_binary,
+    parse_changelog_version, short_binary_hash, soloist_binary_filename,
     spawn_with_hash_mismatch_retry, sync_bundled_binary,
 };
 
@@ -158,39 +157,6 @@ fn install_soloist_binary_skips_alignment_on_non_android() {
     assert_eq!(installed, dir.join(&expected_name));
     assert!(!staged_path.exists());
     assert_eq!(fs::read(&installed).unwrap(), raw);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn non_android_always_uses_bin_path() {
-    let dir = temp_dir("non_android");
-    let bin_path = dir.join("soloist");
-    let aligned_path = dir.join("soloist_aligned");
-    fs::write(&aligned_path, b"aligned").unwrap();
-
-    assert!(!has_soloist_binary(false, &bin_path, &aligned_path));
-    assert_eq!(
-        resolve_soloist_bin_path(false, &bin_path, &aligned_path),
-        bin_path.as_path()
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn cleanup_removes_all_soloist_binary_paths() {
-    let dir = temp_dir("cleanup");
-    let bin_path = dir.join("soloist");
-    let aligned_path = dir.join("soloist_aligned");
-    let legacy_path = dir.join("soloist_android_x86_64");
-    fs::write(&bin_path, b"raw").unwrap();
-    fs::write(&aligned_path, b"aligned").unwrap();
-    fs::write(&legacy_path, b"legacy").unwrap();
-
-    cleanup_soloist_binaries(&bin_path, &aligned_path, &legacy_path);
-
-    assert!(!bin_path.exists());
-    assert!(!aligned_path.exists());
-    assert!(!legacy_path.exists());
     let _ = fs::remove_dir_all(&dir);
 }
 

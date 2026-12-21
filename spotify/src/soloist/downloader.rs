@@ -1,8 +1,11 @@
-use std::fs;
-use std::io::{Cursor, Read};
+use std::fs::{self, File};
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 
+use flate2::read::GzDecoder;
 use moosync_edk::{MoosyncError, MoosyncResult};
+use tar::Archive;
+use zip::ZipArchive;
 
 pub use super::elf_align::align_elf_16k_if_needed;
 
@@ -20,121 +23,131 @@ pub fn get_soloist_download_url(os: &str, arch: &str) -> MoosyncResult<String> {
         ("windows", "x86_64") => "soloist_release_windows_x86_64.zip",
         _ => {
             return Err(MoosyncError::String(format!(
-                "Unsupported platform for Spotify Soloist: os={}, arch={}",
-                os, arch
-            )))
+                "Unsupported platform for Spotify Soloist: os={os}, arch={arch}"
+            )));
         }
     };
-    Ok(format!(
-        "https://soloist-builds.spotifycdn.com/{}",
-        archive_name
-    ))
+    Ok(format!("https://soloist-builds.spotifycdn.com/{archive_name}"))
 }
 
-fn extract_zip_binary(archive_bytes: &[u8], dest_path: &Path) -> MoosyncResult<()> {
-    let cursor = Cursor::new(archive_bytes);
-    let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|e| MoosyncError::String(format!("Failed to read zip archive: {}", e)))?;
+fn is_soloist_binary_entry(name: &str) -> bool {
+    name == "soloist"
+        || name == "soloist.exe"
+        || name.ends_with("/soloist")
+        || name.ends_with("/soloist.exe")
+}
+
+fn is_changelog_entry(name: &str) -> bool {
+    name == "CHANGELOG.md" || name.ends_with("/CHANGELOG.md")
+}
+
+fn extract_zip_archive(archive_bytes: &[u8], dest_path: &Path) -> MoosyncResult<Option<String>> {
+    let mut archive = ZipArchive::new(Cursor::new(archive_bytes))
+        .map_err(|e| MoosyncError::String(format!("Failed to read zip archive: {e}")))?;
+    let mut found_binary = false;
+    let mut changelog = None;
+
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
-            .map_err(|e| MoosyncError::String(format!("Failed to read zip entry: {}", e)))?;
-        let name = file.name();
-        if name == "soloist"
-            || name == "soloist.exe"
-            || name.ends_with("/soloist")
-            || name.ends_with("/soloist.exe")
-        {
-            let mut out = fs::File::create(dest_path).map_err(|e| {
-                MoosyncError::String(format!("Failed to create soloist binary file: {}", e))
+            .map_err(|e| MoosyncError::String(format!("Failed to read zip entry: {e}")))?;
+        let name = file.name().to_string();
+        if !found_binary && is_soloist_binary_entry(&name) {
+            let mut out = File::create(dest_path).map_err(|e| {
+                MoosyncError::String(format!("Failed to create soloist binary file: {e}"))
             })?;
-            std::io::copy(&mut file, &mut out).map_err(|e| {
-                MoosyncError::String(format!("Failed to write soloist binary file: {}", e))
+            io::copy(&mut file, &mut out).map_err(|e| {
+                MoosyncError::String(format!("Failed to write soloist binary file: {e}"))
             })?;
-            return Ok(());
+            found_binary = true;
+        } else if changelog.is_none() && is_changelog_entry(&name) {
+            let mut contents = String::new();
+            if file.read_to_string(&mut contents).is_ok() {
+                changelog = Some(contents);
+            }
+        }
+        if found_binary && changelog.is_some() {
+            break;
         }
     }
-    Err(MoosyncError::String(
-        "soloist binary not found in zip archive".into(),
-    ))
+
+    if !found_binary {
+        return Err(MoosyncError::String(
+            "soloist binary not found in zip archive".into(),
+        ));
+    }
+    Ok(changelog)
 }
 
-fn extract_tar_gz_binary(archive_bytes: &[u8], dest_path: &Path) -> MoosyncResult<()> {
-    let cursor = Cursor::new(archive_bytes);
-    let gz = flate2::read::GzDecoder::new(cursor);
-    let mut archive = tar::Archive::new(gz);
+fn extract_tar_gz_archive(archive_bytes: &[u8], dest_path: &Path) -> MoosyncResult<Option<String>> {
+    let gz = GzDecoder::new(Cursor::new(archive_bytes));
+    let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
-        .map_err(|e| MoosyncError::String(format!("Failed to read tar.gz entries: {}", e)))?;
+        .map_err(|e| MoosyncError::String(format!("Failed to read tar.gz entries: {e}")))?;
+    let mut found_binary = false;
+    let mut changelog = None;
 
     for entry in entries {
         let mut entry = entry
-            .map_err(|e| MoosyncError::String(format!("Failed to read tar.gz entry: {}", e)))?;
-        let path = entry
+            .map_err(|e| MoosyncError::String(format!("Failed to read tar.gz entry: {e}")))?;
+        let file_name = entry
             .path()
-            .map_err(|e| MoosyncError::String(format!("Failed to read tar.gz path: {}", e)))?;
-        if path.file_name().and_then(|n| n.to_str()) == Some("soloist") {
-            let mut out = fs::File::create(dest_path).map_err(|e| {
-                MoosyncError::String(format!("Failed to create soloist binary file: {}", e))
+            .map_err(|e| MoosyncError::String(format!("Failed to read tar.gz path: {e}")))?
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+
+        if !found_binary && file_name.as_deref() == Some("soloist") {
+            let mut out = File::create(dest_path).map_err(|e| {
+                MoosyncError::String(format!("Failed to create soloist binary file: {e}"))
             })?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| {
-                MoosyncError::String(format!("Failed to write soloist binary file: {}", e))
+            io::copy(&mut entry, &mut out).map_err(|e| {
+                MoosyncError::String(format!("Failed to write soloist binary file: {e}"))
             })?;
-            return Ok(());
+            found_binary = true;
+        } else if changelog.is_none() && file_name.as_deref() == Some("CHANGELOG.md") {
+            let mut contents = String::new();
+            if entry.read_to_string(&mut contents).is_ok() {
+                changelog = Some(contents);
+            }
+        }
+        if found_binary && changelog.is_some() {
+            break;
         }
     }
 
-    Err(MoosyncError::String(
-        "soloist binary not found in tar.gz archive".into(),
-    ))
+    if !found_binary {
+        return Err(MoosyncError::String(
+            "soloist binary not found in tar.gz archive".into(),
+        ));
+    }
+    Ok(changelog)
 }
 
-pub fn extract_soloist_binary(
+/// Extracts the Soloist binary into `dest_path` (atomically via `.tmp`) and returns
+/// the bundled `CHANGELOG.md` text if present, all in a single decompression pass.
+pub fn extract_soloist_archive(
     archive_bytes: &[u8],
     is_zip: bool,
     dest_path: &Path,
-) -> MoosyncResult<()> {
+) -> MoosyncResult<Option<String>> {
     let tmp_path = dest_path.with_extension("tmp");
     let res = if is_zip {
-        extract_zip_binary(archive_bytes, &tmp_path)
+        extract_zip_archive(archive_bytes, &tmp_path)
     } else {
-        extract_tar_gz_binary(archive_bytes, &tmp_path)
+        extract_tar_gz_archive(archive_bytes, &tmp_path)
     };
-    if let Err(err) = res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let changelog = match res {
+        Ok(changelog) => changelog,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
     fs::rename(&tmp_path, dest_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        MoosyncError::String(format!("Failed to finalize soloist binary: {}", e))
-    })
-}
-
-pub fn extract_soloist_changelog(archive_bytes: &[u8], is_zip: bool) -> Option<String> {
-    if is_zip {
-        let mut archive = zip::ZipArchive::new(Cursor::new(archive_bytes)).ok()?;
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i).ok()?;
-            let name = file.name();
-            if name == "CHANGELOG.md" || name.ends_with("/CHANGELOG.md") {
-                let mut contents = String::new();
-                file.read_to_string(&mut contents).ok()?;
-                return Some(contents);
-            }
-        }
-        return None;
-    }
-
-    let gz = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
-    let mut archive = tar::Archive::new(gz);
-    for entry in archive.entries().ok()? {
-        let mut entry = entry.ok()?;
-        let path = entry.path().ok()?;
-        if path.file_name().and_then(|n| n.to_str()) == Some("CHANGELOG.md") {
-            let mut contents = String::new();
-            entry.read_to_string(&mut contents).ok()?;
-            return Some(contents);
-        }
-    }
-    None
+        MoosyncError::String(format!("Failed to finalize soloist binary: {e}"))
+    })?;
+    Ok(changelog)
 }

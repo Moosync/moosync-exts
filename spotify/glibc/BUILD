@@ -1,5 +1,4 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
-load("@rules_rust//rust:defs.bzl", "rust_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -39,16 +38,3 @@ genrule(
     tools = [":pack_glibc"],
 )
 
-rust_library(
-    name = "glibc_bundle",
-    srcs = ["src/lib.rs"],
-    compile_data = [
-        ":glibc_x86_64_tar_gz",
-        "//spotify/aaudio_sink:aaudio_sink_x86_64",
-    ],
-    edition = "2024",
-    rustc_env = {
-        "GLIBC_X86_64_TAR_GZ": "$(location :glibc_x86_64_tar_gz)",
-        "AAUDIO_SINK_X86_64": "$(location //spotify/aaudio_sink:aaudio_sink_x86_64)",
-    },
-)

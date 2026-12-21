@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::client::{
+use super::protocol::{
     SoloistPosition, SoloistTrackItem, SoloistWsEvent, SoloistWsResponse,
 };
 
@@ -17,7 +17,7 @@ pub enum SoloistAction {
 
 pub fn uri_to_song_id(uri: &str) -> String {
     if let Some(raw_id) = uri.strip_prefix("spotify:track:") {
-        return format!("app.moosync.spotify:{}", raw_id);
+        return format!("app.moosync.spotify:{raw_id}");
     }
     uri.to_string()
 }
@@ -132,8 +132,7 @@ impl SoloistPlaybackState {
                         self.last_duration_ms = track.duration_ms;
                     }
                 } else if self.confirmed_uri {
-                    let was_queued = self.queued_uri.as_deref() == Some(uri);
-                    if !was_queued {
+                    if self.queued_uri.as_deref() != Some(uri) {
                         actions.push(SoloistAction::SendPause);
                     }
                     self.emit_ended(actions);
@@ -211,11 +210,35 @@ impl SoloistPlaybackState {
         }
     }
 
-    fn record_position(&mut self, position: Option<&SoloistPosition>, actions: &mut Vec<SoloistAction>) {
+    fn record_position(
+        &mut self,
+        position: Option<&SoloistPosition>,
+        actions: &mut Vec<SoloistAction>,
+    ) {
         if let Some(pos) = position {
             self.last_position_ms = pos.position_ms;
             actions.push(SoloistAction::EmitTimeUpdate(pos.position_ms));
         }
+    }
+
+    fn apply_playback_update(
+        &mut self,
+        item: Option<&SoloistTrackItem>,
+        status: Option<&str>,
+        position: Option<&SoloistPosition>,
+        active: Option<bool>,
+        is_active: &AtomicBool,
+        actions: &mut Vec<SoloistAction>,
+    ) {
+        if self.check_track_item(item, false, actions) {
+            return;
+        }
+        if self.check_status_end(status, position, actions) {
+            return;
+        }
+        let currently_active = self.apply_active_state(active, is_active, actions);
+        Self::apply_playback_status(status, currently_active, actions);
+        self.record_position(position, actions);
     }
 
     pub fn handle_response(
@@ -247,7 +270,6 @@ impl SoloistPlaybackState {
                 status,
                 item,
                 position,
-                ..
             }) => {
                 if !is_valid_device_name(device_name.as_deref(), expected_device_name) {
                     return actions;
@@ -256,15 +278,14 @@ impl SoloistPlaybackState {
                     actions.push(SoloistAction::SendGetState);
                     return actions;
                 }
-                if self.check_track_item(item.as_ref(), false, &mut actions) {
-                    return actions;
-                }
-                if self.check_status_end(status.as_deref(), position.as_ref(), &mut actions) {
-                    return actions;
-                }
-                let currently_active = self.apply_active_state(active, is_active, &mut actions);
-                Self::apply_playback_status(status.as_deref(), currently_active, &mut actions);
-                self.record_position(position.as_ref(), &mut actions);
+                self.apply_playback_update(
+                    item.as_ref(),
+                    status.as_deref(),
+                    position.as_ref(),
+                    active,
+                    is_active,
+                    &mut actions,
+                );
             }
             SoloistWsResponse::Event(SoloistWsEvent::PlaybackChanged {
                 status,
@@ -272,15 +293,14 @@ impl SoloistPlaybackState {
                 position,
                 item,
             }) => {
-                if self.check_track_item(item.as_ref(), false, &mut actions) {
-                    return actions;
-                }
-                if self.check_status_end(status.as_deref(), position.as_ref(), &mut actions) {
-                    return actions;
-                }
-                let currently_active = self.apply_active_state(active, is_active, &mut actions);
-                Self::apply_playback_status(status.as_deref(), currently_active, &mut actions);
-                self.record_position(position.as_ref(), &mut actions);
+                self.apply_playback_update(
+                    item.as_ref(),
+                    status.as_deref(),
+                    position.as_ref(),
+                    active,
+                    is_active,
+                    &mut actions,
+                );
             }
             SoloistWsResponse::Event(SoloistWsEvent::DeviceChanged {
                 device_name,
@@ -300,13 +320,7 @@ impl SoloistPlaybackState {
                 }
                 self.record_position(position.as_ref(), &mut actions);
             }
-            SoloistWsResponse::Event(
-                SoloistWsEvent::ContextChanged { .. }
-                | SoloistWsEvent::OptionsChanged { .. }
-                | SoloistWsEvent::QueueChanged {}
-                | SoloistWsEvent::VolumeChanged { .. }
-                | SoloistWsEvent::Unknown,
-            ) => {}
+            SoloistWsResponse::Event(SoloistWsEvent::Unknown) => {}
             SoloistWsResponse::Snapshot(snap) => {
                 if !is_valid_device_name(snap.device_name.as_deref(), expected_device_name) {
                     return actions;
@@ -315,24 +329,14 @@ impl SoloistPlaybackState {
                     actions.push(SoloistAction::SendGetState);
                     return actions;
                 }
-                if self.check_track_item(snap.item.as_ref(), false, &mut actions) {
-                    return actions;
-                }
-                if self.check_status_end(
+                self.apply_playback_update(
+                    snap.item.as_ref(),
                     snap.status.as_deref(),
                     snap.position.as_ref(),
-                    &mut actions,
-                ) {
-                    return actions;
-                }
-                let currently_active =
-                    self.apply_active_state(snap.is_active, is_active, &mut actions);
-                Self::apply_playback_status(
-                    snap.status.as_deref(),
-                    currently_active,
+                    snap.is_active,
+                    is_active,
                     &mut actions,
                 );
-                self.record_position(snap.position.as_ref(), &mut actions);
             }
         }
         actions

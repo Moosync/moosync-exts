@@ -6,7 +6,6 @@ use sha1::{Digest, Sha1};
 
 pub const SOLOIST_BIN_DIR: &str = "/cache/bin";
 pub const SOLOIST_BIN_PATH: &str = "/cache/bin/soloist";
-pub const SOLOIST_ALIGNED_BIN_PATH: &str = "/cache/bin/soloist_aligned";
 pub const LEGACY_SOLOIST_ANDROID_X86_64_BIN_PATH: &str = "/cache/bin/soloist_android_x86_64";
 
 const SOLOIST_PREFIX: &str = "soloist_";
@@ -92,10 +91,12 @@ fn collect_versioned_candidates(bin_dir: &Path, aligned: bool) -> Vec<(String, P
 }
 
 pub fn find_soloist_binary(bin_dir: &Path, is_android: bool) -> Option<PathBuf> {
-    if is_android {
-        if let Some((_, path)) = collect_versioned_candidates(bin_dir, true).into_iter().next() {
-            return Some(path);
-        }
+    if is_android
+        && let Some((_, path)) = collect_versioned_candidates(bin_dir, true)
+            .into_iter()
+            .next()
+    {
+        return Some(path);
     }
     collect_versioned_candidates(bin_dir, false)
         .into_iter()
@@ -123,24 +124,6 @@ pub fn cleanup_all_soloist_binaries(bin_dir: &Path) {
             let _ = fs::remove_file(&path);
         }
     }
-}
-
-pub fn resolve_soloist_bin_path<'a>(
-    is_android: bool,
-    bin_path: &'a Path,
-    aligned_path: &'a Path,
-) -> &'a Path {
-    if is_android && aligned_path.exists() {
-        return aligned_path;
-    }
-    bin_path
-}
-
-pub fn has_soloist_binary(is_android: bool, bin_path: &Path, aligned_path: &Path) -> bool {
-    if is_android {
-        return aligned_path.exists() || bin_path.exists();
-    }
-    bin_path.exists()
 }
 
 fn remove_if_exists(path: &Path) -> io::Result<()> {
@@ -187,12 +170,6 @@ where
     }
     remove_if_exists(staged_path)?;
     Ok(dest_path)
-}
-
-pub fn cleanup_soloist_binaries(bin_path: &Path, aligned_path: &Path, legacy_path: &Path) {
-    let _ = fs::remove_file(bin_path);
-    let _ = fs::remove_file(aligned_path);
-    let _ = fs::remove_file(legacy_path);
 }
 
 pub fn sync_bundled_binary(src: &Path, dst: &Path) -> io::Result<bool> {

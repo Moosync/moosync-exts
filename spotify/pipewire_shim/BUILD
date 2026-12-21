@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -85,13 +85,3 @@ rust_test(
     deps = [":pipewire_shim_lib"],
 )
 
-rust_binary(
-    name = "pw_sine_poc",
-    srcs = ["tests/pw_sine_poc.rs"],
-    edition = "2024",
-    rustc_flags = [
-        "-Clink-arg=-static-libgcc",
-        "-Clink-arg=-Wl,-z,max-page-size=16384",
-    ],
-    deps = [":pipewire_shim_lib"],
-)

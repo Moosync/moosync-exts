@@ -223,7 +223,7 @@ rust_test(
 rust_test(
     name = "soloist_state_test",
     srcs = [
-        "src/soloist/client.rs",
+        "src/soloist/protocol.rs",
         "src/soloist/state.rs",
         "tests/soloist_state_test.rs",
     ],
@@ -237,7 +237,7 @@ rust_test(
 
 rust_library(
     name = "recommendations_helper",
-    srcs = ["src/recommendations_helper.rs"],
+    srcs = ["src/recommendations/helper.rs"],
     edition = "2024",
 )
 
@@ -250,7 +250,7 @@ rust_test(
 
 rust_library(
     name = "spotapi_helpers",
-    srcs = ["src/spotapi_helpers.rs"],
+    srcs = ["src/spotapi/helpers.rs"],
     edition = "2024",
     deps = [
         "@spotify_crates//:hmac",

@@ -1159,12 +1159,7 @@ def test_logout_clears_playlists(moounit: Moounit):
         times=-1,
     )
     moounit.expect_command(
-        MainCommand(register_oauth=RegisterOauthRequest(url="moosync.app")),
-        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(register_oauth=RegisterOauthRequest(url="app.moosync.spotify")),
+        MainCommand(register_oauth=RegisterOauthRequest(url="spotifyoauthcallback")),
         MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
         times=-1,
     )

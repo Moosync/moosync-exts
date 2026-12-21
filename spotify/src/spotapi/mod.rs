@@ -1,0 +1,462 @@
+pub mod helpers;
+mod models;
+mod parser;
+mod session;
+
+use std::sync::Mutex;
+
+use moosync_edk::{
+    cache::{get_cache, set_cache_with_ttl},
+    info,
+    types::{Album, Artist, Playlist, SearchResult, Song},
+    warn,
+};
+use reqwest::{Client, Response};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+use crate::errors::SpotApiError;
+use crate::pagination::Pagination;
+use crate::recommendations::{
+    MAX_RECOMMENDATIONS, RecommendationCollector, extract_spotify_raw_id, song_raw_id,
+};
+
+use models::{
+    ArtistOverviewVariables, ExtendPlaylistRequest, ExtendPlaylistResponse, FetchPlaylistVariables,
+    GetAlbumVariables, GetTrackVariables, PathfinderExtensions, PathfinderRequest, PersistedQuery,
+    RadioResponse, SearchDesktopVariables,
+};
+use parser::{
+    parse_extend_track, parse_pathfinder_album, parse_pathfinder_artist, parse_pathfinder_playlist,
+    parse_pathfinder_track,
+};
+use session::{CHROME_USER_AGENT, WebPlayerSession};
+
+const PATHFINDER_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+const EXTEND_PLAYLIST_URL: &str = "https://spclient.wg.spotify.com/playlistextender/extendp/";
+const SEED_TO_PLAYLIST_BASE_URL: &str =
+    "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/";
+
+#[derive(Debug)]
+pub struct SpotApi {
+    http: Client,
+    session: Mutex<Option<WebPlayerSession>>,
+}
+
+impl Default for SpotApi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpotApi {
+    pub fn new() -> Self {
+        Self {
+            http: Client::new(),
+            session: Mutex::new(None),
+        }
+    }
+
+    async fn send_authed_with_retry<T, F, Fut>(&self, send: F) -> Result<T, SpotApiError>
+    where
+        T: DeserializeOwned,
+        F: Fn(WebPlayerSession) -> Fut,
+        Fut: std::future::Future<Output = Result<Response, SpotApiError>>,
+    {
+        for attempt in 0..2 {
+            let session = self.ensure_session().await?;
+            let response = send(session).await?;
+            if response.status().as_u16() == 401 && attempt == 0 {
+                self.clear_session();
+                continue;
+            }
+            let body: T = response.error_for_status()?.json().await?;
+            return Ok(body);
+        }
+        Err(SpotApiError::Unauthorized)
+    }
+
+    async fn pathfinder_query<V: Serialize>(
+        &self,
+        operation: &'static str,
+        variables: &V,
+    ) -> Result<Value, SpotApiError> {
+        for attempt in 0..2 {
+            let (session, hash) = self.ensure_operation_hash(operation).await?;
+            let payload = PathfinderRequest {
+                variables,
+                operation_name: operation,
+                extensions: PathfinderExtensions {
+                    persisted_query: PersistedQuery {
+                        version: 1,
+                        sha256_hash: &hash,
+                    },
+                },
+            };
+            let response = self
+                .http
+                .post(PATHFINDER_URL)
+                .header("User-Agent", CHROME_USER_AGENT)
+                .header("Authorization", format!("Bearer {}", session.access_token))
+                .header("client-token", &session.client_token)
+                .header("Accept", "application/json")
+                .json(&payload)
+                .send()
+                .await?;
+
+            if response.status().as_u16() == 401 && attempt == 0 {
+                self.clear_session();
+                continue;
+            }
+            let body: Value = response.error_for_status()?.json().await?;
+            return Ok(body);
+        }
+        Err(SpotApiError::Unauthorized)
+    }
+
+    async fn get_radio_playlist(&self, seed_uri: &str) -> Result<Option<String>, SpotApiError> {
+        let cache_key = format!("spotapi:radio:{seed_uri}");
+        if let Ok(Some(cached_uri)) = get_cache::<String>(&cache_key) {
+            return Ok(Some(cached_uri));
+        }
+
+        let url = format!("{SEED_TO_PLAYLIST_BASE_URL}{seed_uri}?response-format=json");
+        let body: RadioResponse = self
+            .send_authed_with_retry(|session| {
+                let req = self
+                    .http
+                    .get(&url)
+                    .header("User-Agent", CHROME_USER_AGENT)
+                    .header("Authorization", format!("Bearer {}", session.access_token))
+                    .header("client-token", &session.client_token);
+                async move { Ok(req.send().await?) }
+            })
+            .await?;
+
+        let playlist_uri = body
+            .media_items
+            .into_iter()
+            .find(|item| item.uri.starts_with("spotify:playlist:"))
+            .map(|item| item.uri);
+        if let Some(uri) = &playlist_uri {
+            let _ = set_cache_with_ttl(&cache_key, uri, Some(3600));
+        }
+        Ok(playlist_uri)
+    }
+
+    async fn extend_playlist(
+        &self,
+        playlist_uri: &str,
+        skip_track_ids: &[String],
+        num_results: usize,
+    ) -> Result<Vec<Song>, SpotApiError> {
+        let payload = ExtendPlaylistRequest {
+            playlist_uri,
+            track_skip_ids: skip_track_ids,
+            num_results,
+        };
+        let body: ExtendPlaylistResponse = self
+            .send_authed_with_retry(|session| {
+                let req = self
+                    .http
+                    .post(EXTEND_PLAYLIST_URL)
+                    .header("User-Agent", CHROME_USER_AGENT)
+                    .header("Authorization", format!("Bearer {}", session.access_token))
+                    .header("client-token", &session.client_token)
+                    .header("Accept", "application/json")
+                    .json(&payload);
+                async move { Ok(req.send().await?) }
+            })
+            .await?;
+
+        Ok(body
+            .recommended_tracks
+            .into_iter()
+            .map(parse_extend_track)
+            .collect())
+    }
+
+    pub async fn search(&self, query: String) -> Result<SearchResult, SpotApiError> {
+        let vars = SearchDesktopVariables {
+            search_term: &query,
+            offset: 0,
+            limit: 20,
+            number_of_top_results: 5,
+            include_audiobooks: false,
+            include_artist_has_concerts_field: false,
+            include_pre_releases: false,
+            include_album_pre_releases: false,
+            include_authors: false,
+            include_episode_content_ratings_v2: false,
+        };
+        let data = self.pathfinder_query("searchDesktop", &vars).await?;
+        let root = &data["data"]["searchV2"];
+
+        let songs = root["tracksV2"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| parse_pathfinder_track(&item["item"]["data"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let albums = root["albumsV2"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| parse_pathfinder_album(&item["data"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let artists = root["artists"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| parse_pathfinder_artist(&item["data"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let playlists = root["playlists"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| parse_pathfinder_playlist(&item["data"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(SearchResult {
+            songs,
+            albums,
+            artists,
+            playlists,
+            ..Default::default()
+        })
+    }
+
+    pub async fn song_from_id(&self, id: String) -> Result<Song, SpotApiError> {
+        let raw_id = extract_spotify_raw_id(&id);
+        let uri = format!("spotify:track:{raw_id}");
+        let data = self
+            .pathfinder_query("getTrack", &GetTrackVariables { uri: &uri })
+            .await?;
+        parse_pathfinder_track(&data["data"]["trackUnion"]).ok_or(SpotApiError::NotFound("track"))
+    }
+
+    pub async fn get_album_content(
+        &self,
+        album: Album,
+        pagination: Pagination,
+    ) -> Result<(Vec<Song>, Pagination), SpotApiError> {
+        let raw_id = match album.album_id.as_deref() {
+            Some(id) if !id.is_empty() => extract_spotify_raw_id(id),
+            _ => {
+                let name = album.album_name.unwrap_or_default();
+                let searched = self.search(name).await?;
+                let first = searched
+                    .albums
+                    .into_iter()
+                    .next()
+                    .and_then(|a| a.album_id)
+                    .ok_or(SpotApiError::NotFound("album"))?;
+                extract_spotify_raw_id(&first)
+            }
+        };
+        let uri = format!("spotify:album:{raw_id}");
+        let data = self
+            .pathfinder_query(
+                "getAlbum",
+                &GetAlbumVariables {
+                    uri: &uri,
+                    locale: "",
+                    offset: pagination.offset,
+                    limit: pagination.limit.min(50),
+                },
+            )
+            .await?;
+
+        let album_union = &data["data"]["albumUnion"];
+        let album_meta = parse_pathfinder_album(album_union);
+        let songs = album_union["tracksV2"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let mut song = parse_pathfinder_track(&item["track"])?;
+                        if song.album.is_none() {
+                            song.album = album_meta.clone();
+                        }
+                        Some(song)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok((songs, pagination.next_page()))
+    }
+
+    pub async fn get_playlist_content(
+        &self,
+        playlist: Playlist,
+        pagination: Pagination,
+    ) -> Result<(Vec<Song>, Pagination), SpotApiError> {
+        let raw_id = playlist
+            .playlist_id
+            .as_deref()
+            .map(extract_spotify_raw_id)
+            .filter(|id| !id.is_empty())
+            .ok_or(SpotApiError::NotFound("playlist_id"))?;
+        let uri = format!("spotify:playlist:{raw_id}");
+        let data = self
+            .pathfinder_query(
+                "fetchPlaylistContents",
+                &FetchPlaylistVariables {
+                    uri: &uri,
+                    offset: pagination.offset,
+                    limit: pagination.limit.min(100),
+                    enable_watch_feed_entrypoint: false,
+                    include_episode_content_ratings_v2: true,
+                },
+            )
+            .await?;
+
+        let songs = data["data"]["playlistV2"]["content"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| parse_pathfinder_track(&item["itemV2"]["data"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok((songs, pagination.next_page()))
+    }
+
+    pub async fn get_artist_content(
+        &self,
+        artist: Artist,
+        pagination: Pagination,
+    ) -> Result<(Vec<Song>, Pagination), SpotApiError> {
+        let raw_id = match artist.artist_id.as_deref() {
+            Some(id) if !id.is_empty() => extract_spotify_raw_id(id),
+            _ => {
+                let name = artist.artist_name.unwrap_or_default();
+                let searched = self.search(name).await?;
+                let first = searched
+                    .artists
+                    .into_iter()
+                    .next()
+                    .and_then(|a| a.artist_id)
+                    .ok_or(SpotApiError::NotFound("artist"))?;
+                extract_spotify_raw_id(&first)
+            }
+        };
+        let uri = format!("spotify:artist:{raw_id}");
+        let data = self
+            .pathfinder_query(
+                "queryArtistOverview",
+                &ArtistOverviewVariables {
+                    uri: &uri,
+                    locale: "",
+                },
+            )
+            .await?;
+
+        let songs = data["data"]["artistUnion"]["discography"]["topTracks"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| parse_pathfinder_track(&item["track"]))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok((songs, pagination.next_page()))
+    }
+
+    pub async fn get_recommendations_for_songs(
+        &self,
+        related_songs: &[Song],
+    ) -> Result<Vec<Song>, SpotApiError> {
+        if related_songs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.ensure_session().await?;
+
+        let mut collector = RecommendationCollector::from_history(related_songs, MAX_RECOMMENDATIONS);
+        let skip_track_ids = collector.seen_ids_sample(50);
+        let seed_uris = collect_seed_uris(related_songs);
+        if seed_uris.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        for seed_uri in seed_uris {
+            if collector.is_full() {
+                break;
+            }
+            match self.get_radio_playlist(&seed_uri).await {
+                Ok(Some(playlist_uri)) => {
+                    info!("SpotApi resolved radio playlist {playlist_uri} for {seed_uri}");
+                    match self.extend_playlist(&playlist_uri, &skip_track_ids, 20).await {
+                        Ok(tracks) => {
+                            for song in tracks {
+                                collector.push_unique(song);
+                            }
+                        }
+                        Err(e) => warn!("SpotApi extendp failed for {playlist_uri}: {e}"),
+                    }
+                }
+                Ok(None) => info!("SpotApi found no radio playlist for {seed_uri}"),
+                Err(e) => warn!("SpotApi radio failed for {seed_uri}: {e}"),
+            }
+        }
+        Ok(collector.into_songs())
+    }
+}
+
+fn collect_seed_uris(related_songs: &[Song]) -> Vec<String> {
+    let mut seed_uris = Vec::new();
+    let step = (related_songs.len() / 5).max(1);
+
+    for song in related_songs.iter().step_by(step) {
+        if seed_uris.len() >= 3 {
+            break;
+        }
+        let track_uri = song
+            .song
+            .as_ref()
+            .and_then(|s| s.id.as_deref())
+            .filter(|id| {
+                id.starts_with("app.moosync.spotify:")
+                    || id.starts_with("spotify:track:")
+                    || id.starts_with("spotify:")
+            })
+            .and_then(|_| song_raw_id(song))
+            .map(|id| format!("spotify:track:{id}"));
+
+        let uri = track_uri.or_else(|| {
+            song.artists
+                .first()
+                .and_then(|a| a.artist_id.as_deref())
+                .map(extract_spotify_raw_id)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("spotify:artist:{id}"))
+        });
+
+        if let Some(uri) = uri
+            && !seed_uris.contains(&uri)
+        {
+            seed_uris.push(uri);
+        }
+    }
+
+    seed_uris
+}

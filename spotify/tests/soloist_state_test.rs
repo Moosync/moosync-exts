@@ -1,11 +1,11 @@
 use std::sync::atomic::AtomicBool;
 
-#[path = "../src/soloist/client.rs"]
-mod client;
+#[path = "../src/soloist/protocol.rs"]
+mod protocol;
 #[path = "../src/soloist/state.rs"]
 mod state;
 
-use client::SoloistWsResponse;
+use protocol::SoloistWsResponse;
 use state::{SoloistAction, SoloistPlaybackState};
 
 const DEVICE: &str = "Moosync";
@@ -206,5 +206,25 @@ fn test_queued_next_track_transition_emits_ended_without_pause() {
         vec![SoloistAction::EmitEnded(
             "app.moosync.spotify:track_a".to_string()
         )]
+    );
+}
+
+#[test]
+fn test_snapshot_response_emits_play_and_time_update() {
+    let mut state = SoloistPlaybackState::new();
+    let is_active = AtomicBool::new(false);
+    state.on_play(Some("spotify:track:track_a"), None);
+
+    let actions = state.handle_response(
+        parse_event(
+            r#"{"device_name":"Moosync","is_active":true,"logged_in":true,"status":"playing","item":{"uri":"spotify:track:track_a","duration_ms":180000},"position":{"position_ms":4200}}"#,
+        ),
+        &is_active,
+        DEVICE,
+    );
+
+    assert_eq!(
+        actions,
+        vec![SoloistAction::EmitPlay, SoloistAction::EmitTimeUpdate(4200)]
     );
 }
