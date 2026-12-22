@@ -285,20 +285,28 @@ pub(super) fn spawn_soloist_daemon(
     }
 
     let env = build_soloist_env(Some(api_key));
+    runtime.process.lock().unwrap().take();
     info!("Spawning Spotify Soloist on ws port {port}");
     let child = spawn_soloist_process(&args, &env, allow_retry_soloist)?;
 
-    let (running, exit_code) = child.get_status().unwrap_or((true, None));
-    if !running {
-        if exit_code == Some(EXPIRATION_EXIT_CODE) {
-            cleanup_expired_binaries();
-            return Err(MoosyncError::String(
-                "Spotify Soloist build expired (exit code 10).".into(),
-            ));
+    match child.get_status() {
+        Ok((true, _)) => {}
+        Ok((false, exit_code)) => {
+            if exit_code == Some(EXPIRATION_EXIT_CODE) {
+                cleanup_expired_binaries();
+                return Err(MoosyncError::String(
+                    "Spotify Soloist build expired (exit code 10).".into(),
+                ));
+            }
+            let err_msg = format!("Spotify Soloist exited immediately (exit code: {exit_code:?})");
+            runtime.set_status(SoloistStatus::Error(err_msg.clone()));
+            return Err(MoosyncError::String(err_msg));
         }
-        let err_msg = format!("Spotify Soloist exited immediately (exit code: {exit_code:?})");
-        runtime.set_status(SoloistStatus::Error(err_msg.clone()));
-        return Err(MoosyncError::String(err_msg));
+        Err(err) => {
+            let err_msg = format!("Spotify Soloist exited immediately ({err})");
+            runtime.set_status(SoloistStatus::Error(err_msg.clone()));
+            return Err(MoosyncError::String(err_msg));
+        }
     }
 
     let ctx = Arc::new(DaemonContext {
@@ -426,9 +434,19 @@ pub(super) fn start_pairing_mode(
             }
         }
     });
+    let child_id = child.id;
     let runtime_for_exit = Arc::clone(runtime);
     child.on_exit(move |code| {
-        let status = if SoloistRuntime::has_stored_session() {
+        {
+            let mut guard = runtime_for_exit.pairing_process.lock().unwrap();
+            if guard.as_ref().is_some_and(|p| p.id == child_id) {
+                *guard = None;
+            }
+        }
+        let status = if code == EXPIRATION_EXIT_CODE {
+            cleanup_expired_binaries();
+            SoloistStatus::Error("Spotify Soloist build expired (exit code 10).".into())
+        } else if code == 0 || SoloistRuntime::has_stored_session() {
             runtime_for_exit.session.lock().unwrap().is_paired = true;
             SoloistStatus::Connected("Paired and ready".into())
         } else {
@@ -443,10 +461,27 @@ pub(super) fn start_pairing_mode(
         runtime_for_exit.set_status(status);
     });
 
-    if let Ok((false, exit_code)) = child.get_status() {
-        let err_msg = format!("Pairing exited immediately with code {exit_code:?}");
-        runtime.set_status(SoloistStatus::Error(err_msg.clone()));
-        return Err(MoosyncError::String(err_msg));
+    match child.get_status() {
+        Ok((true, _)) => {}
+        Ok((false, exit_code)) => {
+            if exit_code == Some(EXPIRATION_EXIT_CODE) {
+                cleanup_expired_binaries();
+                let err_msg = "Spotify Soloist build expired (exit code 10).".to_string();
+                runtime.set_status(SoloistStatus::Error(err_msg.clone()));
+                return Err(MoosyncError::String(err_msg));
+            }
+            let err_msg = format!("Pairing exited immediately with code {exit_code:?}");
+            runtime.set_status(SoloistStatus::Error(err_msg.clone()));
+            return Err(MoosyncError::String(err_msg));
+        }
+        Err(err) => {
+            if runtime.is_paired() {
+                return Ok(());
+            }
+            let err_msg = format!("Pairing exited immediately ({err})");
+            runtime.set_status(SoloistStatus::Error(err_msg.clone()));
+            return Err(MoosyncError::String(err_msg));
+        }
     }
 
     *pairing_guard = Some(child);
@@ -466,13 +501,31 @@ pub(super) fn poll_pairing_status(runtime: &Arc<SoloistRuntime>) -> MoosyncResul
     let Some(proc) = pairing_guard.as_ref() else {
         return Ok(false);
     };
-    let (running, exit_code) = proc.get_status()?;
-    if running {
-        runtime.set_status(SoloistStatus::Discovery(
-            "Advertising 'Moosync' via Spotify Connect".into(),
-        ));
-        return Ok(false);
-    }
+    let exit_code = match proc.get_status() {
+        Ok((true, _)) => {
+            runtime.set_status(SoloistStatus::Discovery(
+                "Advertising 'Moosync' via Spotify Connect".into(),
+            ));
+            return Ok(false);
+        }
+        Ok((false, exit_code)) => exit_code,
+        Err(_) => {
+            *pairing_guard = None;
+            drop(pairing_guard);
+            if runtime.is_paired() {
+                runtime.set_status(SoloistStatus::Connected("Paired and ready".into()));
+                return Ok(true);
+            }
+            let still_discovering = matches!(
+                runtime.session.lock().unwrap().status,
+                SoloistStatus::Discovery(_)
+            );
+            if still_discovering {
+                runtime.set_status(SoloistStatus::Error("Pairing process exited".into()));
+            }
+            return Ok(false);
+        }
+    };
 
     *pairing_guard = None;
     if exit_code == Some(0) {

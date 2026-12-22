@@ -101,24 +101,47 @@ impl SoloistRuntime {
         if matches!(status, SoloistStatus::Discovery(_)) {
             if let Ok(mut guard) = self.pairing_process.try_lock()
                 && let Some(proc) = guard.as_ref()
-                && let Ok((false, exit_code)) = proc.get_status()
             {
-                *guard = None;
-                status = if Self::has_stored_session() {
-                    SoloistStatus::Connected("Paired and ready".into())
-                } else {
-                    SoloistStatus::Error(format!("Pairing exited with code {exit_code:?}"))
-                };
-                self.session.lock().unwrap().status = status.clone();
+                match proc.get_status() {
+                    Ok((false, exit_code)) => {
+                        *guard = None;
+                        status = if Self::has_stored_session() {
+                            SoloistStatus::Connected("Paired and ready".into())
+                        } else {
+                            SoloistStatus::Error(format!("Pairing exited with code {exit_code:?}"))
+                        };
+                        self.session.lock().unwrap().status = status.clone();
+                    }
+                    Err(_) => {
+                        *guard = None;
+                        status = if Self::has_stored_session() {
+                            SoloistStatus::Connected("Paired and ready".into())
+                        } else {
+                            SoloistStatus::Error("Pairing process exited".into())
+                        };
+                        self.session.lock().unwrap().status = status.clone();
+                    }
+                    Ok((true, _)) => {}
+                }
             }
         } else if matches!(status, SoloistStatus::Connected(_))
             && let Ok(mut guard) = self.process.try_lock()
             && let Some(proc) = guard.as_ref()
-            && let Ok((false, exit_code)) = proc.get_status()
         {
-            *guard = None;
-            status = SoloistStatus::Error(format!("Spotify Soloist exited (code: {exit_code:?})"));
-            self.session.lock().unwrap().status = status.clone();
+            match proc.get_status() {
+                Ok((false, exit_code)) => {
+                    *guard = None;
+                    status =
+                        SoloistStatus::Error(format!("Spotify Soloist exited (code: {exit_code:?})"));
+                    self.session.lock().unwrap().status = status.clone();
+                }
+                Err(_) => {
+                    *guard = None;
+                    status = SoloistStatus::Error("Spotify Soloist exited".into());
+                    self.session.lock().unwrap().status = status.clone();
+                }
+                Ok((true, _)) => {}
+            }
         }
         build_status_preference_item(&status)
     }
