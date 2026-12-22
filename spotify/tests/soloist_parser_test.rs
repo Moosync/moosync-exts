@@ -1,4 +1,7 @@
-use soloist_parser::{is_bind_failure, is_error_line, next_candidate_port, parse_listening_port};
+use soloist_parser::{
+    is_another_session_running, is_bind_failure, is_error_line, next_candidate_port,
+    parse_listening_port,
+};
 
 #[test]
 fn test_parse_listening_port() {
@@ -19,6 +22,20 @@ fn test_is_bind_failure() {
     assert!(is_bind_failure("Failed to bind websocket listener: AddrInUse"));
     assert!(is_bind_failure("bind error: os error 48"));
     assert!(!is_bind_failure("websocket server listening on 127.0.0.1:9090"));
+}
+
+#[test]
+fn test_is_another_session_running() {
+    assert!(is_another_session_running(
+        "Error: another session is running for data directory \"/data/data/app.moosync.android/files/extension_data/app.moosync.spotify/soloist_data\"."
+    ));
+    assert!(is_another_session_running("ANOTHER SESSION IS RUNNING"));
+    assert!(!is_another_session_running(
+        "Error: Address already in use (os error 98)"
+    ));
+    assert!(!is_another_session_running(
+        "websocket server listening on 127.0.0.1:9090"
+    ));
 }
 
 #[test]

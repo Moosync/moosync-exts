@@ -89,6 +89,11 @@ impl PlayerProvider for SpotifyExtension {
             return Ok(CanPlayResponse { can_play: false });
         }
 
+        if self.soloist_player.has_session_lock_conflict() {
+            warn!("can_play: soloist blocked by another running session");
+            return Ok(CanPlayResponse { can_play: false });
+        }
+
         if !self.soloist_player.is_paired() {
             let api_key = load_soloist_api_key();
             let paired = self.soloist_player.poll_pairing_status().unwrap_or(false);

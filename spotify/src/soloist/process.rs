@@ -17,7 +17,10 @@ use crate::guidance::is_hash_mismatch_error;
 use super::binary_paths::{
     SOLOIST_BIN_DIR, cleanup_all_soloist_binaries, spawn_with_hash_mismatch_retry,
 };
-use super::parser::{is_bind_failure, is_error_line, next_candidate_port, parse_listening_port};
+use super::parser::{
+    is_another_session_running, is_bind_failure, is_error_line, next_candidate_port,
+    parse_listening_port,
+};
 use super::provision::{
     SOLOIST_PROVISION_STATE, build_soloist_env, ensure_binary_downloaded, extract_aaudio_sink,
     refresh_soloist_binary, soloist_bin_path,
@@ -34,6 +37,7 @@ struct DaemonContext {
     runtime: Arc<SoloistRuntime>,
     connected: AtomicBool,
     bind_failed: AtomicBool,
+    another_session_running: AtomicBool,
     last_error_line: Mutex<Option<String>>,
 }
 
@@ -55,6 +59,15 @@ impl DaemonContext {
             }
             if is_bind_failure(trimmed) {
                 self.handle_bind_failure(trimmed);
+                continue;
+            }
+            if is_another_session_running(trimmed) {
+                warn!("[soloist] existing session lock conflict detected: {trimmed}");
+                self.another_session_running.store(true, Ordering::SeqCst);
+                self.runtime
+                    .session_lock_conflict
+                    .store(true, Ordering::SeqCst);
+                *self.last_error_line.lock().unwrap() = Some(trimmed.to_string());
                 continue;
             }
             if let Some(parsed_port) = parse_listening_port(trimmed) {
@@ -91,6 +104,9 @@ impl DaemonContext {
             self.runtime.ws_ready.store(true, Ordering::SeqCst);
             self.connected.store(true, Ordering::SeqCst);
             self.runtime.restart_attempts.store(0, Ordering::SeqCst);
+            self.runtime
+                .session_lock_conflict
+                .store(false, Ordering::SeqCst);
             self.runtime.session.lock().unwrap().is_paired = true;
             self.runtime
                 .set_status(SoloistStatus::Connected("Paired and ready".into()));
@@ -109,6 +125,23 @@ impl DaemonContext {
 
         if code == EXPIRATION_EXIT_CODE {
             cleanup_expired_binaries();
+        }
+
+        if self.another_session_running.swap(false, Ordering::SeqCst) {
+            self.runtime
+                .session_lock_conflict
+                .store(true, Ordering::SeqCst);
+            let detail = self
+                .last_error_line
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|msg| format!(": {msg}"))
+                .unwrap_or_default();
+            self.runtime.set_status(SoloistStatus::Error(format!(
+                "Spotify Soloist exited (code: {code}){detail}"
+            )));
+            return;
         }
 
         let attempts = self
@@ -196,7 +229,9 @@ fn ensure_aaudio_sink_started(runtime: &Arc<SoloistRuntime>, allow_retry: bool) 
         if proc.get_status().map(|(running, _)| running).unwrap_or(false) {
             return Ok(());
         }
-        *sink_guard = None;
+        if let Some(old_sink) = sink_guard.take() {
+            let _ = old_sink.kill();
+        }
     }
 
     let args = ["--socket", PW_ANDROID_SOCK_PATH];
@@ -285,7 +320,13 @@ pub(super) fn spawn_soloist_daemon(
     }
 
     let env = build_soloist_env(Some(api_key));
-    runtime.process.lock().unwrap().take();
+    if let Some(old_proc) = runtime.process.lock().unwrap().take() {
+        warn!(
+            "Killing previous Spotify Soloist process (id: {}) before spawning new instance",
+            old_proc.id
+        );
+        let _ = old_proc.kill();
+    }
     info!("Spawning Spotify Soloist on ws port {port}");
     let child = spawn_soloist_process(&args, &env, allow_retry_soloist)?;
 
@@ -314,6 +355,7 @@ pub(super) fn spawn_soloist_daemon(
         runtime: Arc::clone(runtime),
         connected: AtomicBool::new(false),
         bind_failed: AtomicBool::new(false),
+        another_session_running: AtomicBool::new(false),
         last_error_line: Mutex::new(None),
     });
 
@@ -331,6 +373,9 @@ pub(super) fn spawn_soloist_daemon(
 
     if connect_socket_once(runtime, port).is_ok() {
         ctx.connected.store(true, Ordering::SeqCst);
+        runtime
+            .session_lock_conflict
+            .store(false, Ordering::SeqCst);
         runtime.session.lock().unwrap().is_paired = true;
         runtime.set_status(SoloistStatus::Connected("Paired and ready".into()));
     } else {
@@ -572,6 +617,12 @@ pub(super) fn start_soloist(
         return Err(MoosyncError::String(err.clone()));
     }
 
+    if runtime.session_lock_conflict.load(Ordering::SeqCst) {
+        return Err(MoosyncError::String(
+            "Another Spotify Soloist session is already running for this data directory".into(),
+        ));
+    }
+
     runtime.last_is_premium.store(is_premium, Ordering::SeqCst);
     runtime.session.lock().unwrap().last_api_key = api_key.to_string();
 
@@ -588,7 +639,7 @@ pub(super) fn start_soloist(
             if running {
                 true
             } else {
-                *proc_guard = None;
+                let _ = proc_guard.take();
                 runtime.clear_connection_state();
                 if exit_code == Some(EXPIRATION_EXIT_CODE) {
                     cleanup_expired_binaries();

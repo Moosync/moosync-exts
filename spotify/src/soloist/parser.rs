@@ -17,6 +17,11 @@ pub fn is_bind_failure(line: &str) -> bool {
         || lower.contains("os error 48")
 }
 
+pub fn is_another_session_running(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .contains("another session is running")
+}
+
 pub fn is_error_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("error") || lower.contains("panic") || lower.contains("fatal")

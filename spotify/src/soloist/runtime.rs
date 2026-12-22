@@ -56,6 +56,7 @@ pub(super) struct SoloistRuntime {
     pub(super) gapless_enabled: AtomicBool,
     pub(super) pending_play: AtomicBool,
     pub(super) last_is_premium: AtomicBool,
+    pub(super) session_lock_conflict: AtomicBool,
     pub(super) restart_attempts: AtomicU32,
 }
 
@@ -87,6 +88,7 @@ impl SoloistRuntime {
             gapless_enabled: AtomicBool::new(true),
             pending_play: AtomicBool::new(false),
             last_is_premium: AtomicBool::new(false),
+            session_lock_conflict: AtomicBool::new(false),
             restart_attempts: AtomicU32::new(0),
         }
     }

@@ -52,6 +52,16 @@ impl SoloistPlayer {
         matches!(*provision::SOLOIST_PROVISION_STATE.lock().unwrap(), Some(Err(_)))
     }
 
+    pub fn has_session_lock_conflict(&self) -> bool {
+        self.runtime.session_lock_conflict.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_session_lock_conflict(&self) {
+        self.runtime
+            .session_lock_conflict
+            .store(false, Ordering::SeqCst);
+    }
+
     pub fn set_port(&self, port: u16) {
         self.runtime.set_port(port);
     }
