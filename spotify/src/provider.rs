@@ -143,9 +143,14 @@ impl Provider for SpotifyExtension {
         req: RequestedArtistSongsRequest,
     ) -> MoosyncResult<RequestedArtistSongsResponse> {
         let artist = req.artist.unwrap();
-        let artist_id = artist.artist_id.as_deref().unwrap_or_default();
-        let cache_key = cache_keys::artist_songs(artist_id, req.page_token.as_deref());
-        if let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(&cache_key) {
+        let cache_key = cache_keys::artist_songs_for_artist(
+            artist.artist_id.as_deref(),
+            artist.artist_name.as_deref(),
+            req.page_token.as_deref(),
+        );
+        if let Some(key) = cache_key.as_deref()
+            && let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(key)
+        {
             return Ok(cached);
         }
 
@@ -160,7 +165,9 @@ impl Provider for SpotifyExtension {
             songs,
             next_page_token: next_page.try_into().ok(),
         };
-        let _ = set_cache_with_ttl(&cache_key, &response, Some(ARTIST_CACHE_TTL_SECS));
+        if let Some(key) = cache_key.as_deref() {
+            let _ = set_cache_with_ttl(key, &response, Some(ARTIST_CACHE_TTL_SECS));
+        }
         Ok(response)
     }
 

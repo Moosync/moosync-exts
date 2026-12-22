@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::errors::OfficialApiError;
 use crate::pagination::Pagination;
+use crate::recommendations::artist_name_matches;
 
 pub(crate) use auth::SpotifyConfig;
 pub use auth::TokenHolder;
@@ -42,7 +43,7 @@ pub(crate) struct ApiClient {
 }
 
 fn is_spotify_prefixed(id: &str) -> bool {
-    id.starts_with(SPOTIFY_PREFIX)
+    id.starts_with(SPOTIFY_PREFIX) || id.starts_with("spotify:")
 }
 
 impl ApiClient {
@@ -219,15 +220,14 @@ impl ApiClient {
         fallback_name: Option<String>,
         pick_id: impl FnOnce(SearchResult) -> Option<String>,
     ) -> OfficialApiResult<Option<String>> {
-        if let Some(id) = raw_id {
-            if is_spotify_prefixed(&id) {
-                return Ok(Some(id));
-            }
-            if let Some(name) = fallback_name {
-                let res = self.search(name).await?;
-                return Ok(pick_id(res));
-            }
-            return Ok(None);
+        if let Some(id) = raw_id.filter(|id| !id.trim().is_empty())
+            && is_spotify_prefixed(&id)
+        {
+            return Ok(Some(id));
+        }
+        if let Some(name) = fallback_name.filter(|name| !name.trim().is_empty()) {
+            let res = self.search(name).await?;
+            return Ok(pick_id(res));
         }
         Ok(None)
     }
@@ -284,21 +284,31 @@ impl ApiClient {
             return Ok((vec![], pagination.next_page_wtoken(None)));
         }
 
+        let target_name = artist.artist_name.clone();
         let raw_id = self
             .resolve_entity_id(artist.artist_id, artist.artist_name, |res| {
-                res.artists.into_iter().next().and_then(|a| a.artist_id)
+                let target = target_name.as_deref()?;
+                res.artists
+                    .into_iter()
+                    .find(|a| {
+                        a.artist_name
+                            .as_deref()
+                            .is_some_and(|candidate| artist_name_matches(candidate, target))
+                    })
+                    .and_then(|a| a.artist_id)
             })
             .await?;
         let id = raw_id.ok_or("Could not find artist ID")?;
-        let stripped = id.replace(SPOTIFY_PREFIX, "");
-        let artist_id = ArtistId::from_id_or_uri(&stripped).map_err(|e| e.to_string())?;
+        let stripped = id.strip_prefix(SPOTIFY_PREFIX).unwrap_or(&id);
+        let artist_id = ArtistId::from_id_or_uri(stripped).map_err(|e| e.to_string())?;
 
         let mut songs = Vec::new();
         let mut next_page_tokens = Vec::new();
-        let mut albums_stream = self.api_client.artist_albums(artist_id, [], None);
+        let mut albums_stream = self.api_client.artist_albums(artist_id.clone(), [], None);
         let mut album_ids = Vec::new();
 
-        while let Some(Ok(album)) = albums_stream.next().await {
+        while let Some(album_res) = albums_stream.next().await {
+            let album = album_res.map_err(|e| format!("Failed to fetch artist albums: {e}"))?;
             if let Some(id) = album.id {
                 album_ids.push(id);
             }
@@ -308,11 +318,21 @@ impl ApiClient {
             if let Ok(albums) = self.api_client.albums(chunk.to_vec(), None).await {
                 for album in albums {
                     let simplified_album = mapper::simplify_full_album(album.clone());
-                    let parsed = album.tracks.items.into_iter().map(|track| {
-                        let mut full_track = mapper::get_full_track_from_simplified(track);
-                        full_track.album = simplified_album.clone();
-                        mapper::parse_track(full_track)
-                    });
+                    let parsed = album
+                        .tracks
+                        .items
+                        .into_iter()
+                        .filter(|track| {
+                            track
+                                .artists
+                                .iter()
+                                .any(|track_artist| track_artist.id.as_ref() == Some(&artist_id))
+                        })
+                        .map(|track| {
+                            let mut full_track = mapper::get_full_track_from_simplified(track);
+                            full_track.album = simplified_album.clone();
+                            mapper::parse_track(full_track)
+                        });
                     songs.extend(parsed);
                     if let Some(next) = album.tracks.next {
                         next_page_tokens.push(next);

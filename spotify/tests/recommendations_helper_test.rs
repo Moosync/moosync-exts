@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use recommendations_helper::{
-    accept_unique_recommendation, extract_spotify_raw_id, format_song_identity_key,
-    history_fingerprint_from_pieces,
+    accept_unique_recommendation, artist_name_matches, extract_known_spotify_id,
+    extract_spotify_raw_id, format_song_identity_key, history_fingerprint_from_pieces,
 };
 
 #[test]
@@ -10,6 +10,10 @@ fn test_extract_spotify_raw_id() {
     assert_eq!(
         extract_spotify_raw_id("app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"),
         "4uLU6hMCjMI75M1A2tKUQC"
+    );
+    assert_eq!(
+        extract_spotify_raw_id("app.moosync.spotify:spotify:artist:0gxyHStUsqpMadRV0Di1Qt"),
+        "0gxyHStUsqpMadRV0Di1Qt"
     );
     assert_eq!(
         extract_spotify_raw_id("spotify:track:4uLU6hMCjMI75M1A2tKUQC"),
@@ -29,6 +33,44 @@ fn test_extract_spotify_raw_id() {
     );
     assert_eq!(extract_spotify_raw_id("  spotify:abc123  "), "abc123");
     assert_eq!(extract_spotify_raw_id("plain_id"), "plain_id");
+}
+
+#[test]
+fn test_extract_known_spotify_id() {
+    assert_eq!(
+        extract_known_spotify_id("app.moosync.spotify:0gxyHStUsqpMadRV0Di1Qt"),
+        Some("0gxyHStUsqpMadRV0Di1Qt".to_string())
+    );
+    assert_eq!(
+        extract_known_spotify_id("app.moosync.spotify:spotify:artist:0gxyHStUsqpMadRV0Di1Qt"),
+        Some("0gxyHStUsqpMadRV0Di1Qt".to_string())
+    );
+    assert_eq!(
+        extract_known_spotify_id("spotify:artist:0gxyHStUsqpMadRV0Di1Qt"),
+        Some("0gxyHStUsqpMadRV0Di1Qt".to_string())
+    );
+    assert_eq!(
+        extract_known_spotify_id("0gxyHStUsqpMadRV0Di1Qt"),
+        Some("0gxyHStUsqpMadRV0Di1Qt".to_string())
+    );
+    assert_eq!(
+        extract_known_spotify_id("550e8400-e29b-41d4-a716-446655440000"),
+        None
+    );
+    assert_eq!(
+        extract_known_spotify_id("app.moosync.youtube:UC12345678901234567890"),
+        None
+    );
+    assert_eq!(extract_known_spotify_id("app.moosync.spotify:"), None);
+    assert_eq!(extract_known_spotify_id(""), None);
+}
+
+#[test]
+fn test_artist_name_matches() {
+    assert!(artist_name_matches("Rick Astley", "  rick astley  "));
+    assert!(!artist_name_matches("Rick Astley Tribute", "Rick Astley"));
+    assert!(!artist_name_matches("", "Rick Astley"));
+    assert!(!artist_name_matches("Rick Astley", ""));
 }
 
 #[test]

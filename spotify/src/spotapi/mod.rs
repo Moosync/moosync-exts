@@ -18,7 +18,8 @@ use serde_json::Value;
 use crate::errors::SpotApiError;
 use crate::pagination::Pagination;
 use crate::recommendations::{
-    MAX_RECOMMENDATIONS, RecommendationCollector, extract_spotify_raw_id, song_raw_id,
+    MAX_RECOMMENDATIONS, RecommendationCollector, artist_name_matches, extract_known_spotify_id,
+    extract_spotify_raw_id, song_raw_id,
 };
 
 use models::{
@@ -343,18 +344,27 @@ impl SpotApi {
         artist: Artist,
         pagination: Pagination,
     ) -> Result<(Vec<Song>, Pagination), SpotApiError> {
-        let raw_id = match artist.artist_id.as_deref() {
-            Some(id) if !id.is_empty() => extract_spotify_raw_id(id),
-            _ => {
-                let name = artist.artist_name.unwrap_or_default();
-                let searched = self.search(name).await?;
-                let first = searched
+        let raw_id = match artist.artist_id.as_deref().and_then(extract_known_spotify_id) {
+            Some(id) => id,
+            None => {
+                let name = artist
+                    .artist_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .ok_or(SpotApiError::NotFound("artist"))?;
+                let searched = self.search(name.to_string()).await?;
+                let matched = searched
                     .artists
                     .into_iter()
-                    .next()
+                    .find(|a| {
+                        a.artist_name
+                            .as_deref()
+                            .is_some_and(|candidate| artist_name_matches(candidate, name))
+                    })
                     .and_then(|a| a.artist_id)
                     .ok_or(SpotApiError::NotFound("artist"))?;
-                extract_spotify_raw_id(&first)
+                extract_spotify_raw_id(&matched)
             }
         };
         let uri = format!("spotify:artist:{raw_id}");
@@ -374,6 +384,16 @@ impl SpotApi {
                 items
                     .iter()
                     .filter_map(|item| parse_pathfinder_track(&item["track"]))
+                    .filter(|song| {
+                        song.artists.is_empty()
+                            || song.artists.iter().any(|a| {
+                                a.artist_id
+                                    .as_deref()
+                                    .map(extract_spotify_raw_id)
+                                    .as_deref()
+                                    == Some(raw_id.as_str())
+                            })
+                    })
                     .collect()
             })
             .unwrap_or_default();

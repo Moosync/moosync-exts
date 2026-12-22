@@ -852,6 +852,9 @@ def test_album_songs(authed_entry: Moounit):
 
 
 def test_artist_songs(authed_entry: Moounit):
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
     ret = authed_entry.send_command(
         ExtensionCommand(
             requested_artist_songs=RequestedArtistSongsRequest(
@@ -863,6 +866,10 @@ def test_artist_songs(authed_entry: Moounit):
     songs = ret.requested_artist_songs.songs
     assert len(songs) > 0
     assert songs[0].song.id.startswith("app.moosync.spotify:")
+    for song in songs:
+        assert any(
+            "06HL4z0CvFAxyc27GXpf02" in (a.artist_id or "") for a in song.artists
+        ), f"Track {song.song.title!r} missing requested artist"
 
 
 def test_song_from_id(authed_entry: Moounit):
@@ -1937,6 +1944,356 @@ def test_artist_songs_fallback_to_spotapi(authed_entry: Moounit):
     assert ret.HasField("requested_artist_songs")
     assert len(ret.requested_artist_songs.songs) == 1
     assert ret.requested_artist_songs.songs[0].song.title == "Never Gonna Give You Up"
+
+
+def _setup_spotapi_artist_search_mocks(
+    entry: Moounit,
+    cache_key: str,
+    artists: list[dict],
+    overview_tracks: list[dict] | None = None,
+):
+    cached_session = json.dumps(
+        {
+            "access_token": "dummy_web_token",
+            "client_id": "dummy_client_id",
+            "client_token": "dummy_client_token",
+            "expires_at_ms": 9999999999999,
+            "hashes": {
+                "searchDesktop": (
+                    "49915d87d7d0e1a4c4b2390b3054f344c4452223007f02263f76c0df45a6085d"
+                ),
+                "queryArtistOverview": (
+                    "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7"
+                ),
+            },
+        }
+    )
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(
+                data=StringValue(value=cached_session).SerializeToString()
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {
+                                    "data": {
+                                        "searchV2": {
+                                            "artists": {
+                                                "items": [{"data": a} for a in artists]
+                                            }
+                                        }
+                                    }
+                                }
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    if overview_tracks is not None:
+        entry.expect_command(
+            MainCommand(batch_http_request=BatchHttpRequest()),
+            MainCommandResponse(
+                batch_http_request=BatchHttpResponse(
+                    responses=[
+                        HttpResult(
+                            response=HttpResponse(
+                                status_code=200,
+                                body=json.dumps(
+                                    {
+                                        "data": {
+                                            "artistUnion": {
+                                                "discography": {
+                                                    "topTracks": {
+                                                        "items": [
+                                                            {"track": t}
+                                                            for t in overview_tracks
+                                                        ]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                ).encode("utf-8"),
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+        entry.replay_ignore(
+            request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+        )
+        entry.expect_command(
+            MainCommand(set_cache=SetCacheRequest(key=cache_key)),
+            MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+            times=1,
+        )
+
+
+@pytest.fixture
+def mocked_unauthed_entry(moounit: Moounit):
+    moounit.replay_ignore(
+        MainCommand(),
+        ignore_fields=["register_user_preference.prefs.value"],
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="client_secret"))
+        ),
+        MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key="client_id"))),
+        MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key="tokens"))),
+        MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_ws_port")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.replay_ignore(
+        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
+        ignore_fields=["register_user_preference.prefs"],
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="client_secret")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(data=PreferenceData(key="client_id"))
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="spotify",
+                    package_name="app.moosync.spotify",
+                    name="Spotify",
+                    bg_color="#07C330",
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            register_user_preference=RegisterUserPreferenceRequest(
+                prefs=[
+                    PreferenceItem(
+                        id="soloist_status",
+                        pref_type=PreferenceType.PREFERENCE_TYPE_STATUS_GROUP,
+                        title="Soloist Status",
+                        subtitle="Current state of the Spotify Soloist playback daemon",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(register_user_preference=RegisterUserPreferenceResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            register_user_preference=RegisterUserPreferenceRequest(
+                prefs=[
+                    PreferenceItem(
+                        id="soloist_status",
+                        pref_type=PreferenceType.PREFERENCE_TYPE_STATUS_GROUP,
+                        title="Soloist Status",
+                        subtitle="Current state of the Spotify Soloist playback daemon",
+                    ),
+                    PreferenceItem(
+                        pref_type=PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="Client ID",
+                        id="client_id",
+                        subtitle="Client ID for Spotify",
+                    ),
+                    PreferenceItem(
+                        pref_type=PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="Client Secret",
+                        id="client_secret",
+                        subtitle="Client Secret for Spotify",
+                    ),
+                    PreferenceItem(
+                        pref_type=PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="Soloist API Key",
+                        id="soloist_api_key",
+                        subtitle="Spotify Soloist API Key for playback",
+                    ),
+                    PreferenceItem(
+                        pref_type=PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="Soloist WebSocket Port",
+                        id="soloist_ws_port",
+                        subtitle="WebSocket port for Spotify Soloist (default: 9090)",
+                        value=PreferenceValue(string_value="9090"),
+                        default=PreferenceValue(string_value="9090"),
+                    ),
+                ]
+            )
+        ),
+        MainCommandResponse(register_user_preference=RegisterUserPreferenceResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="spotifyoauthcallback")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=1,
+    )
+    moounit.call_entry()
+    moounit.manager.local_expectations.clear()
+    moounit.manager.session_expectations.clear()
+    return moounit
+
+
+def test_artist_songs_non_spotify_id_matches_exact_artist_name(
+    mocked_unauthed_entry: Moounit,
+):
+    local_id = "550e8400-e29b-41d4-a716-446655440000"
+    _setup_spotapi_artist_search_mocks(
+        mocked_unauthed_entry,
+        cache_key=f"app.moosync.spotify.artist_songs:{local_id}:",
+        artists=[
+            {
+                "profile": {"name": "Rick Astley Tribute"},
+                "uri": "spotify:artist:1111111111111111111111",
+            },
+            {
+                "profile": {"name": "Rick Astley"},
+                "uri": "spotify:artist:0gxyHStUsqpMadRV0Di1Qt",
+            },
+        ],
+        overview_tracks=[_sample_pathfinder_track()],
+    )
+    try:
+        ret = mocked_unauthed_entry.send_command(
+            ExtensionCommand(
+                requested_artist_songs=RequestedArtistSongsRequest(
+                    artist=Artist(artist_id=local_id, artist_name="Rick Astley")
+                )
+            )
+        )
+    except Exception as exc:
+        host_exc = mocked_unauthed_entry._host_exception
+        raise AssertionError(f"host_exc={host_exc!r}; exc={exc!r}") from exc
+    assert mocked_unauthed_entry._host_exception is None
+    assert ret.HasField("requested_artist_songs")
+    songs = ret.requested_artist_songs.songs
+    assert len(songs) == 1
+    assert any(
+        "0gxyHStUsqpMadRV0Di1Qt" in (a.artist_id or "") for a in songs[0].artists
+    )
+
+
+def test_artist_songs_name_fallback_no_match_errors(mocked_unauthed_entry: Moounit):
+    local_id = "550e8400-e29b-41d4-a716-446655440001"
+    _setup_spotapi_artist_search_mocks(
+        mocked_unauthed_entry,
+        cache_key=f"app.moosync.spotify.artist_songs:{local_id}:",
+        artists=[
+            {
+                "profile": {"name": "Completely Different Artist"},
+                "uri": "spotify:artist:1111111111111111111111",
+            },
+        ],
+    )
+    with pytest.raises(Exception) as exc_info:
+        mocked_unauthed_entry.send_command(
+            ExtensionCommand(
+                requested_artist_songs=RequestedArtistSongsRequest(
+                    artist=Artist(artist_id=local_id, artist_name="Rick Astley")
+                )
+            )
+        )
+    assert mocked_unauthed_entry._host_exception is None
+    assert "artist" in str(exc_info.value).lower()
+
+
+def test_artist_songs_empty_id_uses_name_cache_key(mocked_unauthed_entry: Moounit):
+    _setup_spotapi_artist_search_mocks(
+        mocked_unauthed_entry,
+        cache_key="app.moosync.spotify.artist_songs:name:rick astley:",
+        artists=[
+            {
+                "profile": {"name": "Rick Astley"},
+                "uri": "spotify:artist:0gxyHStUsqpMadRV0Di1Qt",
+            },
+        ],
+        overview_tracks=[_sample_pathfinder_track()],
+    )
+    try:
+        ret = mocked_unauthed_entry.send_command(
+            ExtensionCommand(
+                requested_artist_songs=RequestedArtistSongsRequest(
+                    artist=Artist(artist_name="Rick Astley")
+                )
+            )
+        )
+    except Exception as exc:
+        host_exc = mocked_unauthed_entry._host_exception
+        raise AssertionError(f"host_exc={host_exc!r}; exc={exc!r}") from exc
+    assert mocked_unauthed_entry._host_exception is None
+    assert ret.HasField("requested_artist_songs")
+    assert len(ret.requested_artist_songs.songs) == 1
 
 
 def test_search_fallback_to_spotapi(authed_entry: Moounit):
@@ -3537,6 +3894,7 @@ def _boot_soloist_entry(
                 times=1,
             )
     moounit.call_entry()
+    moounit.manager.session_expectations.clear()
     return moounit
 
 

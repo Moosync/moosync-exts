@@ -11,7 +11,10 @@ use moosync_edk::{
     },
 };
 
-pub use helper::{extract_spotify_raw_id, format_song_identity_key};
+pub use helper::{
+    artist_name_matches, extract_known_spotify_id, extract_spotify_raw_id,
+    format_song_identity_key,
+};
 
 pub const MAX_RECOMMENDATIONS: usize = 30;
 

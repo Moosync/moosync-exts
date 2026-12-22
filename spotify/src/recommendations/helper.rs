@@ -2,16 +2,39 @@ use std::collections::HashSet;
 
 pub fn extract_spotify_raw_id(id: &str) -> String {
     let trimmed = id.trim();
-    trimmed
+    let without_ext = trimmed
         .strip_prefix("app.moosync.spotify:")
-        .or_else(|| trimmed.strip_prefix("spotify:track:"))
-        .or_else(|| trimmed.strip_prefix("spotify:artist:"))
-        .or_else(|| trimmed.strip_prefix("spotify:album:"))
-        .or_else(|| trimmed.strip_prefix("spotify:playlist:"))
-        .or_else(|| trimmed.strip_prefix("spotify:"))
-        .unwrap_or(trimmed)
+        .unwrap_or(trimmed);
+    without_ext
+        .strip_prefix("spotify:track:")
+        .or_else(|| without_ext.strip_prefix("spotify:artist:"))
+        .or_else(|| without_ext.strip_prefix("spotify:album:"))
+        .or_else(|| without_ext.strip_prefix("spotify:playlist:"))
+        .or_else(|| without_ext.strip_prefix("spotify:"))
+        .unwrap_or(without_ext)
         .trim()
         .to_string()
+}
+
+pub fn extract_known_spotify_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("app.moosync.spotify:") || trimmed.starts_with("spotify:") {
+        let raw = extract_spotify_raw_id(trimmed);
+        return (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(raw);
+    }
+    if trimmed.len() == 22 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+pub fn artist_name_matches(candidate: &str, target: &str) -> bool {
+    let candidate = candidate.trim();
+    let target = target.trim();
+    !candidate.is_empty() && !target.is_empty() && candidate.to_lowercase() == target.to_lowercase()
 }
 
 pub fn format_song_identity_key(title: Option<&str>, artist: Option<&str>) -> String {

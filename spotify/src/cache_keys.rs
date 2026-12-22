@@ -36,6 +36,20 @@ pub fn artist_songs(id: &str, page_token: Option<&str>) -> String {
     )
 }
 
+pub fn artist_songs_for_artist(
+    artist_id: Option<&str>,
+    artist_name: Option<&str>,
+    page_token: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = artist_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return Some(artist_songs(id, page_token));
+    }
+    if let Some(name) = artist_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return Some(artist_songs(&format!("name:{}", name.to_lowercase()), page_token));
+    }
+    None
+}
+
 pub fn recommendations() -> String {
     RECOMMENDATIONS_KEY.to_string()
 }
