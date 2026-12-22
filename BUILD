@@ -16,6 +16,7 @@ filegroup(
         "//radio",
         "//soundcloud",
         "//spotify",
+        "//subsonic",
         "//youtube_js",
     ],
 )
@@ -37,6 +38,7 @@ dev_registry(
         "//radio",
         "//soundcloud",
         "//spotify",
+        "//subsonic",
         "//youtube_js",
     ],
 )

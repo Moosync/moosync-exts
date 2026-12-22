@@ -1,0 +1,13 @@
+subsonic_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+subsonic_crate.from_cargo(
+    name = "subsonic_crates",
+    cargo_lockfile = "//subsonic:Cargo.lock",
+    lockfile = "//subsonic:Cargo.Bazel.lock",
+    manifests = ["//subsonic:Cargo.toml"],
+)
+subsonic_crate.annotation(
+    crate = "opensubsonic",
+    patch_args = ["-p1"],
+    patches = ["//subsonic:patches/opensubsonic_wasi_stream.patch"],
+)
+use_repo(subsonic_crate, "subsonic_crates")
