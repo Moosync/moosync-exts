@@ -1,0 +1,19 @@
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "openapi_generator_cli",
+    downloaded_file_path = "openapi-generator-cli.jar",
+    sha256 = "5790e99b92fb0d3c423aebe524222fbb7b835e7088bafcc4f241f93f73845b00",
+    urls = [
+        "https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/7.28.0/openapi-generator-cli-7.28.0.jar",
+    ],
+)
+
+jellyfin_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+jellyfin_crate.from_cargo(
+    name = "jellyfin_crates",
+    cargo_lockfile = "//jellyfin:Cargo.lock",
+    lockfile = "//jellyfin:Cargo.Bazel.lock",
+    manifests = ["//jellyfin:Cargo.toml"],
+)
+use_repo(jellyfin_crate, "jellyfin_crates")

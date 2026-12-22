@@ -10,6 +10,7 @@ filegroup(
     srcs = [
         "//cover_art",
         "//discord",
+        "//jellyfin",
         "//koel",
         "//lastfm",
         "//lyrics",
@@ -32,6 +33,7 @@ dev_registry(
     extensions = [
         "//cover_art",
         "//discord",
+        "//jellyfin",
         "//koel",
         "//lastfm",
         "//lyrics",
