@@ -1,35 +1,46 @@
-load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "go_extension")
+load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "rust_extension")
 load("@extensions_sdk//moounit:defs.bzl", "moounit_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@soundcloud_crates//:defs.bzl", "all_crate_deps")
 
 package(default_visibility = ["//visibility:public"])
 
-go_extension(
+rust_extension(
     name = "soundcloud",
     package_name = "app.moosync.soundcloud",
-    srcs = [
-        "cache_keys.go",
-        "main.go",
-        "utils.go",
-    ],
+    srcs = glob(["src/**/*.rs"]),
     allowed_hosts = [
-        "*",
+        "soundcloud.com",
+        "*.soundcloud.com",
+        "*.sndcdn.com",
+        "*.soundcloud.cloud",
     ],
+    display_name = "Soundcloud",
+    edition = "2024",
+    icon = "assets/icon.png",
     scopes = [
         PROVIDER_SCOPES.SEARCH,
         PROVIDER_SCOPES.PLAYBACK_DETAILS,
         PROVIDER_SCOPES.PLAYLIST_SONGS,
+        PROVIDER_SCOPES.ARTIST_SONGS,
+        PROVIDER_SCOPES.ALBUM_SONGS,
     ],
-    display_name = "Soundcloud",
-    icon = "assets/icon.png",
-    version = "2.1.2",
-    deps = [
-        "@com_github_antchfx_htmlquery//:htmlquery",
-        "@com_github_ovenoboyo_scdl_v2//pkg/soundcloud",
-        "@com_github_zackradisic_soundcloud_api//:soundcloud-api",
-        "@org_golang_google_protobuf//proto",
-        "@org_golang_google_protobuf//types/known/durationpb",
-        "@org_golang_google_protobuf//types/known/timestamppb",
-    ],
+    version = "2.2.0",
+    deps = all_crate_deps(),
+)
+
+rust_library(
+    name = "soundcloud_models",
+    srcs = ["src/models.rs"],
+    edition = "2024",
+    deps = all_crate_deps(),
+)
+
+rust_test(
+    name = "models_test",
+    srcs = ["tests/models_test.rs"],
+    edition = "2024",
+    deps = [":soundcloud_models"] + all_crate_deps(),
 )
 
 moounit_test(
