@@ -52,6 +52,7 @@ impl SpotifyExtension {
         extension.create_client_if_possible();
         extension.set_client_tokens();
         extension.init_soloist_port();
+        extension.init_soloist_audio_quality();
         extension.sync_account();
         extension.ensure_soloist_pairing();
         extension

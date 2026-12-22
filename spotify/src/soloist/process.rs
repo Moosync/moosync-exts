@@ -21,6 +21,7 @@ use super::parser::{
     is_another_session_running, is_bind_failure, is_error_line, next_candidate_port,
     parse_listening_port,
 };
+use super::prefs::apply_audio_quality_prefs;
 use super::provision::{
     SOLOIST_PROVISION_STATE, build_soloist_env, ensure_binary_downloaded, extract_aaudio_sink,
     refresh_soloist_binary, soloist_bin_path,
@@ -327,6 +328,23 @@ pub(super) fn spawn_soloist_daemon(
         );
         let _ = old_proc.kill();
     }
+    runtime.clear_connection_state();
+
+    let (quality, clear_on_default) = {
+        let session = runtime.session.lock().unwrap();
+        (session.audio_quality, session.clear_quality_on_default)
+    };
+    if let Err(err) =
+        apply_audio_quality_prefs(Path::new(SOLOIST_DATA_DIR), quality, clear_on_default)
+    {
+        warn!("Failed to apply Spotify Soloist audio quality preferences: {err}");
+    }
+    {
+        let mut session = runtime.session.lock().unwrap();
+        session.applied_audio_quality = Some(quality);
+        session.clear_quality_on_default = false;
+    }
+
     info!("Spawning Spotify Soloist on ws port {port}");
     let child = spawn_soloist_process(&args, &env, allow_retry_soloist)?;
 
@@ -653,7 +671,8 @@ pub(super) fn start_soloist(
         }
     };
 
-    if existing_running {
+    let needs_restart = runtime.pending_restart.swap(false, Ordering::SeqCst);
+    if existing_running && !needs_restart {
         if runtime.ws.lock().unwrap().is_some() {
             return Ok(false);
         }
@@ -673,6 +692,72 @@ pub(super) fn start_soloist(
     let port = runtime.port();
     spawn_soloist_daemon(runtime, port, api_key, !freshly_downloaded, false)?;
     Ok(false)
+}
+
+pub(super) fn restart_or_queue_for_quality_change(
+    runtime: &Arc<SoloistRuntime>,
+    is_premium: bool,
+    api_key: &str,
+) -> MoosyncResult<()> {
+    let (quality, applied, clear_on_default) = {
+        let session = runtime.session.lock().unwrap();
+        (
+            session.audio_quality,
+            session.applied_audio_quality,
+            session.clear_quality_on_default,
+        )
+    };
+
+    if !runtime.is_own_process_running() {
+        runtime.pending_restart.store(false, Ordering::SeqCst);
+        match apply_audio_quality_prefs(Path::new(SOLOIST_DATA_DIR), quality, clear_on_default) {
+            Ok(_) if clear_on_default => {
+                runtime.session.lock().unwrap().clear_quality_on_default = false;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!("Failed to apply Spotify Soloist audio quality preferences: {err}");
+            }
+        }
+        return Ok(());
+    }
+
+    if applied == Some(quality) && !clear_on_default {
+        runtime.pending_restart.store(false, Ordering::SeqCst);
+        return Ok(());
+    }
+
+    if runtime.is_playing() {
+        runtime.pending_restart.store(true, Ordering::SeqCst);
+        info!("Spotify Soloist is playing; queued restart for audio quality change");
+        return Ok(());
+    }
+
+    runtime.pending_restart.store(false, Ordering::SeqCst);
+    if !is_premium || api_key.is_empty() || runtime.session_lock_conflict.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    runtime.last_is_premium.store(is_premium, Ordering::SeqCst);
+    runtime.session.lock().unwrap().last_api_key = api_key.to_string();
+    runtime.restart_attempts.store(0, Ordering::SeqCst);
+    spawn_soloist_daemon(runtime, runtime.port(), api_key, false, false)
+}
+
+pub(super) fn restart_soloist_if_pending(runtime: &Arc<SoloistRuntime>) -> MoosyncResult<()> {
+    if !runtime.pending_restart.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    if !runtime.is_own_process_running() {
+        return Ok(());
+    }
+    let is_premium = runtime.last_is_premium.load(Ordering::SeqCst);
+    let api_key = runtime.session.lock().unwrap().last_api_key.clone();
+    if !is_premium || api_key.is_empty() || runtime.session_lock_conflict.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    runtime.restart_attempts.store(0, Ordering::SeqCst);
+    spawn_soloist_daemon(runtime, runtime.port(), &api_key, false, false)
 }
 
 pub(super) fn recover_soloist(runtime: &Arc<SoloistRuntime>) -> MoosyncResult<bool> {

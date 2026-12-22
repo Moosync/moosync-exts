@@ -36,6 +36,7 @@ pub struct SoloistPlaybackState {
     queued_song_id: Option<String>,
     activating: bool,
     was_playing: bool,
+    play_requested: bool,
     last_status_playing: bool,
     last_position_ms: u64,
     last_duration_ms: Option<u64>,
@@ -44,6 +45,10 @@ pub struct SoloistPlaybackState {
 impl SoloistPlaybackState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        (self.last_status_playing || self.play_requested) && self.expected_uri.is_some()
     }
 
     pub fn current_song_id(&self) -> Option<String> {
@@ -73,12 +78,14 @@ impl SoloistPlaybackState {
         self.queued_uri = None;
         self.queued_song_id = None;
         self.was_playing = false;
+        self.play_requested = false;
         self.last_status_playing = false;
         self.last_position_ms = 0;
         self.last_duration_ms = None;
     }
 
     pub fn on_play(&mut self, uri: Option<&str>, song_id: Option<&str>) {
+        self.play_requested = true;
         if let Some(track_uri) = uri {
             let same_expected = self.expected_uri.as_deref() == Some(track_uri);
             self.expected_uri = Some(track_uri.to_string());
@@ -97,6 +104,11 @@ impl SoloistPlaybackState {
             self.last_position_ms = 0;
             self.last_duration_ms = None;
         }
+    }
+
+    pub fn on_pause(&mut self) {
+        self.play_requested = false;
+        self.last_status_playing = false;
     }
 
     pub fn on_queue_next(&mut self, uri: &str, song_id: Option<&str>) {
@@ -122,6 +134,8 @@ impl SoloistPlaybackState {
         self.actual_uri = None;
         self.confirmed_uri = false;
         self.was_playing = false;
+        self.play_requested = false;
+        self.last_status_playing = false;
         self.activating = false;
     }
 
@@ -132,6 +146,7 @@ impl SoloistPlaybackState {
         self.queued_uri = None;
         self.queued_song_id = None;
         self.was_playing = false;
+        self.play_requested = false;
         self.last_status_playing = false;
         self.last_position_ms = 0;
         self.last_duration_ms = None;
@@ -237,7 +252,11 @@ impl SoloistPlaybackState {
                     self.was_playing = true;
                 }
             }
-            Some("paused" | "stopped" | "idle" | "buffering") => {
+            Some("paused" | "stopped" | "idle") => {
+                self.last_status_playing = false;
+                self.play_requested = false;
+            }
+            Some("buffering") => {
                 self.last_status_playing = false;
             }
             _ => {}
@@ -282,6 +301,8 @@ impl SoloistPlaybackState {
                 self.activating = false;
                 let was_active = is_active.swap(false, Ordering::SeqCst);
                 self.was_playing = false;
+                self.play_requested = false;
+                self.last_status_playing = false;
                 if was_active && self.expected_uri.is_some() {
                     actions.push(SoloistAction::EmitPause);
                 }

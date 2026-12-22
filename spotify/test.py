@@ -29,6 +29,8 @@ from core.types.protos.extensions_pb2 import (
     HttpRequest,
     HttpResponse,
     HttpResult,
+    KillProcessRequest,
+    KillProcessResponse,
     LoadingEvent,
     MainCommand,
     MainCommandResponse,
@@ -51,6 +53,9 @@ from core.types.protos.extensions_pb2 import (
     PlayerSetVolumeResponse,
     PlayerStopRequest,
     PlayerStopResponse,
+    PreferenceArgs,
+    PreferenceChangedRequest,
+    PreferenceChangedResponse,
     PreferenceData,
     ProcessEventRequest,
     ProcessOutput,
@@ -82,6 +87,7 @@ from core.types.protos.extensions_pb2 import (
 )
 from core.types.protos.preferences_pb2 import (
     PreferenceItem,
+    PreferenceOption,
     PreferenceType,
     PreferenceValue,
     StatusDot,
@@ -204,6 +210,21 @@ def entry(moounit: Moounit):
     moounit.expect_command(
         MainCommand(
             get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.replay_ignore(
+        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
+        ignore_fields=["register_user_preference.prefs"],
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
                 data=PreferenceData(key="client_secret")
             )
         ),
@@ -269,6 +290,21 @@ def configured_entry(moounit: Moounit):
         MainCommandResponse(
             get_preference=GetPreferenceResponse(data=PreferenceData())
         ),
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.replay_ignore(
+        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
+        ignore_fields=["register_user_preference.prefs"],
     )
     moounit.expect_command(
         MainCommand(
@@ -369,6 +405,21 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
                 )
             )
         ),
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.replay_ignore(
+        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
+        ignore_fields=["register_user_preference.prefs"],
     )
     if request.node.name in ("test_soloist_pairing", "test_soloist_playback"):
         moounit.expect_command(
@@ -1029,6 +1080,17 @@ def test_logout_clears_playlists(moounit: Moounit):
     moounit.expect_command(
         MainCommand(
             get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
                 data=PreferenceData(key="soloist_api_key")
             )
         ),
@@ -1169,6 +1231,26 @@ def test_logout_clears_playlists(moounit: Moounit):
                         subtitle="WebSocket port for Spotify Soloist (default: 9090)",
                         value=PreferenceValue(string_value="9090"),
                         default=PreferenceValue(string_value="9090"),
+                    ),
+                    PreferenceItem(
+                        pref_type=PreferenceType.PREFERENCE_TYPE_DROPDOWN_GROUP,
+                        title="Soloist Audio Quality",
+                        id="soloist_audio_quality",
+                        subtitle=(
+                            "Audio streaming quality for Spotify Soloist "
+                            "(applied on next restart or track)"
+                        ),
+                        options=[
+                            PreferenceOption(id="default", label="Default (Spotify)"),
+                            PreferenceOption(id="normal", label="Normal (96 kbps)"),
+                            PreferenceOption(id="high", label="High (160 kbps)"),
+                            PreferenceOption(
+                                id="very_high", label="Very High (320 kbps)"
+                            ),
+                            PreferenceOption(id="lossless", label="Lossless (FLAC)"),
+                        ],
+                        value=PreferenceValue(string_value="default"),
+                        default=PreferenceValue(string_value="default"),
                     ),
                 ]
             )
@@ -3205,6 +3287,12 @@ def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> M
             "register_user_preference.prefs[4].subtitle",
             "register_user_preference.prefs[4].value",
             "register_user_preference.prefs[4].default",
+            "register_user_preference.prefs[5].pref_type",
+            "register_user_preference.prefs[5].title",
+            "register_user_preference.prefs[5].subtitle",
+            "register_user_preference.prefs[5].options",
+            "register_user_preference.prefs[5].value",
+            "register_user_preference.prefs[5].default",
         ],
     )
 
@@ -3257,6 +3345,17 @@ def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> M
             )
         ),
         times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(data=PreferenceData())
+        ),
+        times=1,
     )
     moounit.expect_command(
         MainCommand(
@@ -3364,6 +3463,7 @@ def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> M
                     PreferenceItem(id="client_secret"),
                     PreferenceItem(id="soloist_api_key"),
                     PreferenceItem(id="soloist_ws_port"),
+                    PreferenceItem(id="soloist_audio_quality"),
                 ]
             )
         ),
@@ -3986,4 +4086,254 @@ def test_moounit_soloist_seek_near_end_then_pause_at_zero_emits_ended(
             "position": {"position_ms": 0},
         },
     )
+    _assert_no_pending_expectations(entry)
+
+
+def _change_audio_quality(entry: Moounit, quality_value: str):
+    entry.expect_command(
+        MainCommand(
+            get_preference=GetPreferenceRequest(
+                data=PreferenceData(key="soloist_audio_quality")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=GetPreferenceResponse(
+                data=PreferenceData(
+                    key="soloist_audio_quality",
+                    value=Value(string_value=quality_value),
+                )
+            )
+        ),
+        times=1,
+    )
+    resp = entry.send_command(
+        ExtensionCommand(
+            preference_changed=PreferenceChangedRequest(
+                preference=PreferenceArgs(key="soloist_audio_quality")
+            )
+        )
+    )
+    assert resp == ExtensionCommandResponse(
+        preference_changed=PreferenceChangedResponse()
+    )
+
+
+def _expect_soloist_restart(
+    entry: Moounit,
+    *,
+    old_process_id: int = 1,
+    new_process_id: int = 2,
+    new_conn_id: int = 2,
+):
+    entry.expect_command(
+        MainCommand(kill_process=KillProcessRequest(process_id=old_process_id)),
+        MainCommandResponse(kill_process=KillProcessResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            spawn_process=SpawnProcessRequest(path="/cache/bin/soloist_v1.4.0_test")
+        ),
+        MainCommandResponse(
+            spawn_process=SpawnProcessResponse(
+                process_id=new_process_id, pid=1234 + new_process_id
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_process_status=GetProcessStatusRequest(process_id=new_process_id)
+        ),
+        MainCommandResponse(
+            get_process_status=GetProcessStatusResponse(is_running=True)
+        ),
+        times=-1,
+    )
+    entry.expect_command(
+        MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+        MainCommandResponse(ws_connect=WsConnectResponse(connection_id=new_conn_id)),
+        times=1,
+    )
+    _expect_ws_send(entry, "get_state", connection_id=new_conn_id)
+
+
+def _seed_user_prefs(entry: Moounit, content: str = "audio.normalize_v2=true\n") -> str:
+    data_dir = entry._mapped_paths["/cache/soloist_data"]
+    user_dir = os.path.join(data_dir, "settings", "Users", "testuser-user")
+    os.makedirs(user_dir, exist_ok=True)
+    prefs_path = os.path.join(user_dir, "prefs")
+    with open(prefs_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return prefs_path
+
+
+def _read_global_prefs(entry: Moounit) -> str:
+    data_dir = entry._mapped_paths["/cache/soloist_data"]
+    with open(os.path.join(data_dir, "settings", "prefs"), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _read_file(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def test_moounit_soloist_audio_quality_restarts_immediately_when_idle(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    user_prefs = _seed_user_prefs(entry, "audio.normalize_v2=true\n")
+
+    _expect_soloist_restart(entry, old_process_id=1, new_process_id=2, new_conn_id=2)
+    _change_audio_quality(entry, "lossless")
+
+    global_content = _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration=5" in global_content
+    assert "audio.play_bitrate_non_metered_enumeration=5" in global_content
+    assert "audio.play_bitrate_non_metered_migrated=true" in global_content
+
+    user_content = _read_file(user_prefs)
+    assert user_content.startswith("audio.normalize_v2=true\n")
+    assert "audio.play_bitrate_enumeration=5" in user_content
+    assert "audio.play_bitrate_non_metered_enumeration=5" in user_content
+    assert "audio.play_bitrate_non_metered_migrated=true" in user_content
+
+    # Stale close event from connection 1 must not clobber connection 2.
+    entry.send_command(
+        ExtensionCommand(
+            ws_event=WsEventRequest(
+                connection_id=1,
+                closed=WsClosed(code=1006, reason="old socket closed"),
+            )
+        )
+    )
+    _expect_ws_send(entry, "pause", connection_id=2)
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    entry.send_command(ExtensionCommand(player_pause=PlayerPauseRequest()))
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_audio_quality_queues_restart_while_playing_and_restarts_on_track_end(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    user_prefs = _seed_user_prefs(entry, "audio.normalize_v2=true\n")
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    # No kill/spawn expectations: must NOT restart while playing.
+    _change_audio_quality(entry, "very_high")
+
+    # Gapless queueing must be suppressed while a restart is queued.
+    q_ret = entry.send_command(
+        ExtensionCommand(
+            player_queue_next_track=PlayerQueueNextTrackRequest(
+                src="spotify:track:track_b"
+            )
+        )
+    )
+    assert q_ret.player_queue_next_track.queued is False
+
+    _expect_player_event(
+        entry, PlayerEvent(ended="app.moosync.spotify:spotify:track:track_a")
+    )
+    _expect_soloist_restart(entry, old_process_id=1, new_process_id=2, new_conn_id=2)
+    _send_ws_event(
+        entry,
+        {
+            "type": "playback_state",
+            "device_name": "Moosync",
+            "is_active": True,
+            "logged_in": True,
+            "status": "idle",
+            "item": {"uri": ""},
+            "position": {"position_ms": 0},
+        },
+    )
+
+    assert "audio.play_bitrate_enumeration=4" in _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration=4" in _read_file(user_prefs)
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_audio_quality_queued_restart_runs_before_next_song_on_load_track(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    user_prefs = _seed_user_prefs(entry)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _change_audio_quality(entry, "high")
+
+    _expect_soloist_restart(entry, old_process_id=1, new_process_id=2, new_conn_id=2)
+    _expect_player_event(entry, PlayerEvent(loading=LoadingEvent()))
+    entry.send_command(
+        ExtensionCommand(
+            player_load_track=PlayerLoadTrackRequest(src="spotify:track:track_b")
+        )
+    )
+
+    assert "audio.play_bitrate_enumeration=3" in _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration=3" in _read_file(user_prefs)
+
+    _expect_ws_send(entry, "activate", connection_id=2)
+    _expect_ws_send(entry, "play", uri="spotify:track:track_b", connection_id=2)
+    _expect_player_event(entry, PlayerEvent(play=True))
+    entry.send_command(ExtensionCommand(player_play=PlayerPlayRequest()))
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_audio_quality_queued_restart_runs_on_stop(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    user_prefs = _seed_user_prefs(entry)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _change_audio_quality(entry, "normal")
+
+    _expect_ws_send(entry, "pause", connection_id=1)
+    _expect_soloist_restart(entry, old_process_id=1, new_process_id=2, new_conn_id=2)
+    entry.send_command(ExtensionCommand(player_stop=PlayerStopRequest()))
+
+    assert "audio.play_bitrate_enumeration=2" in _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration=2" in _read_file(user_prefs)
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_audio_quality_reverts_to_default_clears_prefs(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    user_prefs = _seed_user_prefs(entry, "audio.normalize_v2=true\n")
+
+    _expect_soloist_restart(entry, old_process_id=1, new_process_id=2, new_conn_id=2)
+    _change_audio_quality(entry, "lossless")
+    assert "audio.play_bitrate_enumeration=5" in _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration=5" in _read_file(user_prefs)
+
+    _expect_soloist_restart(entry, old_process_id=2, new_process_id=3, new_conn_id=3)
+    _change_audio_quality(entry, "default")
+    global_content = _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration" not in global_content
+    assert "audio.play_bitrate_non_metered_enumeration" not in global_content
+    assert "audio.play_bitrate_non_metered_migrated" not in global_content
+
+    user_content = _read_file(user_prefs)
+    assert user_content == "audio.normalize_v2=true\n"
+    _assert_no_pending_expectations(entry)
+
+
+def test_moounit_soloist_audio_quality_restarts_immediately_when_paused(
+    moounit: Moounit,
+):
+    entry = _boot_soloist_entry(moounit)
+    user_prefs = _seed_user_prefs(entry)
+    _login_and_start_track(entry, "spotify:track:track_a", duration_ms=180000)
+
+    _expect_ws_send(entry, "pause", connection_id=1)
+    _expect_player_event(entry, PlayerEvent(pause=True))
+    entry.send_command(ExtensionCommand(player_pause=PlayerPauseRequest()))
+
+    _expect_soloist_restart(entry, old_process_id=1, new_process_id=2, new_conn_id=2)
+    _change_audio_quality(entry, "lossless")
+
+    assert "audio.play_bitrate_enumeration=5" in _read_global_prefs(entry)
+    assert "audio.play_bitrate_enumeration=5" in _read_file(user_prefs)
     _assert_no_pending_expectations(entry)

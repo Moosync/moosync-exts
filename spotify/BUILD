@@ -248,6 +248,19 @@ rust_test(
     deps = [":soloist_parser"],
 )
 
+rust_library(
+    name = "soloist_prefs",
+    srcs = ["src/soloist/prefs.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "soloist_prefs_test",
+    srcs = ["tests/soloist_prefs_test.rs"],
+    edition = "2024",
+    deps = [":soloist_prefs"],
+)
+
 rust_test(
     name = "soloist_state_test",
     srcs = [

@@ -13,9 +13,9 @@ use moosync_edk::{
 
 use crate::SpotifyExtension;
 use crate::config::{
-    PREF_CLIENT_ID, PREF_CLIENT_SECRET, PREF_SOLOIST_API_KEY, PREF_SOLOIST_WS_PORT, clear_tokens,
-    is_pref_key, load_soloist_api_key, load_soloist_port, load_spotify_config, load_tokens,
-    save_tokens,
+    PREF_CLIENT_ID, PREF_CLIENT_SECRET, PREF_SOLOIST_API_KEY, PREF_SOLOIST_AUDIO_QUALITY,
+    PREF_SOLOIST_WS_PORT, clear_tokens, is_pref_key, load_soloist_api_key,
+    load_soloist_audio_quality, load_soloist_port, load_spotify_config, load_tokens, save_tokens,
 };
 use crate::guidance::{
     MISSING_CREDENTIALS_INSTRUCTIONS, PairingOutcome, is_hash_mismatch_error,
@@ -68,6 +68,11 @@ impl SpotifyExtension {
 
     pub(crate) fn init_soloist_port(&self) {
         self.soloist_player.set_port(load_soloist_port());
+    }
+
+    pub(crate) fn init_soloist_audio_quality(&self) {
+        self.soloist_player
+            .set_audio_quality(load_soloist_audio_quality(), false);
     }
 
     pub(crate) fn is_premium(&self) -> bool {
@@ -166,6 +171,17 @@ impl PreferenceEvents for SpotifyExtension {
         } else if is_pref_key(&pref.key, PREF_SOLOIST_API_KEY) {
             self.soloist_player.clear_session_lock_conflict();
             self.ensure_soloist_pairing();
+            self.update_soloist_status();
+        } else if is_pref_key(&pref.key, PREF_SOLOIST_AUDIO_QUALITY) {
+            let quality = load_soloist_audio_quality();
+            self.soloist_player.set_audio_quality(quality, true);
+            let api_key = load_soloist_api_key();
+            if let Err(err) = self
+                .soloist_player
+                .restart_or_queue_for_quality_change(self.is_premium(), &api_key)
+            {
+                warn!("Failed to apply soloist audio quality change: {}", err);
+            }
             self.update_soloist_status();
         } else if is_pref_key(&pref.key, PREF_CLIENT_ID)
             || is_pref_key(&pref.key, PREF_CLIENT_SECRET)

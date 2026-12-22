@@ -75,8 +75,9 @@ fn execute_soloist_actions(
     actions: Vec<SoloistAction>,
     client: &WebSocketClient,
     pause_cmd: &str,
-    runtime: &SoloistRuntime,
+    runtime: &Arc<SoloistRuntime>,
 ) {
+    let mut track_ended = false;
     for action in actions {
         match action {
             SoloistAction::SendPause => {
@@ -97,6 +98,7 @@ fn execute_soloist_actions(
                 if !song_id.is_empty() {
                     emit_player_event(player_event::Event::Ended(song_id));
                 }
+                track_ended = true;
             }
             SoloistAction::EmitTimeUpdate(ms) => {
                 emit_player_event(player_event::Event::TimeUpdate(duration_to_proto(
@@ -105,13 +107,19 @@ fn execute_soloist_actions(
             }
         }
     }
+
+    if track_ended
+        && let Err(err) = super::process::restart_soloist_if_pending(runtime)
+    {
+        warn!("Failed to restart Spotify Soloist after track ended: {err}");
+    }
 }
 
 fn handle_ws_message(
     text: &str,
     client: &WebSocketClient,
     pause_cmd: &str,
-    runtime: &SoloistRuntime,
+    runtime: &Arc<SoloistRuntime>,
 ) {
     let Ok(resp) = serde_json::from_str::<SoloistWsResponse>(text) else {
         return;
@@ -135,9 +143,13 @@ pub(super) fn connect_socket_once(runtime: &Arc<SoloistRuntime>, port: u16) -> M
         .map_err(|e| MoosyncError::String(e.to_string()))?;
 
     let client = WebSocketClient::connect(&ws_url)?;
+    let conn_id = client.connection_id;
     let client_for_msg = client.clone();
     let runtime_for_msg = Arc::clone(runtime);
     client.on_message(move |msg| {
+        if !runtime_for_msg.is_current_ws(conn_id) {
+            return;
+        }
         if let WebSocketMessage::Text(text) = msg {
             info!("Received msg from Soloist WebSocket: {text}");
             handle_ws_message(
@@ -151,6 +163,9 @@ pub(super) fn connect_socket_once(runtime: &Arc<SoloistRuntime>, port: u16) -> M
 
     let runtime_for_close = Arc::clone(runtime);
     client.on_close(move |event| {
+        if !runtime_for_close.is_current_ws(conn_id) {
+            return;
+        }
         warn!("Soloist WebSocket closed: {:?}", event);
         *runtime_for_close.ws.lock().unwrap() = None;
         runtime_for_close.is_active.store(false, Ordering::SeqCst);

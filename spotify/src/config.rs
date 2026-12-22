@@ -6,19 +6,22 @@ use moosync_edk::{
         ListValue, Struct as ProtoStruct, Value as ProtoValue, value::Kind,
     },
     types::{
-        GetPreferenceRequest, GetSecureRequest, PreferenceData, PreferenceItem, PreferenceType,
-        PreferenceValue, RegisterUserPreferenceRequest, SetSecureRequest, preference_value,
+        GetPreferenceRequest, GetSecureRequest, PreferenceData, PreferenceItem, PreferenceOption,
+        PreferenceType, PreferenceValue, RegisterUserPreferenceRequest, SetSecureRequest,
+        preference_value,
     },
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value as JsonValue};
 
 use crate::official_api::{SpotifyConfig, TokenHolder};
+use crate::soloist::SoloistAudioQuality;
 
 pub const PREF_CLIENT_ID: &str = "client_id";
 pub const PREF_CLIENT_SECRET: &str = "client_secret";
 pub const PREF_SOLOIST_API_KEY: &str = "soloist_api_key";
 pub const PREF_SOLOIST_WS_PORT: &str = "soloist_ws_port";
+pub const PREF_SOLOIST_AUDIO_QUALITY: &str = "soloist_audio_quality";
 pub const PREF_TOKENS: &str = "tokens";
 pub const DEFAULT_SOLOIST_PORT: u16 = 9090;
 
@@ -66,6 +69,30 @@ pub fn register_prefs(status_item: PreferenceItem) -> MoosyncResult<()> {
                 }),
                 default: Some(PreferenceValue {
                     value: Some(preference_value::Value::StringValue(default_port)),
+                }),
+                ..Default::default()
+            },
+            PreferenceItem {
+                pref_type: PreferenceType::DropdownGroup as i32,
+                title: "Soloist Audio Quality".into(),
+                id: PREF_SOLOIST_AUDIO_QUALITY.into(),
+                subtitle: "Audio streaming quality for Spotify Soloist (applied on next restart or track)".into(),
+                options: SoloistAudioQuality::ALL
+                    .iter()
+                    .map(|quality| PreferenceOption {
+                        id: quality.as_str().into(),
+                        label: quality.label().into(),
+                    })
+                    .collect(),
+                value: Some(PreferenceValue {
+                    value: Some(preference_value::Value::StringValue(
+                        SoloistAudioQuality::Default.as_str().into(),
+                    )),
+                }),
+                default: Some(PreferenceValue {
+                    value: Some(preference_value::Value::StringValue(
+                        SoloistAudioQuality::Default.as_str().into(),
+                    )),
                 }),
                 ..Default::default()
             },
@@ -195,6 +222,20 @@ pub fn load_soloist_port() -> u16 {
     .and_then(|d| cast_prefdata::<String>(d).ok().flatten())
     .and_then(|s| s.parse::<u16>().ok())
     .unwrap_or(DEFAULT_SOLOIST_PORT)
+}
+
+pub fn load_soloist_audio_quality() -> SoloistAudioQuality {
+    get_preference(GetPreferenceRequest {
+        data: Some(PreferenceData {
+            key: PREF_SOLOIST_AUDIO_QUALITY.into(),
+            ..Default::default()
+        }),
+    })
+    .ok()
+    .and_then(|r| r.data)
+    .and_then(|d| cast_prefdata::<String>(d).ok().flatten())
+    .map(|value| SoloistAudioQuality::from_str_or_default(&value))
+    .unwrap_or_default()
 }
 
 fn cast_prefdata<T: DeserializeOwned>(prefs: PreferenceData) -> MoosyncResult<Option<T>> {

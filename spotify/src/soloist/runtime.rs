@@ -15,6 +15,7 @@ use moosync_edk::{
 
 use super::binary_paths::{SOLOIST_BIN_DIR, cleanup_all_soloist_binaries};
 use super::parser::DEFAULT_WS_PORT;
+use super::prefs::SoloistAudioQuality;
 use super::state::SoloistPlaybackState;
 
 pub const AAUDIO_SINK_BIN_PATH: &str = "/cache/bin/aaudio_sink";
@@ -41,6 +42,9 @@ pub(super) struct SoloistSession {
     pub(super) pending_uri: Option<String>,
     pub(super) pending_song_id: Option<String>,
     pub(super) last_api_key: String,
+    pub(super) audio_quality: SoloistAudioQuality,
+    pub(super) applied_audio_quality: Option<SoloistAudioQuality>,
+    pub(super) clear_quality_on_default: bool,
 }
 
 pub(super) struct SoloistRuntime {
@@ -55,6 +59,7 @@ pub(super) struct SoloistRuntime {
     pub(super) ws_ready: AtomicBool,
     pub(super) gapless_enabled: AtomicBool,
     pub(super) pending_play: AtomicBool,
+    pub(super) pending_restart: AtomicBool,
     pub(super) last_is_premium: AtomicBool,
     pub(super) session_lock_conflict: AtomicBool,
     pub(super) restart_attempts: AtomicU32,
@@ -81,12 +86,16 @@ impl SoloistRuntime {
                 pending_uri: None,
                 pending_song_id: None,
                 last_api_key: String::new(),
+                audio_quality: SoloistAudioQuality::Default,
+                applied_audio_quality: None,
+                clear_quality_on_default: false,
             }),
             is_active: AtomicBool::new(false),
             awaiting_auth: AtomicBool::new(false),
             ws_ready: AtomicBool::new(false),
             gapless_enabled: AtomicBool::new(true),
             pending_play: AtomicBool::new(false),
+            pending_restart: AtomicBool::new(false),
             last_is_premium: AtomicBool::new(false),
             session_lock_conflict: AtomicBool::new(false),
             restart_attempts: AtomicU32::new(0),
@@ -192,6 +201,30 @@ impl SoloistRuntime {
 
     pub(super) fn set_port(&self, port: u16) {
         self.session.lock().unwrap().port = port;
+    }
+
+    pub(super) fn set_audio_quality(&self, quality: SoloistAudioQuality, explicit_change: bool) {
+        let mut session = self.session.lock().unwrap();
+        session.audio_quality = quality;
+        if quality != SoloistAudioQuality::Default {
+            session.clear_quality_on_default = false;
+        } else if explicit_change {
+            session.clear_quality_on_default = true;
+        }
+    }
+
+    pub(super) fn is_playing(&self) -> bool {
+        self.is_own_process_running()
+            && (self.playback.lock().unwrap().is_playing()
+                || self.pending_play.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn is_current_ws(&self, connection_id: u64) -> bool {
+        self.ws
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|client| client.connection_id == connection_id)
     }
 
     pub(super) fn clear_connection_state(&self) {

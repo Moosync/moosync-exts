@@ -2,6 +2,7 @@ mod binary_paths;
 mod downloader;
 pub mod elf_align;
 mod parser;
+mod prefs;
 mod process;
 mod protocol;
 mod provision;
@@ -17,8 +18,10 @@ use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::duration_to_proto,
     types::{Duration as ProtoDuration, LoadingEvent, PreferenceItem, Song, player_event},
+    warn,
 };
 
+pub use prefs::SoloistAudioQuality;
 use protocol::SoloistWsCommand;
 use runtime::SoloistRuntime;
 pub use runtime::SoloistStatus;
@@ -66,6 +69,18 @@ impl SoloistPlayer {
         self.runtime.set_port(port);
     }
 
+    pub fn set_audio_quality(&self, quality: SoloistAudioQuality, explicit_change: bool) {
+        self.runtime.set_audio_quality(quality, explicit_change);
+    }
+
+    pub fn restart_or_queue_for_quality_change(
+        &self,
+        is_premium: bool,
+        api_key: &str,
+    ) -> MoosyncResult<()> {
+        process::restart_or_queue_for_quality_change(&self.runtime, is_premium, api_key)
+    }
+
     pub fn start_pairing_mode(&self, is_premium: bool, api_key: &str) -> MoosyncResult<()> {
         process::start_pairing_mode(&self.runtime, is_premium, api_key)
     }
@@ -104,6 +119,7 @@ impl SoloistPlayer {
     pub fn queue_next_track(&self, src: &str, song: Option<&Song>) -> MoosyncResult<bool> {
         if !self.runtime.gapless_enabled.load(Ordering::SeqCst)
             || !self.runtime.is_active.load(Ordering::SeqCst)
+            || self.runtime.pending_restart.load(Ordering::SeqCst)
         {
             return Ok(false);
         }
@@ -177,6 +193,7 @@ impl SoloistPlayer {
     }
 
     pub fn pause(&self) -> MoosyncResult<()> {
+        self.runtime.playback.lock().unwrap().on_pause();
         self.send_command(&SoloistWsCommand::new("pause"))?;
         emit_player_event(player_event::Event::Pause(true));
         Ok(())
@@ -191,6 +208,9 @@ impl SoloistPlayer {
         }
         self.runtime.playback.lock().unwrap().on_stop();
         self.send_command(&SoloistWsCommand::new("pause"))?;
+        if let Err(err) = process::restart_soloist_if_pending(&self.runtime) {
+            warn!("Failed to restart Spotify Soloist after stop: {err}");
+        }
         Ok(())
     }
 

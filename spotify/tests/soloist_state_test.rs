@@ -667,3 +667,87 @@ fn test_on_disconnect_clears_actual_uri_so_recovery_sends_expected_uri() {
         Some("spotify:track:track_a")
     );
 }
+
+#[test]
+fn test_is_playing_tracks_playback_lifecycle() {
+    let mut state = SoloistPlaybackState::new();
+    let is_active = AtomicBool::new(true);
+    let awaiting_auth = AtomicBool::new(false);
+
+    assert!(!state.is_playing());
+
+    state.on_play(Some("spotify:track:track_a"), None);
+    assert!(state.is_playing());
+
+    state.handle_response(
+        parse_event(r#"{"type":"playback_changed","status":"buffering"}"#),
+        &is_active,
+        &awaiting_auth,
+        DEVICE,
+    );
+    assert!(state.is_playing());
+
+    state.handle_response(
+        parse_event(
+            r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000}}"#,
+        ),
+        &is_active,
+        &awaiting_auth,
+        DEVICE,
+    );
+    assert!(state.is_playing());
+
+    state.on_pause();
+    assert!(!state.is_playing());
+
+    state.on_play(None, None);
+    assert!(state.is_playing());
+
+    state.handle_response(
+        parse_event(r#"{"type":"playback_changed","status":"paused"}"#),
+        &is_active,
+        &awaiting_auth,
+        DEVICE,
+    );
+    assert!(!state.is_playing());
+
+    state.on_play(Some("spotify:track:track_a"), None);
+    assert!(state.is_playing());
+    state.handle_response(
+        parse_event(r#"{"type":"device_changed","is_active":false,"device_name":"Moosync"}"#),
+        &is_active,
+        &awaiting_auth,
+        DEVICE,
+    );
+    assert!(!state.is_playing());
+
+    is_active.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.on_play(Some("spotify:track:track_a"), None);
+    state.handle_response(
+        parse_event(
+            r#"{"type":"playback_changed","status":"playing","is_active":true,"item":{"uri":"spotify:track:track_a","duration_ms":180000}}"#,
+        ),
+        &is_active,
+        &awaiting_auth,
+        DEVICE,
+    );
+    assert!(state.is_playing());
+
+    state.handle_response(
+        parse_event(r#"{"type":"playback_changed","status":"idle","item":{"uri":""}}"#),
+        &is_active,
+        &awaiting_auth,
+        DEVICE,
+    );
+    assert!(!state.is_playing());
+
+    state.on_play(Some("spotify:track:track_b"), None);
+    assert!(state.is_playing());
+    state.on_stop();
+    assert!(!state.is_playing());
+
+    state.on_play(Some("spotify:track:track_c"), None);
+    assert!(state.is_playing());
+    state.on_disconnect();
+    assert!(!state.is_playing());
+}
