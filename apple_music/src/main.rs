@@ -11,8 +11,8 @@ use moosync_edk::{
     handler::register_extension,
     info,
     types::{
-        CustomRequest, CustomRequestResponse, ExtensionAccountDetail, GetSecureRequest,
-        OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
+        CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
+        GetSecureRequest, OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceData, PreferenceItem,
         PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
@@ -22,6 +22,7 @@ use moosync_edk::{
         RequestedRecommendationsRequest, RequestedRecommendationsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
         RequestedSongFromIdResponse, SearchResult, SetAccountRequest, SetSecureRequest, Song,
+        WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
     },
 };
 
@@ -36,9 +37,22 @@ use utils::{
 };
 
 const MEDIA_USER_TOKEN_KEY: &str = "media_user_token";
+const MEDIA_USER_TOKEN_COOKIE: &str = "media-user-token";
+const APPLE_MUSIC_ORIGIN: &str = "https://music.apple.com";
 const APPLE_MUSIC_LOGIN_URL: &str = "https://music.apple.com/login";
 const APPLE_MUSIC_OAUTH_ROUTE: &str = "applemusic";
-const LOGIN_INSTRUCTIONS: &str = "Sign in at https://music.apple.com, copy the `media-user-token` cookie from DevTools, and paste it in Apple Music extension preferences.";
+
+fn extract_captured_media_user_token(captured_keys: &[CapturedWebviewKey]) -> Option<String> {
+    captured_keys
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.storage == WebviewStorageKind::WebviewStorageCookie as i32
+                && entry.key == MEDIA_USER_TOKEN_COOKIE
+                && !entry.value.trim().is_empty()
+        })
+        .map(|entry| entry.value.trim().to_string())
+}
 
 struct AppleMusic {
     client: AppleMusicClient,
@@ -152,7 +166,19 @@ impl Accounts for AppleMusic {
             return Ok(PerformAccountLoginResponse {
                 url: APPLE_MUSIC_LOGIN_URL.into(),
                 device_code: None,
-                extra_content: Some(LOGIN_INSTRUCTIONS.into()),
+                extra_content: None,
+                webview: Some(WebviewLoginConfig {
+                    completion_url_prefix: None,
+                    keys: vec![WebviewKeySelector {
+                        storage: WebviewStorageKind::WebviewStorageCookie as i32,
+                        origin: APPLE_MUSIC_ORIGIN.into(),
+                        key: MEDIA_USER_TOKEN_COOKIE.into(),
+                        database: None,
+                        store: None,
+                    }],
+                    auto_complete_on_keys: Some(true),
+                    user_agent: None,
+                }),
             });
         }
 
@@ -171,11 +197,15 @@ impl Accounts for AppleMusic {
             url: String::new(),
             device_code: None,
             extra_content: None,
+            webview: None,
         })
     }
 
     fn oauth_callback(&self, req: OauthCallbackRequest) -> MoosyncResult<OauthCallbackResponse> {
-        self.apply_user_token(&req.callback_uri)?;
+        let token = extract_captured_media_user_token(&req.captured_keys)
+            .or_else(|| extract_media_user_token(&req.callback_uri))
+            .ok_or("Apple Music login did not capture the media-user-token cookie")?;
+        self.apply_user_token(&token)?;
         Ok(OauthCallbackResponse {
             extra_content: None,
         })

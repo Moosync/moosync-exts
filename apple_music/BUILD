@@ -18,6 +18,14 @@ rust_extension(
         "*",
     ],
     allowed_paths = {},
+    webview_keys = [
+        {
+            "storage": "cookie",
+            "origin": "https://music.apple.com",
+            "key": "media-user-token",
+            "justification": "Authenticate with Apple Music to access your library playlists and stream full tracks",
+        },
+    ],
     scopes = [
         PROVIDER_SCOPES.SEARCH,
         PROVIDER_SCOPES.PLAYLISTS,

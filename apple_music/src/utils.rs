@@ -127,6 +127,13 @@ pub fn extract_media_user_token(input: &str) -> Option<String> {
         }
     }
 
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("moosync://")
+    {
+        return None;
+    }
+
     non_empty(trimmed)
 }
 

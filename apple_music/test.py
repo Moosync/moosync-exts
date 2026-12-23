@@ -1,4 +1,5 @@
 # pylint: disable=no-member,unused-import
+import json
 import os
 import re
 import shutil
@@ -9,6 +10,8 @@ import pytest
 from google.protobuf.struct_pb2 import Value
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
+    BatchHttpResponse,
+    CapturedWebviewKey,
     ExtensionAccountDetail,
     ExtensionCommand,
     ExtensionProviderScope,
@@ -16,6 +19,9 @@ from core.types.protos.extensions_pb2 import (
     GetCacheResponse,
     GetSecureRequest,
     GetSecureResponse,
+    HttpRequest,
+    HttpResponse,
+    HttpResult,
     MainCommand,
     MainCommandResponse,
     OauthCallbackRequest,
@@ -36,6 +42,8 @@ from core.types.protos.extensions_pb2 import (
     SetAccountRequest,
     SetAccountResponse,
     SetCacheRequest,
+    WebviewKeySelector,
+    WebviewStorageKind,
 )
 from core.types.protos.songs_pb2 import (
     Album,
@@ -215,6 +223,16 @@ def test_get_provider_scopes(entry: Moounit):
     assert scopes == expected
 
 
+def test_manifest_webview_permissions(entry: Moounit):
+    webview_keys = list(entry.manifest.permissions.webview_keys)
+    assert len(webview_keys) == 1
+    perm = webview_keys[0]
+    assert perm.storage == WebviewStorageKind.WEBVIEW_STORAGE_COOKIE
+    assert perm.origin == "https://music.apple.com"
+    assert perm.key == "media-user-token"
+    assert perm.justification
+
+
 def test_login_flow(entry: Moounit):
     pre_account = entry.accounts.get("apple_music")
     assert pre_account is not None
@@ -227,7 +245,16 @@ def test_login_flow(entry: Moounit):
     )
     assert ret.HasField("perform_account_login")
     assert ret.perform_account_login.url == "https://music.apple.com/login"
-    assert ret.perform_account_login.extra_content
+    assert ret.perform_account_login.HasField("webview")
+    webview = ret.perform_account_login.webview
+    assert webview.auto_complete_on_keys is True
+    assert list(webview.keys) == [
+        WebviewKeySelector(
+            storage=WebviewStorageKind.WEBVIEW_STORAGE_COOKIE,
+            origin="https://music.apple.com",
+            key="media-user-token",
+        )
+    ]
 
     token = MEDIA_USER_TOKEN
     if IS_RECORD_MODE and not token:
@@ -263,7 +290,19 @@ def test_login_flow(entry: Moounit):
             os.remove(code_file)
 
     cb_ret = entry.send_command(
-        ExtensionCommand(oauth_callback=OauthCallbackRequest(callback_uri=token))
+        ExtensionCommand(
+            oauth_callback=OauthCallbackRequest(
+                callback_uri="https://music.apple.com/us/browse",
+                captured_keys=[
+                    CapturedWebviewKey(
+                        storage=WebviewStorageKind.WEBVIEW_STORAGE_COOKIE,
+                        origin="https://music.apple.com",
+                        key="media-user-token",
+                        value=token,
+                    )
+                ],
+            )
+        )
     )
     assert cb_ret.HasField("oauth_callback")
 
@@ -278,6 +317,203 @@ def test_login_flow(entry: Moounit):
     assert account.bg_color == "#FA233B"
     assert account.logged_in is True
     assert account.username == "Apple Music User"
+
+    pl_ret = entry.send_command(
+        ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+    )
+    assert pl_ret.HasField("requested_playlists")
+
+
+def test_oauth_callback_without_captured_token_fails(entry: Moounit):
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(
+                oauth_callback=OauthCallbackRequest(
+                    callback_uri="https://music.apple.com/us/browse",
+                    captured_keys=[],
+                )
+            )
+        )
+    assert "media-user-token" in str(exc_info.value)
+
+    account = entry.accounts.get("apple_music")
+    assert account is not None
+    assert account.logged_in is False
+
+
+def test_library_playlists_and_songs_parsing(authed_entry: Moounit):
+    page1_body = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "p.test123",
+                    "type": "library-playlists",
+                    "attributes": {
+                        "name": "Road Trip",
+                        "description": {"standard": "My driving mix"},
+                        "artwork": {
+                            "url": "https://is1-ssl.mzstatic.com/image/thumb/{w}x{h}.{f}"
+                        },
+                    },
+                }
+            ],
+            "next": "/v1/me/library/playlists?limit=100&offset=100",
+        }
+    ).encode("utf-8")
+    page2_body = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "p.test456",
+                    "type": "library-playlists",
+                    "attributes": {
+                        "name": "Chill Beats",
+                    },
+                }
+            ]
+        }
+    ).encode("utf-8")
+    tracks_body = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "i.libtrack1",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Billie Jean",
+                        "artistName": "Michael Jackson",
+                        "albumName": "Thriller",
+                        "durationInMillis": 293802,
+                        "trackNumber": 6,
+                        "releaseDate": "1982-11-30",
+                        "url": "https://music.apple.com/us/album/billie-jean/269573364",
+                        "playParams": {"catalogId": "269573364"},
+                        "artwork": {
+                            "url": "https://is1-ssl.mzstatic.com/image/thumb/{w}x{h}.{f}"
+                        },
+                    },
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://amp-api.music.apple.com/v1/me/library/playlists?limit=100",
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=page1_body,
+                        )
+                    )
+                ]
+            )
+        ),
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url=(
+                            "https://amp-api.music.apple.com"
+                            "/v1/me/library/playlists?limit=100&offset=100"
+                        ),
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=page2_body,
+                        )
+                    )
+                ]
+            )
+        ),
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url=(
+                            "https://amp-api.music.apple.com"
+                            "/v1/me/library/playlists/p.test123/tracks?limit=100"
+                        ),
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=tracks_body,
+                        )
+                    )
+                ]
+            )
+        ),
+    )
+
+    pl_ret = authed_entry.send_command(
+        ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+    )
+    playlists = pl_ret.requested_playlists.playlists
+    assert len(playlists) == 2
+    assert (
+        playlists[0].playlist_id
+        == "app.moosync.apple.music:applemusic:playlist:p.test123"
+    )
+    assert playlists[0].playlist_name == "Road Trip"
+    assert playlists[0].playlist_desc == "My driving mix"
+    assert (
+        playlists[0].playlist_coverpath
+        == "https://is1-ssl.mzstatic.com/image/thumb/600x600.jpg"
+    )
+    assert (
+        playlists[1].playlist_id
+        == "app.moosync.apple.music:applemusic:playlist:p.test456"
+    )
+    assert playlists[1].playlist_name == "Chill Beats"
+
+    songs_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="app.moosync.apple.music:applemusic:playlist:p.test123"
+            )
+        )
+    )
+    songs = songs_ret.requested_playlist_songs.songs
+    assert len(songs) == 1
+    assert songs[0].song.id == "app.moosync.apple.music:applemusic:269573364"
+    assert songs[0].song.title == "Billie Jean"
+    assert songs[0].song.duration.seconds == 293
+    assert songs[0].artists[0].artist_name == "Michael Jackson"
+    assert songs[0].album.album_name == "Thriller"
 
 
 def test_logout_flow(authed_entry: Moounit):
