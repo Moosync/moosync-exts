@@ -19,6 +19,7 @@ mod matching;
 mod player_events;
 mod provider;
 mod recommendations;
+mod url_parser;
 
 use client::SubsonicSession;
 use config::{register_prefs, status_preference_item};

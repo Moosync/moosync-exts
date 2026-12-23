@@ -60,11 +60,28 @@ rust_test(
     edition = "2024",
 )
 
+rust_library(
+    name = "url_parser",
+    srcs = ["src/url_parser.rs"],
+    edition = "2024",
+    deps = [
+        "@subsonic_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "url_parser_test",
+    srcs = ["tests/url_parser_test.rs"],
+    edition = "2024",
+    deps = [":url_parser"],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":matching_test",
         ":recommendations_helper_test",
+        ":url_parser_test",
     ],
 )
 

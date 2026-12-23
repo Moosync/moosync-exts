@@ -94,6 +94,7 @@ impl Accounts for SubsonicExtension {
                 url: String::new(),
                 device_code: None,
                 extra_content: None,
+                webview: None,
             });
         }
 
@@ -106,6 +107,7 @@ impl Accounts for SubsonicExtension {
             url: String::new(),
             device_code: None,
             extra_content,
+            webview: None,
         })
     }
 }

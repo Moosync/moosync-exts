@@ -17,8 +17,8 @@ use crate::config::{
     AuthMode, CLIENT_NAME, ConnectionStatus, SubsonicConfig, load_behavior_settings, load_config,
 };
 use crate::mapper::{
-    COVER_SIZE_HIGH, map_album, map_artist, map_classic_lyrics, map_playlist, map_song,
-    map_structured_lyrics,
+    COVER_SIZE_HIGH, map_album, map_album_with_songs, map_artist, map_artist_with_albums,
+    map_classic_lyrics, map_playlist, map_playlist_with_songs, map_song, map_structured_lyrics,
 };
 use crate::matching::{build_stream_cache_key, fnv1a_hex};
 
@@ -58,6 +58,11 @@ impl SubsonicSession {
             status: ConnectionStatus::Unconfigured(UNCONFIGURED_MSG.into()),
             starred_ids: None,
         }
+    }
+
+    /// Returns the configured Subsonic server URL, if present.
+    pub fn server_url(&self) -> Option<&str> {
+        self.config.as_ref().map(|cfg| cfg.server_url.as_str())
     }
 
     /// Returns `true` when an authenticated `opensubsonic::Client` is active.
@@ -396,6 +401,35 @@ impl SubsonicSession {
     pub fn fetch_song_mapped(&self, song_id: &str) -> Result<Song, String> {
         let raw = self.fetch_song_raw(song_id)?;
         Ok(self.map_song_child(&raw))
+    }
+
+    /// Fetches an album by ID and maps it into a Moosync `Album`.
+    pub fn fetch_album_mapped(&self, album_id: &str) -> Result<Album, String> {
+        let client = self.require_client()?;
+        let album = block_on(client.get_album(album_id)).map_err(|e| format_subsonic_error(&e))?;
+        Ok(map_album_with_songs(&album, &|id, size| {
+            self.cover_art_url(id, size)
+        }))
+    }
+
+    /// Fetches an artist by ID and maps it into a Moosync `Artist`.
+    pub fn fetch_artist_mapped(&self, artist_id: &str) -> Result<Artist, String> {
+        let client = self.require_client()?;
+        let artist =
+            block_on(client.get_artist(artist_id)).map_err(|e| format_subsonic_error(&e))?;
+        Ok(map_artist_with_albums(&artist, &|id, size| {
+            self.cover_art_url(id, size)
+        }))
+    }
+
+    /// Fetches a playlist by ID and maps it into a Moosync `Playlist`.
+    pub fn fetch_playlist_mapped(&self, playlist_id: &str) -> Result<Playlist, String> {
+        let client = self.require_client()?;
+        let playlist =
+            block_on(client.get_playlist(playlist_id)).map_err(|e| format_subsonic_error(&e))?;
+        Ok(map_playlist_with_songs(&playlist, &|id, size| {
+            self.cover_art_url(id, size)
+        }))
     }
 
     /// Collects candidate cover image URLs for an artist from `getArtistInfo2` and `getArtist`.

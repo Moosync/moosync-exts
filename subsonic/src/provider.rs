@@ -253,6 +253,15 @@ impl Provider for SubsonicExtension {
         }
 
         let session = self.session.lock().unwrap();
+        let query_kind = crate::url_parser::classify_query(query, session.server_url());
+        if matches!(
+            query_kind,
+            crate::url_parser::SubsonicQuery::ForeignUrl
+                | crate::url_parser::SubsonicQuery::UnsupportedServerUrl
+        ) {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
         if !session.is_connected() {
             return Err("Not connected to a Subsonic server".into());
         }
@@ -260,6 +269,52 @@ impl Provider for SubsonicExtension {
         let cache_key = cache_keys::search(&session.cache_namespace(), query);
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
+        }
+
+        if !matches!(query_kind, crate::url_parser::SubsonicQuery::SearchTerm) {
+            let mut resp = RequestedSearchResultResponse::default();
+            match query_kind {
+                crate::url_parser::SubsonicQuery::Song(id) => {
+                    if let Ok(song) = session.fetch_song_mapped(&id) {
+                        resp.songs.push(song);
+                    }
+                }
+                crate::url_parser::SubsonicQuery::Album(id) => {
+                    if let Ok(album) = session.fetch_album_mapped(&id) {
+                        resp.albums.push(album);
+                    }
+                }
+                crate::url_parser::SubsonicQuery::Artist(id) => {
+                    if let Ok(artist) = session.fetch_artist_mapped(&id) {
+                        resp.artists.push(artist);
+                    }
+                }
+                crate::url_parser::SubsonicQuery::Playlist(id) => {
+                    if let Ok(playlist) = session.fetch_playlist_mapped(&id) {
+                        resp.playlists.push(playlist);
+                    }
+                }
+                crate::url_parser::SubsonicQuery::GenericItem(id) => {
+                    if let Ok(album) = session.fetch_album_mapped(&id) {
+                        resp.albums.push(album);
+                    } else if let Ok(artist) = session.fetch_artist_mapped(&id) {
+                        resp.artists.push(artist);
+                    } else if let Ok(song) = session.fetch_song_mapped(&id) {
+                        resp.songs.push(song);
+                    } else if let Ok(playlist) = session.fetch_playlist_mapped(&id) {
+                        resp.playlists.push(playlist);
+                    }
+                }
+                _ => {}
+            }
+            if !resp.songs.is_empty()
+                || !resp.albums.is_empty()
+                || !resp.artists.is_empty()
+                || !resp.playlists.is_empty()
+            {
+                let _ = set_cache_with_ttl(&cache_key, &resp, Some(SEARCH_CACHE_TTL_SECS));
+            }
+            return Ok(resp);
         }
 
         let bundle = session

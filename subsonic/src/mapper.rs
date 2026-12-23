@@ -9,8 +9,8 @@ use moosync_edk::{
     },
 };
 use opensubsonic::data::{
-    AlbumId3, ArtistId3, Child, Lyrics as ClassicLyrics, Playlist as SubsonicPlaylist,
-    StructuredLyrics,
+    AlbumId3, AlbumWithSongsId3, ArtistId3, ArtistWithAlbumsId3, Child, Lyrics as ClassicLyrics,
+    Playlist as SubsonicPlaylist, PlaylistWithSongs, StructuredLyrics,
 };
 
 use crate::matching::{
@@ -197,6 +197,70 @@ pub fn map_playlist(
         .as_deref()
         .and_then(|id| cover_url_fn(id, Some(COVER_SIZE_HIGH)));
 
+    Playlist {
+        playlist_id: Some(playlist.id.clone()),
+        playlist_name: playlist.name.clone(),
+        playlist_coverpath: cover,
+        playlist_song_count: playlist.song_count.unwrap_or(0) as f64,
+        playlist_desc: playlist.comment.clone(),
+        extension: Some(PACKAGE_NAME.to_owned()),
+        library_item: Some(true),
+        ..Default::default()
+    }
+}
+
+/// Maps a Subsonic `AlbumWithSongsId3` into a Moosync `Album`.
+pub fn map_album_with_songs(
+    album: &AlbumWithSongsId3,
+    cover_url_fn: &impl Fn(&str, Option<i32>) -> Option<String>,
+) -> Album {
+    let (cover_high, cover_low) = resolve_cover_pair(album.cover_art.as_deref(), cover_url_fn);
+    Album {
+        album_id: Some(album.id.clone()),
+        album_name: Some(album.name.clone()),
+        album_artist: album.artist.clone(),
+        album_coverpath_high: cover_high,
+        album_coverpath_low: cover_low,
+        album_song_count: album.song_count.unwrap_or(0) as f64,
+        year: album.year.map(|y| y.to_string()),
+        extension: Some(PACKAGE_NAME.to_owned()),
+    }
+}
+
+/// Maps a Subsonic `ArtistWithAlbumsId3` into a Moosync `Artist`.
+pub fn map_artist_with_albums(
+    artist: &ArtistWithAlbumsId3,
+    cover_url_fn: &impl Fn(&str, Option<i32>) -> Option<String>,
+) -> Artist {
+    let cover = artist
+        .artist_image_url
+        .clone()
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| {
+            artist
+                .cover_art
+                .as_deref()
+                .and_then(|id| cover_url_fn(id, Some(COVER_SIZE_HIGH)))
+        });
+    Artist {
+        artist_id: Some(artist.id.clone()),
+        artist_mbid: artist.music_brainz_id.clone(),
+        artist_name: Some(artist.name.clone()),
+        artist_coverpath: cover,
+        extension: Some(PACKAGE_NAME.to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Maps a Subsonic `PlaylistWithSongs` into a Moosync `Playlist`.
+pub fn map_playlist_with_songs(
+    playlist: &PlaylistWithSongs,
+    cover_url_fn: &impl Fn(&str, Option<i32>) -> Option<String>,
+) -> Playlist {
+    let cover = playlist
+        .cover_art
+        .as_deref()
+        .and_then(|id| cover_url_fn(id, Some(COVER_SIZE_HIGH)));
     Playlist {
         playlist_id: Some(playlist.id.clone()),
         playlist_name: playlist.name.clone(),

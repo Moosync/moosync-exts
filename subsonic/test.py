@@ -607,3 +607,153 @@ def test_search_cache_hit(logged_in_entry: Moounit):
     assert ret.HasField("requested_search_result")
     assert len(ret.requested_search_result.songs) == 1
     assert ret.requested_search_result.songs[0].song.title == "Cached Subsonic Song"
+
+
+def _setup_self_contained_subsonic_entry(moounit: Moounit, configured: bool):
+    moounit.replay_ignore(
+        request=MainCommand(),
+        ignore_fields=["batch_http_request.requests.url"],
+        regex=VOLATILE_PARAM_REGEX,
+    )
+    moounit.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["url"],
+        regex=VOLATILE_PARAM_REGEX,
+    )
+    moounit.replay_ignore(
+        request=MainCommand(),
+        ignore_fields=["register_user_preference.prefs"],
+    )
+    _expect_defaults(moounit, configured=configured)
+    if configured:
+        moounit.expect_command(
+            MainCommand(
+                batch_http_request=BatchHttpRequest(
+                    requests=[
+                        pb.HttpRequest(
+                            url=(
+                                f"{SERVER_URL}/rest/ping"
+                                "?u=moosync&t=dummy&s=dummy&v=1.16.1&c=Moosync&f=json"
+                            ),
+                            method="GET",
+                            body=b"",
+                        )
+                    ]
+                )
+            ),
+            MainCommandResponse(
+                batch_http_request=pb.BatchHttpResponse(
+                    responses=[
+                        pb.HttpResult(
+                            response=pb.HttpResponse(
+                                status_code=200,
+                                body=(
+                                    b'{"subsonic-response":{"status":"ok",'
+                                    b'"version":"1.16.1","type":"navidrome",'
+                                    b'"serverVersion":"0.65.0",'
+                                    b'"openSubsonic":true}}'
+                                ),
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+        moounit.expect_command(
+            MainCommand(
+                batch_http_request=BatchHttpRequest(
+                    requests=[
+                        pb.HttpRequest(
+                            url=(
+                                f"{SERVER_URL}/rest/getOpenSubsonicExtensions"
+                                "?u=moosync&t=dummy&s=dummy&v=1.16.1&c=Moosync&f=json"
+                            ),
+                            method="GET",
+                            body=b"",
+                        )
+                    ]
+                )
+            ),
+            MainCommandResponse(
+                batch_http_request=pb.BatchHttpResponse(
+                    responses=[
+                        pb.HttpResult(
+                            response=pb.HttpResponse(
+                                status_code=200,
+                                body=(
+                                    b'{"subsonic-response":{"status":"ok",'
+                                    b'"version":"1.16.1","type":"navidrome",'
+                                    b'"serverVersion":"0.65.0",'
+                                    b'"openSubsonic":true,'
+                                    b'"openSubsonicExtensions":[]}}'
+                                ),
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+    moounit.expect_command(
+        MainCommand(
+            set_account=pb.SetAccountRequest(
+                account=pb.ExtensionAccountDetail(id="subsonic")
+            )
+        ),
+        MainCommandResponse(set_account=pb.SetAccountResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(register_user_preference=pb.RegisterUserPreferenceRequest()),
+        MainCommandResponse(
+            register_user_preference=pb.RegisterUserPreferenceResponse(success=True)
+        ),
+        times=1,
+    )
+    moounit.call_entry()
+
+
+def test_search_ignores_foreign_urls(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=False)
+    for query in [
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "http://other-subsonic.local:45333/app/#/album/123",
+    ]:
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert ret.HasField("requested_search_result")
+        assert len(ret.requested_search_result.songs) == 0
+        assert len(ret.requested_search_result.albums) == 0
+        assert len(ret.requested_search_result.artists) == 0
+        assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_search_subsonic_url_cache_hit(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=True)
+    album_url = f"{SERVER_URL}/app/#/album/{ALBUM_1_ID}/show"
+    cached = RequestedSearchResultResponse(
+        albums=[Album(album_id=ALBUM_1_ID, album_name="Resolved Subsonic Album")]
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=f"subsonic:bc69481174474a71:search:{album_url.lower()}"
+            )
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=album_url)
+        )
+    )
+    assert len(ret.requested_search_result.albums) == 1
+    assert ret.requested_search_result.albums[0].album_id == f"{PKG}:{ALBUM_1_ID}"
