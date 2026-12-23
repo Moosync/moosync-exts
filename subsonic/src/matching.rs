@@ -1,4 +1,4 @@
-//! Pure string normalization, exact song matching, and pagination helpers.
+//! Pure string normalization, exact track matching, hashing, and pagination helpers.
 
 pub const VIRTUAL_PREFIX: &str = "__virtual__:";
 pub const VIRTUAL_ALL_SONGS: &str = "__virtual__:all_songs";
@@ -10,28 +10,58 @@ pub const VIRTUAL_HIGHEST: &str = "__virtual__:highest";
 pub const VIRTUAL_RANDOM: &str = "__virtual__:random";
 
 pub const PACKAGE_NAME: &str = "app.moosync.subsonic";
+pub const PACKAGE_PREFIX: &str = "app.moosync.subsonic:";
+pub const EXT_ACTION_PREFIX: &str = "extension:app.moosync.subsonic:";
 pub const EXT_URL_PREFIX: &str = "extension://app.moosync.subsonic/";
 pub const EXT_COVER_URL_PREFIX: &str = "extension://app.moosync.subsonic/cover/";
 pub const DURATION_TOLERANCE_SECS: i64 = 5;
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+/// Strips any Moosync Subsonic package, URL, or action prefix from `id`.
 pub fn strip_package_prefix(id: &str) -> &str {
     let trimmed = id.trim();
-    if let Some(rest) = trimmed.strip_prefix(EXT_COVER_URL_PREFIX) {
-        return rest;
-    }
-    if let Some(rest) = trimmed.strip_prefix(EXT_URL_PREFIX) {
-        return rest;
-    }
-    if let Some(rest) = trimmed.strip_prefix("app.moosync.subsonic:") {
-        return rest;
+    for prefix in [
+        EXT_COVER_URL_PREFIX,
+        EXT_URL_PREFIX,
+        EXT_ACTION_PREFIX,
+        PACKAGE_PREFIX,
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest;
+        }
     }
     trimmed
 }
 
+/// Returns `true` if `value` carries a Subsonic package or extension URL prefix.
 pub fn is_subsonic_identifier(value: &str) -> bool {
-    value.starts_with("app.moosync.subsonic:") || value.starts_with(EXT_URL_PREFIX)
+    value.starts_with(PACKAGE_PREFIX)
+        || value.starts_with(EXT_URL_PREFIX)
+        || value.starts_with(EXT_ACTION_PREFIX)
 }
 
+/// Extracts a raw Subsonic entity ID when `id` is prefixed or `extension` matches this package.
+///
+/// # Examples
+/// ```ignore
+/// assert_eq!(extract_subsonic_entity_id(Some("app.moosync.subsonic:42"), None), Some("42"));
+/// assert_eq!(extract_subsonic_entity_id(Some("42"), Some("app.moosync.subsonic")), Some("42"));
+/// assert_eq!(extract_subsonic_entity_id(Some("42"), Some("other")), None);
+/// ```
+pub fn extract_subsonic_entity_id<'a>(
+    id: Option<&'a str>,
+    extension: Option<&str>,
+) -> Option<&'a str> {
+    let raw = id.filter(|value| !value.trim().is_empty())?;
+    if is_subsonic_identifier(raw) || extension == Some(PACKAGE_NAME) {
+        return Some(strip_package_prefix(raw));
+    }
+    None
+}
+
+/// Normalizes a Subsonic server URL by trimming whitespace, trailing slashes, and `/rest`.
 pub fn normalize_server_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if let Some(stripped) = trimmed.strip_suffix("/rest") {
@@ -41,19 +71,20 @@ pub fn normalize_server_url(raw: &str) -> String {
     }
 }
 
+/// Lowercases `raw` and collapses consecutive whitespace into single spaces.
 pub fn normalize_text(raw: &str) -> String {
     raw.split_whitespace()
-        .map(|part| part.to_lowercase())
+        .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// Checks whether a candidate Subsonic track is an exact match for a queried track.
+/// Returns `true` when a candidate matches normalized title, artist (if given), and duration (±5 s).
 ///
-/// Requires exact normalized title match. When the query provides artist names, at least one
-/// must match the candidate's artist string or OpenSubsonic artist list (exact normalized).
-/// When both durations are positive, rejects candidates differing by more than
-/// `DURATION_TOLERANCE_SECS`.
+/// # Examples
+/// ```ignore
+/// assert!(is_exact_track_match("Hello", &["Adele"], Some(295), "hello", Some("Adele"), &[], Some(296)));
+/// ```
 pub fn is_exact_track_match(
     query_title: &str,
     query_artists: &[&str],
@@ -69,33 +100,8 @@ pub fn is_exact_track_match(
         return false;
     }
 
-    let norm_query_artists: Vec<String> = query_artists
-        .iter()
-        .map(|artist| normalize_text(artist))
-        .filter(|artist| !artist.is_empty())
-        .collect();
-
-    if !norm_query_artists.is_empty() {
-        let mut norm_cand_artists: Vec<String> = candidate_artists
-            .iter()
-            .map(|artist| normalize_text(artist))
-            .filter(|artist| !artist.is_empty())
-            .collect();
-        if let Some(single) = candidate_artist {
-            let norm_single = normalize_text(single);
-            if !norm_single.is_empty() {
-                norm_cand_artists.push(norm_single.clone());
-                for part in split_artist_names(&norm_single) {
-                    norm_cand_artists.push(part);
-                }
-            }
-        }
-        let artist_matches = norm_query_artists
-            .iter()
-            .any(|qa| norm_cand_artists.iter().any(|ca| ca == qa));
-        if !artist_matches {
-            return false;
-        }
+    if !artists_match(query_artists, candidate_artist, candidate_artists) {
+        return false;
     }
 
     if let (Some(qd), Some(cd)) = (query_duration_secs, candidate_duration_secs)
@@ -109,21 +115,63 @@ pub fn is_exact_track_match(
     true
 }
 
+/// Checks whether at least one queried artist matches the candidate's single or multi-artist list.
+fn artists_match(
+    query_artists: &[&str],
+    candidate_artist: Option<&str>,
+    candidate_artists: &[&str],
+) -> bool {
+    let norm_query: Vec<String> = query_artists
+        .iter()
+        .map(|artist| normalize_text(artist))
+        .filter(|artist| !artist.is_empty())
+        .collect();
+    if norm_query.is_empty() {
+        return true;
+    }
+
+    let mut norm_cand: Vec<String> = candidate_artists
+        .iter()
+        .map(|artist| normalize_text(artist))
+        .filter(|artist| !artist.is_empty())
+        .collect();
+    if let Some(single) = candidate_artist {
+        let norm_single = normalize_text(single);
+        if !norm_single.is_empty() {
+            norm_cand.extend(split_artist_names(&norm_single));
+            norm_cand.push(norm_single);
+        }
+    }
+
+    norm_query
+        .iter()
+        .any(|qa| norm_cand.iter().any(|ca| ca == qa))
+}
+
+/// Splits a normalized artist string on common multi-artist delimiters.
 fn split_artist_names(normalized: &str) -> Vec<String> {
     normalized
         .split([',', ';', '/'])
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|part| !part.is_empty())
         .map(ToOwned::to_owned)
         .collect()
 }
 
+/// Parses a pagination offset token, defaulting to `0` when absent or invalid.
 pub fn parse_offset_token(token: Option<&str>) -> usize {
     token
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0)
 }
 
+/// Returns the next offset token when a full page of items was retrieved.
+///
+/// # Examples
+/// ```ignore
+/// assert_eq!(next_offset_token(0, 10, 10), Some("10".into()));
+/// assert_eq!(next_offset_token(10, 4, 10), None);
+/// ```
 pub fn next_offset_token(offset: usize, returned_count: usize, page_size: usize) -> Option<String> {
     if page_size > 0 && returned_count >= page_size {
         Some((offset + returned_count).to_string())
@@ -132,7 +180,12 @@ pub fn next_offset_token(offset: usize, returned_count: usize, page_size: usize)
     }
 }
 
-pub fn build_stream_cache_key(song_id: &str, format: Option<&str>, max_bitrate: Option<u32>) -> String {
+/// Builds a deterministic audio-cache key independent of per-request Subsonic auth salts.
+pub fn build_stream_cache_key(
+    song_id: &str,
+    format: Option<&str>,
+    max_bitrate: Option<u32>,
+) -> String {
     let fmt = format
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -141,13 +194,29 @@ pub fn build_stream_cache_key(song_id: &str, format: Option<&str>, max_bitrate: 
     format!("subsonic:{song_id}:{fmt}:{br}")
 }
 
+/// Computes a 64-bit FNV-1a hex digest for non-cryptographic cache namespacing.
 pub fn fnv1a_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in input.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+    format!("{:016x}", fnv1a_update(FNV_OFFSET_BASIS, input))
+}
+
+/// Computes a stable FNV-1a hex fingerprint across ordered seed identifiers.
+pub fn history_fingerprint_from_pieces<'a>(pieces: impl Iterator<Item = &'a str>) -> String {
+    let mut hash = FNV_OFFSET_BASIS;
+    for piece in pieces {
+        hash = fnv1a_update(hash, piece);
+        hash ^= u64::from(b'|');
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     format!("{hash:016x}")
+}
+
+/// Feeds the bytes of `input` into a running FNV-1a hash state.
+fn fnv1a_update(mut hash: u64, input: &str) -> u64 {
+    for byte in input.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -158,6 +227,10 @@ mod tests {
     fn strip_prefix_handles_all_formats() {
         assert_eq!(strip_package_prefix("app.moosync.subsonic:abc-123"), "abc-123");
         assert_eq!(
+            strip_package_prefix("extension:app.moosync.subsonic:star:abc-123"),
+            "star:abc-123"
+        );
+        assert_eq!(
             strip_package_prefix("extension://app.moosync.subsonic/abc-123"),
             "abc-123"
         );
@@ -166,6 +239,23 @@ mod tests {
             "cov-1"
         );
         assert_eq!(strip_package_prefix("raw-id"), "raw-id");
+    }
+
+    #[test]
+    fn extract_subsonic_entity_id_checks_prefix_and_extension() {
+        assert_eq!(
+            extract_subsonic_entity_id(Some("app.moosync.subsonic:42"), None),
+            Some("42")
+        );
+        assert_eq!(
+            extract_subsonic_entity_id(Some("42"), Some(PACKAGE_NAME)),
+            Some("42")
+        );
+        assert_eq!(
+            extract_subsonic_entity_id(Some("42"), Some("other.ext")),
+            None
+        );
+        assert_eq!(extract_subsonic_entity_id(Some("  "), Some(PACKAGE_NAME)), None);
     }
 
     #[test]
@@ -260,5 +350,14 @@ mod tests {
             build_stream_cache_key("track-1", None, None),
             "subsonic:track-1:raw:0"
         );
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_sensitive_to_content() {
+        let a = history_fingerprint_from_pieces(["s1", "s2"].into_iter());
+        let b = history_fingerprint_from_pieces(["s1", "s2"].into_iter());
+        let c = history_fingerprint_from_pieces(["s1", "s3"].into_iter());
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

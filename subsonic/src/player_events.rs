@@ -1,3 +1,5 @@
+//! Player lifecycle event handlers for reporting Now Playing state to Subsonic.
+
 use moosync_edk::{
     MoosyncResult,
     api::{PlayerEvents, get_current_song},
@@ -9,6 +11,7 @@ use crate::SubsonicExtension;
 use crate::mapper::{is_subsonic_song, song_raw_id};
 
 impl PlayerEvents for SubsonicExtension {
+    /// Reports newly playing Subsonic tracks as Now Playing when scrobbling is enabled.
     fn song_changed(&self, req: SongChangedRequest) -> MoosyncResult<()> {
         let song = req.song.or_else(|| {
             get_current_song(GetCurrentSongRequest {})

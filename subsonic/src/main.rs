@@ -1,3 +1,5 @@
+//! Subsonic / OpenSubsonic Moosync WASM extension entrypoint.
+
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -28,6 +30,7 @@ pub(crate) struct SubsonicExtension {
 }
 
 impl SubsonicExtension {
+    /// Creates a new extension instance with empty session and miss-tracking sets.
     pub(crate) fn new() -> Self {
         Self {
             session: Mutex::new(SubsonicSession::new()),
@@ -41,6 +44,7 @@ impl DatabaseEvents for SubsonicExtension {}
 impl PlayerProvider for SubsonicExtension {}
 impl Extension for SubsonicExtension {}
 
+/// Initializes the extension, connects if configured, and registers handlers and preferences.
 #[unsafe(no_mangle)]
 pub extern "C" fn init() {
     info!("Initializing SubsonicExtension");
@@ -56,4 +60,5 @@ pub extern "C" fn init() {
     info!("Initialized SubsonicExtension");
 }
 
+/// Empty binary stub required by the `cdylib` crate layout.
 fn main() {}

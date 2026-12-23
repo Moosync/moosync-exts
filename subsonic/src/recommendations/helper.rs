@@ -1,13 +1,21 @@
-//! Pure deduplication and fingerprinting helpers for recommendations.
+//! Pure deduplication helpers for recommendations.
 
 use std::collections::HashSet;
 
+/// Builds a normalized `title|artist` deduplication key for a song.
 pub fn format_song_identity_key(title: Option<&str>, artist: Option<&str>) -> String {
     let norm_title = title.unwrap_or("").trim().to_lowercase();
     let norm_artist = artist.unwrap_or("").trim().to_lowercase();
     format!("{norm_title}|{norm_artist}")
 }
 
+/// Accepts a candidate recommendation if under `limit` and unseen by ID and identity key.
+///
+/// # Examples
+/// ```ignore
+/// let (mut ids, mut keys) = (HashSet::new(), HashSet::new());
+/// assert!(accept_unique_recommendation("s1", "a|b", &mut ids, &mut keys, 0, 10));
+/// ```
 pub fn accept_unique_recommendation(
     raw_id: &str,
     identity_key: &str,
@@ -26,19 +34,6 @@ pub fn accept_unique_recommendation(
         return false;
     }
     true
-}
-
-pub fn history_fingerprint_from_pieces<'a>(pieces: impl Iterator<Item = &'a str>) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for piece in pieces {
-        for byte in piece.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        hash ^= u64::from(b'|');
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
 }
 
 #[cfg(test)]
@@ -90,14 +85,5 @@ mod tests {
             2,
             2
         ));
-    }
-
-    #[test]
-    fn fingerprint_is_stable_and_sensitive_to_content() {
-        let a = history_fingerprint_from_pieces(["s1", "s2"].into_iter());
-        let b = history_fingerprint_from_pieces(["s1", "s2"].into_iter());
-        let c = history_fingerprint_from_pieces(["s1", "s3"].into_iter());
-        assert_eq!(a, b);
-        assert_ne!(a, c);
     }
 }

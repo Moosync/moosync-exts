@@ -5,8 +5,6 @@ load("@subsonic_crates//:defs.bzl", "all_crate_deps")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["patches/opensubsonic_wasi_stream.patch"])
-
 rust_extension(
     name = "subsonic",
     package_name = "app.moosync.subsonic",

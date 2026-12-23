@@ -1,5 +1,5 @@
 {
-  "checksum": "b44a51912878674ab1939289958e48e1dfbe6e12f57ef0a778f14ef7cc951199",
+  "checksum": "6c1441fe774401445d0ccec58365a55b3f1d663cbee4d43750be4e24e321ad93",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -20,7 +20,7 @@
       "aarch64-apple-darwin"
     ],
     "cfg(all(target_arch = \"loongarch64\", target_os = \"linux\"))": [],
-    "cfg(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"emscripten\")))": [
+    "cfg(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"none\", target_os = \"emscripten\")))": [
       "wasm32-unknown-unknown"
     ],
     "cfg(all(target_arch = \"wasm32\", target_os = \"wasi\"))": [
@@ -226,12 +226,34 @@
     },
     "base64 0.23.1": {
       "common_attrs": {
-        "crate_features": [
-          "alloc",
-          "default",
-          "simd-unsafe",
-          "std"
-        ],
+        "crate_features": {
+          "common": [
+            "alloc",
+            "std"
+          ],
+          "selects": {
+            "aarch64-apple-darwin": [
+              "default",
+              "simd-unsafe"
+            ],
+            "aarch64-unknown-linux-gnu": [
+              "default",
+              "simd-unsafe"
+            ],
+            "x86_64-pc-windows-msvc": [
+              "default",
+              "simd-unsafe"
+            ],
+            "x86_64-unknown-linux-gnu": [
+              "default",
+              "simd-unsafe"
+            ],
+            "x86_64-unknown-nixos-gnu": [
+              "default",
+              "simd-unsafe"
+            ]
+          }
+        },
         "edition": "2021"
       },
       "library_target_name": "base64",
@@ -3171,7 +3193,7 @@
             "target": "rand"
           },
           {
-            "id": "reqwest 0.13.1",
+            "id": "reqwest 0.13.5",
             "target": "reqwest"
           },
           {
@@ -3200,12 +3222,6 @@
       "package_url": "https://github.com/M0Rf30/opensubsonic-rs",
       "repository": {
         "Http": {
-          "patch_args": [
-            "-p1"
-          ],
-          "patches": [
-            "@@//subsonic:patches/opensubsonic_wasi_stream.patch"
-          ],
           "sha256": "9ee3a8a3cb8694dc5b292d7d2493b09f376529fa343fd380192a92d7a99e3b53",
           "url": "https://static.crates.io/crates/opensubsonic/0.7.1/download"
         }
@@ -3726,7 +3742,7 @@
       ],
       "version": "0.10.1"
     },
-    "reqwest 0.13.1": {
+    "reqwest 0.13.5": {
       "common_attrs": {
         "crate_features": [
           "json",
@@ -3735,7 +3751,7 @@
         "deps": {
           "common": [
             {
-              "id": "base64 0.22.1",
+              "id": "base64 0.23.1",
               "target": "base64"
             },
             {
@@ -3784,7 +3800,7 @@
                 "target": "tokio_util"
               }
             ],
-            "cfg(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"emscripten\")))": [
+            "cfg(all(target_arch = \"wasm32\", any(target_os = \"unknown\", target_os = \"none\", target_os = \"emscripten\")))": [
               {
                 "id": "js-sys 0.3.107",
                 "target": "js_sys"
@@ -3846,7 +3862,7 @@
                 "target": "tower"
               },
               {
-                "id": "tower-http 0.6.11",
+                "id": "tower-http 0.7.1",
                 "target": "tower_http"
               },
               {
@@ -3856,7 +3872,7 @@
             ],
             "wasm32-unknown-unknown": [
               {
-                "id": "wasm-streams 0.4.2",
+                "id": "wasm-streams 0.5.0",
                 "target": "wasm_streams"
               }
             ],
@@ -3894,7 +3910,7 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "5ee433651573dc6407d25a1daa868a19c71989dc"
+            "Rev": "fc4a426c3469e3c1f9b084bca967e587bbc849c6"
           },
           "remote": "https://github.com/Ovenoboyo/reqwest_extism"
         }
@@ -3907,7 +3923,7 @@
           }
         }
       ],
-      "version": "0.13.1"
+      "version": "0.13.5"
     },
     "rmp 0.8.15": {
       "common_attrs": {
@@ -4424,7 +4440,7 @@
             "target": "opensubsonic"
           },
           {
-            "id": "reqwest 0.13.1",
+            "id": "reqwest 0.13.5",
             "target": "reqwest"
           },
           {
@@ -5015,7 +5031,7 @@
       ],
       "version": "0.5.3"
     },
-    "tower-http 0.6.11": {
+    "tower-http 0.7.1": {
       "common_attrs": {
         "crate_features": [
           "follow-redirect",
@@ -5042,6 +5058,10 @@
           {
             "id": "http-body 1.1.0",
             "target": "http_body"
+          },
+          {
+            "id": "percent-encoding 2.3.2",
+            "target": "percent_encoding"
           },
           {
             "id": "pin-project-lite 0.2.19",
@@ -5076,8 +5096,8 @@
       "package_url": "https://github.com/tower-rs/tower-http",
       "repository": {
         "Http": {
-          "sha256": "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840",
-          "url": "https://static.crates.io/crates/tower-http/0.6.11/download"
+          "sha256": "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c",
+          "url": "https://static.crates.io/crates/tower-http/0.7.1/download"
         }
       },
       "targets": [
@@ -5088,7 +5108,7 @@
           }
         }
       ],
-      "version": "0.6.11"
+      "version": "0.7.1"
     },
     "tower-layer 0.3.3": {
       "common_attrs": {
@@ -5745,7 +5765,7 @@
       ],
       "version": "0.2.130"
     },
-    "wasm-streams 0.4.2": {
+    "wasm-streams 0.5.0": {
       "common_attrs": {
         "deps": [
           {
@@ -5782,8 +5802,8 @@
       "package_url": "https://github.com/MattiasBuelens/wasm-streams/",
       "repository": {
         "Http": {
-          "sha256": "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65",
-          "url": "https://static.crates.io/crates/wasm-streams/0.4.2/download"
+          "sha256": "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb",
+          "url": "https://static.crates.io/crates/wasm-streams/0.5.0/download"
         }
       },
       "targets": [
@@ -5794,7 +5814,7 @@
           }
         }
       ],
-      "version": "0.4.2"
+      "version": "0.5.0"
     },
     "web-sys 0.3.107": {
       "common_attrs": {
@@ -5819,6 +5839,7 @@
           "ReadableStreamReaderMode",
           "ReadableStreamType",
           "ReadableWritablePair",
+          "ReferrerPolicy",
           "Request",
           "RequestCache",
           "RequestCredentials",
@@ -6412,7 +6433,7 @@
   "direct_deps": [
     "futures 0.3.34",
     "opensubsonic 0.7.1",
-    "reqwest 0.13.1",
+    "reqwest 0.13.5",
     "serde 1.0.230",
     "serde_json 1.0.157",
     "url 2.5.9"

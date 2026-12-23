@@ -1,31 +1,40 @@
+//! `Provider` trait implementation exposing Subsonic search, library, playback, lyrics, and art.
+
 use std::time::Duration;
 
 use moosync_edk::{
-    MoosyncResult,
+    MoosyncError, MoosyncResult,
     api::{Provider, duration_to_proto, get_cache, set_cache, set_cache_with_ttl, system_time},
     types::{
-        CustomRequest, CustomRequestResponse, GetRemoteUrlRequest, GetRemoteUrlResponse, Lyrics,
-        PlaybackDetailsRequestedRequest, PlaybackDetailsRequestedResponse, Playlist,
-        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
-        RequestedArtistSongsResponse, RequestedCoverArtRequest, RequestedCoverArtResponse,
-        RequestedLyricsRequest, RequestedLyricsResponse, RequestedPlaylistSongsRequest,
-        RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
-        RequestedRecommendationsRequest, RequestedRecommendationsResponse,
-        RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
-        RequestedSongFromIdResponse, ScrobbleRequest, Song, SystemTimeRequest,
-        requested_cover_art_request::Item,
+        Album, Artist, CustomRequest, CustomRequestResponse, GetRemoteUrlRequest,
+        GetRemoteUrlResponse, Lyrics, PlaybackDetailsRequestedRequest,
+        PlaybackDetailsRequestedResponse, Playlist, RequestedAlbumSongsRequest,
+        RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
+        RequestedCoverArtRequest, RequestedCoverArtResponse, RequestedLyricsRequest,
+        RequestedLyricsResponse, RequestedPlaylistSongsRequest, RequestedPlaylistSongsResponse,
+        RequestedPlaylistsRequest, RequestedPlaylistsResponse, RequestedRecommendationsRequest,
+        RequestedRecommendationsResponse, RequestedSearchResultRequest,
+        RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
+        ScrobbleRequest, Song, SystemTimeRequest, requested_cover_art_request::Item,
     },
     warn,
 };
-use opensubsonic::AlbumListType;
+use opensubsonic::{
+    AlbumListType,
+    data::{AlbumId3, Child},
+};
 
 use crate::SubsonicExtension;
-use crate::cache_keys;
+use crate::cache_keys::{
+    self, ALBUM_CACHE_TTL_SECS, ARTIST_CACHE_TTL_SECS, PLAYLIST_CACHE_TTL_SECS,
+    RECS_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS, SONG_CACHE_TTL_SECS,
+};
 use crate::client::SubsonicSession;
+use crate::config::google_struct_to_serde;
 use crate::mapper::{COVER_SIZE_HIGH, is_exact_song_match, is_subsonic_song, song_raw_id};
 use crate::matching::{
     EXT_COVER_URL_PREFIX, PACKAGE_NAME, VIRTUAL_ALL_SONGS, VIRTUAL_FREQUENT, VIRTUAL_HIGHEST,
-    VIRTUAL_NEWEST, VIRTUAL_RANDOM, VIRTUAL_RECENT, VIRTUAL_STARRED, is_subsonic_identifier,
+    VIRTUAL_NEWEST, VIRTUAL_RANDOM, VIRTUAL_RECENT, VIRTUAL_STARRED, extract_subsonic_entity_id,
     next_offset_token, normalize_text, parse_offset_token, strip_package_prefix,
 };
 use crate::recommendations::{
@@ -33,17 +42,11 @@ use crate::recommendations::{
     load_top_genre_names, sample_diverse_seeds,
 };
 
-const SEARCH_CACHE_TTL_SECS: u64 = 3600;
-const PLAYLIST_CACHE_TTL_SECS: u64 = 1800;
-const ALBUM_CACHE_TTL_SECS: u64 = 86400;
-const ARTIST_CACHE_TTL_SECS: u64 = 43200;
-const SONG_CACHE_TTL_SECS: u64 = 86400;
-const RECS_CACHE_TTL_SECS: u64 = 3600;
-
 const VIRTUAL_ALBUM_PAGE_SIZE: usize = 10;
 const ARTIST_ALBUM_PAGE_SIZE: usize = 5;
 const MAX_RECOMMENDATION_SEEDS: usize = 5;
 
+/// Builds the list of virtual smart playlists backed by Subsonic list endpoints.
 fn virtual_playlists() -> Vec<Playlist> {
     let entries = [
         (VIRTUAL_ALL_SONGS, "All Songs", "Browse songs across your Subsonic library"),
@@ -67,9 +70,21 @@ fn virtual_playlists() -> Vec<Playlist> {
         .collect()
 }
 
-fn find_exact_song_id(session: &SubsonicSession, song: &Song) -> Option<String> {
-    let inner = song.song.as_ref()?;
-    let title = inner.title.as_deref()?.trim();
+/// Maps a virtual playlist ID to its backing Subsonic `AlbumListType`.
+fn virtual_album_list_type(playlist_id: &str) -> Option<AlbumListType> {
+    match playlist_id {
+        VIRTUAL_ALL_SONGS => Some(AlbumListType::AlphabeticalByName),
+        VIRTUAL_NEWEST => Some(AlbumListType::Newest),
+        VIRTUAL_FREQUENT => Some(AlbumListType::Frequent),
+        VIRTUAL_RECENT => Some(AlbumListType::Recent),
+        VIRTUAL_HIGHEST => Some(AlbumListType::Highest),
+        _ => None,
+    }
+}
+
+/// Searches Subsonic for the first track that exactly matches `song`.
+fn find_exact_song(session: &SubsonicSession, song: &Song) -> Option<Child> {
+    let title = song.song.as_ref()?.title.as_deref()?.trim();
     if title.is_empty() {
         return None;
     }
@@ -88,9 +103,62 @@ fn find_exact_song_id(session: &SubsonicSession, song: &Song) -> Option<String> 
     candidates
         .into_iter()
         .find(|candidate| is_exact_song_match(song, candidate))
+}
+
+/// Searches Subsonic for an album matching `album`'s normalized name and optional artist.
+fn find_album_match(session: &SubsonicSession, album: &Album) -> Option<AlbumId3> {
+    let name = album.album_name.as_deref()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let norm_name = normalize_text(name);
+    let norm_artist = album.album_artist.as_deref().map(normalize_text);
+    let (_, albums, _) = session.search_raw(name, 0, 15, 0).ok()?;
+    albums.into_iter().find(|candidate| {
+        if normalize_text(&candidate.name) != norm_name {
+            return false;
+        }
+        match norm_artist.as_deref().filter(|a| !a.is_empty()) {
+            Some(expected) => candidate
+                .artist
+                .as_deref()
+                .is_some_and(|actual| normalize_text(actual) == expected),
+            None => true,
+        }
+    })
+}
+
+/// Searches Subsonic for an artist ID matching `name` case-insensitively.
+fn find_artist_id_by_name(session: &SubsonicSession, name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm_name = normalize_text(trimmed);
+    let (artists, _, _) = session.search_raw(trimmed, 10, 0, 0).ok()?;
+    artists
+        .into_iter()
+        .find(|candidate| normalize_text(&candidate.name) == norm_name)
         .map(|candidate| candidate.id)
 }
 
+/// Resolves a raw Subsonic artist ID from direct metadata or an exact name search.
+fn resolve_subsonic_artist_id(session: &SubsonicSession, artist: &Artist) -> Option<String> {
+    if let Some(id) = extract_subsonic_entity_id(artist.artist_id.as_deref(), artist.extension.as_deref()) {
+        return Some(id.to_owned());
+    }
+    find_artist_id_by_name(session, artist.artist_name.as_deref()?)
+}
+
+/// Resolves a raw Subsonic album ID from direct metadata or an exact name/artist search.
+fn resolve_subsonic_album_id(session: &SubsonicSession, album: &Album) -> Option<String> {
+    if let Some(id) = extract_subsonic_entity_id(album.album_id.as_deref(), album.extension.as_deref()) {
+        return Some(id.to_owned());
+    }
+    find_album_match(session, album).map(|matched| matched.id)
+}
+
+/// Returns high-resolution and original Subsonic cover art URLs for `cover_id`.
 fn build_cover_url_pair(session: &SubsonicSession, cover_id: &str) -> Vec<String> {
     let mut urls = Vec::new();
     if let Some(high) = session.cover_art_url(cover_id, Some(COVER_SIZE_HIGH)) {
@@ -104,18 +172,77 @@ fn build_cover_url_pair(session: &SubsonicSession, cover_id: &str) -> Vec<String
     urls
 }
 
-fn virtual_album_list_type(playlist_id: &str) -> Option<AlbumListType> {
-    match playlist_id {
-        VIRTUAL_ALL_SONGS => Some(AlbumListType::AlphabeticalByName),
-        VIRTUAL_NEWEST => Some(AlbumListType::Newest),
-        VIRTUAL_FREQUENT => Some(AlbumListType::Frequent),
-        VIRTUAL_RECENT => Some(AlbumListType::Recent),
-        VIRTUAL_HIGHEST => Some(AlbumListType::Highest),
-        _ => None,
+/// Computes the cover art cache key tuple `(kind, key)` for a cover art request item.
+fn cover_cache_key(item: &Item) -> (&'static str, String) {
+    match item {
+        Item::Song(song) => {
+            let key = if is_subsonic_song(song) {
+                song_raw_id(song).unwrap_or_default()
+            } else {
+                let title = song.song.as_ref().and_then(|s| s.title.as_deref()).unwrap_or_default();
+                let artist = song.artists.first().and_then(|a| a.artist_name.as_deref()).unwrap_or_default();
+                format!("{title}:{artist}")
+            };
+            ("song", key)
+        }
+        Item::Album(album) => {
+            let key = extract_subsonic_entity_id(album.album_id.as_deref(), album.extension.as_deref())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let name = album.album_name.as_deref().unwrap_or_default();
+                    let artist = album.album_artist.as_deref().unwrap_or_default();
+                    format!("{name}:{artist}")
+                });
+            ("album", key)
+        }
+        Item::Artist(artist) => {
+            let key = extract_subsonic_entity_id(artist.artist_id.as_deref(), artist.extension.as_deref())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| artist.artist_name.clone().unwrap_or_default());
+            ("artist", key)
+        }
     }
 }
 
+/// Resolves cover art URLs for a Subsonic or cross-provider `song`.
+fn resolve_song_cover(session: &SubsonicSession, song: &Song) -> Vec<String> {
+    let cover_id = if is_subsonic_song(song) {
+        song_raw_id(song)
+            .and_then(|id| session.fetch_song_raw(&id).ok())
+            .and_then(|child| child.cover_art)
+    } else {
+        find_exact_song(session, song).and_then(|child| child.cover_art)
+    };
+    cover_id
+        .as_deref()
+        .map(|cid| build_cover_url_pair(session, cid))
+        .unwrap_or_default()
+}
+
+/// Resolves cover art URLs for a Subsonic or cross-provider `album`.
+fn resolve_album_cover(session: &SubsonicSession, album: &Album) -> Vec<String> {
+    let cover_id = match extract_subsonic_entity_id(album.album_id.as_deref(), album.extension.as_deref()) {
+        Some(id) => session
+            .fetch_album_children(id)
+            .ok()
+            .and_then(|children| children.into_iter().find_map(|c| c.cover_art)),
+        None => find_album_match(session, album).and_then(|matched| matched.cover_art),
+    };
+    cover_id
+        .as_deref()
+        .map(|cid| build_cover_url_pair(session, cid))
+        .unwrap_or_default()
+}
+
+/// Resolves cover art URLs for a Subsonic or cross-provider `artist`.
+fn resolve_artist_cover(session: &SubsonicSession, artist: &Artist) -> Vec<String> {
+    resolve_subsonic_artist_id(session, artist)
+        .map(|id| session.fetch_cover_urls_for_artist(&id))
+        .unwrap_or_default()
+}
+
 impl Provider for SubsonicExtension {
+    /// Searches Subsonic songs, albums, artists, and filters matching user playlists.
     fn requested_search_result(
         &self,
         req: RequestedSearchResultRequest,
@@ -130,16 +257,14 @@ impl Provider for SubsonicExtension {
             return Err("Not connected to a Subsonic server".into());
         }
 
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::search(&ns, query);
+        let cache_key = cache_keys::search(&session.cache_namespace(), query);
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
 
         let bundle = session
             .search_mapped(query, 20, 20, 50)
-            .map_err(moosync_edk::MoosyncError::String)?;
-
+            .map_err(MoosyncError::String)?;
         let norm_query = normalize_text(query);
         let playlists = match session.fetch_playlists() {
             Ok(all) => all
@@ -168,6 +293,7 @@ impl Provider for SubsonicExtension {
         Ok(resp)
     }
 
+    /// Returns user playlists, optionally prepending virtual smart playlists.
     fn requested_playlists(
         &self,
         req: RequestedPlaylistsRequest,
@@ -177,16 +303,13 @@ impl Provider for SubsonicExtension {
             return Err("Not connected to a Subsonic server".into());
         }
 
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::playlists(&ns);
+        let cache_key = cache_keys::playlists(&session.cache_namespace());
         let mut playlists = if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedPlaylistsResponse>(&cache_key)
         {
             cached.playlists
         } else {
-            let fetched = session
-                .fetch_playlists()
-                .map_err(moosync_edk::MoosyncError::String)?;
+            let fetched = session.fetch_playlists().map_err(MoosyncError::String)?;
             let to_cache = RequestedPlaylistsResponse {
                 playlists: fetched.clone(),
             };
@@ -203,6 +326,7 @@ impl Provider for SubsonicExtension {
         Ok(RequestedPlaylistsResponse { playlists })
     }
 
+    /// Returns tracks for real Subsonic playlists or paginated virtual smart playlists.
     fn requested_playlist_songs(
         &self,
         req: RequestedPlaylistSongsRequest,
@@ -216,15 +340,15 @@ impl Provider for SubsonicExtension {
         if raw_id == VIRTUAL_RANDOM {
             let songs = session
                 .fetch_random_songs(50, None)
-                .map_err(moosync_edk::MoosyncError::String)?;
+                .map_err(MoosyncError::String)?;
             return Ok(RequestedPlaylistSongsResponse {
                 songs,
                 next_page_token: None,
             });
         }
 
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::playlist_songs(&ns, raw_id, req.page_token.as_deref());
+        let cache_key =
+            cache_keys::playlist_songs(&session.cache_namespace(), raw_id, req.page_token.as_deref());
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key)
         {
@@ -232,9 +356,7 @@ impl Provider for SubsonicExtension {
         }
 
         let resp = if raw_id == VIRTUAL_STARRED {
-            let songs = session
-                .fetch_starred_songs()
-                .map_err(moosync_edk::MoosyncError::String)?;
+            let songs = session.fetch_starred_songs().map_err(MoosyncError::String)?;
             RequestedPlaylistSongsResponse {
                 songs,
                 next_page_token: None,
@@ -243,7 +365,7 @@ impl Provider for SubsonicExtension {
             let offset = parse_offset_token(req.page_token.as_deref());
             let (songs, album_count) = session
                 .fetch_album_list_songs(list_type, VIRTUAL_ALBUM_PAGE_SIZE, offset)
-                .map_err(moosync_edk::MoosyncError::String)?;
+                .map_err(MoosyncError::String)?;
             let next_page_token = next_offset_token(offset, album_count, VIRTUAL_ALBUM_PAGE_SIZE);
             RequestedPlaylistSongsResponse {
                 songs,
@@ -252,7 +374,7 @@ impl Provider for SubsonicExtension {
         } else {
             let songs = session
                 .fetch_playlist_songs(raw_id)
-                .map_err(moosync_edk::MoosyncError::String)?;
+                .map_err(MoosyncError::String)?;
             RequestedPlaylistSongsResponse {
                 songs,
                 next_page_token: None,
@@ -263,6 +385,7 @@ impl Provider for SubsonicExtension {
         Ok(resp)
     }
 
+    /// Returns paginated tracks for a Subsonic artist or falls back to `getTopSongs` by name.
     fn requested_artist_songs(
         &self,
         req: RequestedArtistSongsRequest,
@@ -279,38 +402,17 @@ impl Provider for SubsonicExtension {
             .filter(|id| !id.is_empty())
             .or(artist.artist_name.as_deref())
             .ok_or("Artist has no ID or name")?;
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::artist_songs(&ns, artist_key, req.page_token.as_deref());
+        let cache_key =
+            cache_keys::artist_songs(&session.cache_namespace(), artist_key, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
         let offset = parse_offset_token(req.page_token.as_deref());
-        let direct_id = artist
-            .artist_id
-            .as_deref()
-            .filter(|id| is_subsonic_identifier(id) || artist.extension.as_deref() == Some(PACKAGE_NAME))
-            .map(strip_package_prefix);
-
-        let resolved_id = if let Some(id) = direct_id {
-            Some(id.to_owned())
-        } else if let Some(name) = artist.artist_name.as_deref().filter(|n| !n.trim().is_empty()) {
-            let norm_name = normalize_text(name);
-            let (raw_artists, _, _) = session
-                .search_raw(name, 10, 0, 0)
-                .map_err(moosync_edk::MoosyncError::String)?;
-            raw_artists
-                .into_iter()
-                .find(|candidate| normalize_text(&candidate.name) == norm_name)
-                .map(|candidate| candidate.id)
-        } else {
-            None
-        };
-
-        let resp = if let Some(artist_id) = resolved_id {
+        let resp = if let Some(artist_id) = resolve_subsonic_artist_id(&session, &artist) {
             let (songs, fetched_albums) = session
                 .fetch_artist_songs_page(&artist_id, offset, ARTIST_ALBUM_PAGE_SIZE)
-                .map_err(moosync_edk::MoosyncError::String)?;
+                .map_err(MoosyncError::String)?;
             let next_page_token =
                 next_offset_token(offset, fetched_albums, ARTIST_ALBUM_PAGE_SIZE);
             RequestedArtistSongsResponse {
@@ -322,7 +424,7 @@ impl Provider for SubsonicExtension {
         {
             let songs = session
                 .fetch_top_songs(name, 50)
-                .map_err(moosync_edk::MoosyncError::String)?;
+                .map_err(MoosyncError::String)?;
             RequestedArtistSongsResponse {
                 songs,
                 next_page_token: None,
@@ -337,6 +439,7 @@ impl Provider for SubsonicExtension {
         Ok(resp)
     }
 
+    /// Returns tracks for an album resolved by Subsonic ID or exact name/artist match.
     fn requested_album_songs(
         &self,
         req: RequestedAlbumSongsRequest,
@@ -353,51 +456,16 @@ impl Provider for SubsonicExtension {
             .filter(|id| !id.is_empty())
             .or(album.album_name.as_deref())
             .ok_or("Album has no ID or name")?;
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::album_songs(&ns, album_key);
+        let cache_key = cache_keys::album_songs(&session.cache_namespace(), album_key);
         if let Ok(Some(cached)) = get_cache::<RequestedAlbumSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let direct_id = album
-            .album_id
-            .as_deref()
-            .filter(|id| is_subsonic_identifier(id) || album.extension.as_deref() == Some(PACKAGE_NAME))
-            .map(strip_package_prefix);
-
-        let resolved_id = if let Some(id) = direct_id {
-            Some(id.to_owned())
-        } else if let Some(name) = album.album_name.as_deref().filter(|n| !n.trim().is_empty()) {
-            let norm_name = normalize_text(name);
-            let norm_artist = album.album_artist.as_deref().map(normalize_text);
-            let (_, raw_albums, _) = session
-                .search_raw(name, 0, 15, 0)
-                .map_err(moosync_edk::MoosyncError::String)?;
-            raw_albums
-                .into_iter()
-                .find(|candidate| {
-                    if normalize_text(&candidate.name) != norm_name {
-                        return false;
-                    }
-                    match norm_artist.as_deref().filter(|a| !a.is_empty()) {
-                        Some(expected) => candidate
-                            .artist
-                            .as_deref()
-                            .is_some_and(|actual| normalize_text(actual) == expected),
-                        None => true,
-                    }
-                })
-                .map(|candidate| candidate.id)
-        } else {
-            None
-        };
-
-        let songs = if let Some(album_id) = resolved_id {
-            session
+        let songs = match resolve_subsonic_album_id(&session, &album) {
+            Some(album_id) => session
                 .fetch_album_songs(&album_id)
-                .map_err(moosync_edk::MoosyncError::String)?
-        } else {
-            Vec::new()
+                .map_err(MoosyncError::String)?,
+            None => Vec::new(),
         };
 
         let resp = RequestedAlbumSongsResponse {
@@ -410,6 +478,7 @@ impl Provider for SubsonicExtension {
         Ok(resp)
     }
 
+    /// Fetches full metadata for a single Subsonic track by ID.
     fn requested_song_from_id(
         &self,
         req: RequestedSongFromIdRequest,
@@ -420,19 +489,19 @@ impl Provider for SubsonicExtension {
             return Err("Not connected to a Subsonic server".into());
         }
 
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::song(&ns, raw_id);
+        let cache_key = cache_keys::song(&session.cache_namespace(), raw_id);
         if let Ok(Some(cached)) = get_cache::<Song>(&cache_key) {
             return Ok(RequestedSongFromIdResponse { song: Some(cached) });
         }
 
         let song = session
             .fetch_song_mapped(raw_id)
-            .map_err(moosync_edk::MoosyncError::String)?;
+            .map_err(MoosyncError::String)?;
         let _ = set_cache_with_ttl(&cache_key, &song, Some(SONG_CACHE_TTL_SECS));
         Ok(RequestedSongFromIdResponse { song: Some(song) })
     }
 
+    /// Resolves a streaming URL and deterministic cache key for Subsonic or exact-matched tracks.
     fn playback_details_requested(
         &self,
         req: PlaybackDetailsRequestedRequest,
@@ -445,9 +514,7 @@ impl Provider for SubsonicExtension {
 
         if is_subsonic_song(&song) {
             let raw_id = song_raw_id(&song).ok_or("Subsonic song is missing ID")?;
-            let url = session
-                .stream_url(&raw_id)
-                .map_err(moosync_edk::MoosyncError::String)?;
+            let url = session.stream_url(&raw_id).map_err(MoosyncError::String)?;
             let cache_key = session.stream_cache_key(&raw_id);
             let duration = song.song.and_then(|inner| inner.duration);
             return Ok(PlaybackDetailsRequestedResponse {
@@ -458,43 +525,16 @@ impl Provider for SubsonicExtension {
             });
         }
 
-        // Cross-provider fallback: only resolve if the exact song exists on Subsonic.
-        let inner = song.song.as_ref().ok_or("No inner song provided")?;
-        let title = inner.title.as_deref().unwrap_or_default().trim();
-        if title.is_empty() {
-            return Err("No exact Subsonic match found".into());
-        }
-        let artist = song
-            .artists
-            .first()
-            .and_then(|a| a.artist_name.as_deref())
-            .unwrap_or_default()
-            .trim();
-        let query = if artist.is_empty() {
-            title.to_owned()
-        } else {
-            format!("{title} {artist}")
-        };
-
-        let (_, _, candidates) = session
-            .search_raw(&query, 0, 0, 15)
-            .map_err(moosync_edk::MoosyncError::String)?;
-        let Some(matched) = candidates
-            .into_iter()
-            .find(|candidate| is_exact_song_match(&song, candidate))
-        else {
-            return Err("No exact Subsonic match found".into());
-        };
-
+        let matched = find_exact_song(&session, &song).ok_or("No exact Subsonic match found")?;
         let url = session
             .stream_url(&matched.id)
-            .map_err(moosync_edk::MoosyncError::String)?;
+            .map_err(MoosyncError::String)?;
         let cache_key = session.stream_cache_key(&matched.id);
         let duration = matched
             .duration
             .filter(|secs| *secs >= 0)
             .map(|secs| duration_to_proto(Duration::from_secs(secs as u64)))
-            .or_else(|| inner.duration.clone());
+            .or_else(|| song.song.and_then(|inner| inner.duration));
 
         Ok(PlaybackDetailsRequestedResponse {
             url,
@@ -504,6 +544,7 @@ impl Provider for SubsonicExtension {
         })
     }
 
+    /// Resolves `extension://app.moosync.subsonic/...` stream and cover requests to redirect URLs.
     fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
         let session = self.session.lock().unwrap();
         if !session.is_connected() {
@@ -513,7 +554,7 @@ impl Provider for SubsonicExtension {
         let target = req
             .payload
             .and_then(|payload| {
-                crate::config::google_struct_to_serde(payload)
+                google_struct_to_serde(payload)
                     .get("url")
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned)
@@ -523,21 +564,16 @@ impl Provider for SubsonicExtension {
             return Err("No url or request_id provided".into());
         }
 
-        if let Some(cover_id) = target.strip_prefix(EXT_COVER_URL_PREFIX) {
-            let redirect_url = session
+        let redirect_url = if let Some(cover_id) = target.strip_prefix(EXT_COVER_URL_PREFIX) {
+            session
                 .cover_art_url(cover_id, Some(COVER_SIZE_HIGH))
-                .ok_or("Failed to build Subsonic cover URL")?;
-            return Ok(CustomRequestResponse {
-                mime_type: None,
-                data: None,
-                redirect_url: Some(redirect_url),
-            });
-        }
+                .ok_or("Failed to build Subsonic cover URL")?
+        } else {
+            session
+                .stream_url(strip_package_prefix(&target))
+                .map_err(MoosyncError::String)?
+        };
 
-        let song_id = strip_package_prefix(&target);
-        let redirect_url = session
-            .stream_url(song_id)
-            .map_err(moosync_edk::MoosyncError::String)?;
         Ok(CustomRequestResponse {
             mime_type: None,
             data: None,
@@ -545,6 +581,7 @@ impl Provider for SubsonicExtension {
         })
     }
 
+    /// Returns the authenticated Subsonic streaming URL for a Subsonic song.
     fn get_remote_url(&self, req: GetRemoteUrlRequest) -> MoosyncResult<GetRemoteUrlResponse> {
         let song = req.song.ok_or("No song provided")?;
         if !is_subsonic_song(&song) {
@@ -552,12 +589,11 @@ impl Provider for SubsonicExtension {
         }
         let raw_id = song_raw_id(&song).ok_or("Subsonic song is missing ID")?;
         let session = self.session.lock().unwrap();
-        let url = session
-            .stream_url(&raw_id)
-            .map_err(moosync_edk::MoosyncError::String)?;
+        let url = session.stream_url(&raw_id).map_err(MoosyncError::String)?;
         Ok(GetRemoteUrlResponse { url })
     }
 
+    /// Generates deduplicated recommendations from similar songs, top genres, random, and starred tracks.
     fn requested_recommendations(
         &self,
         req: RequestedRecommendationsRequest,
@@ -570,8 +606,7 @@ impl Provider for SubsonicExtension {
             return Err("Not connected to a Subsonic server".into());
         }
 
-        let ns = session.cache_namespace();
-        let cache_key = cache_keys::recommendations(&ns, fingerprint.as_deref());
+        let cache_key = cache_keys::recommendations(&session.cache_namespace(), fingerprint.as_deref());
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
         {
@@ -597,14 +632,12 @@ impl Provider for SubsonicExtension {
             let seed_id = if is_subsonic_song(seed) {
                 song_raw_id(seed)
             } else {
-                find_exact_song_id(&session, seed)
+                find_exact_song(&session, seed).map(|child| child.id)
             };
             if let Some(id) = seed_id
                 && let Ok(similar) = session.fetch_similar_songs(&id, 15)
             {
-                for song in similar {
-                    collector.push_unique(song);
-                }
+                collector.extend_unique(similar);
             }
         }
 
@@ -614,9 +647,7 @@ impl Provider for SubsonicExtension {
                     break;
                 }
                 if let Ok(songs) = session.fetch_random_songs(15, Some(&genre)) {
-                    for song in songs {
-                        collector.push_unique(song);
-                    }
+                    collector.extend_unique(songs);
                 }
             }
         }
@@ -624,17 +655,13 @@ impl Provider for SubsonicExtension {
         if !collector.is_full()
             && let Ok(random_songs) = session.fetch_random_songs(MAX_RECOMMENDATIONS, None)
         {
-            for song in random_songs {
-                collector.push_unique(song);
-            }
+            collector.extend_unique(random_songs);
         }
 
         if !collector.is_full()
             && let Ok(starred) = session.fetch_starred_songs()
         {
-            for song in starred {
-                collector.push_unique(song);
-            }
+            collector.extend_unique(starred);
         }
 
         let resp = RequestedRecommendationsResponse {
@@ -646,6 +673,7 @@ impl Provider for SubsonicExtension {
         Ok(resp)
     }
 
+    /// Resolves cover artwork URLs for a song, album, or artist with caching and miss tracking.
     fn requested_cover_art(
         &self,
         req: RequestedCoverArtRequest,
@@ -662,52 +690,9 @@ impl Provider for SubsonicExtension {
                 cover_urls: Vec::new(),
             });
         }
-        let ns = session.cache_namespace();
 
-        let (kind, key) = match &item {
-            Item::Song(song) => {
-                let id_or_track = if is_subsonic_song(song) {
-                    song_raw_id(song).unwrap_or_default()
-                } else {
-                    let title = song
-                        .song
-                        .as_ref()
-                        .and_then(|s| s.title.as_deref())
-                        .unwrap_or_default();
-                    let artist = song
-                        .artists
-                        .first()
-                        .and_then(|a| a.artist_name.as_deref())
-                        .unwrap_or_default();
-                    format!("{title}:{artist}")
-                };
-                ("song", id_or_track)
-            }
-            Item::Album(album) => {
-                let id_or_name = album
-                    .album_id
-                    .as_deref()
-                    .filter(|id| is_subsonic_identifier(id) || album.extension.as_deref() == Some(PACKAGE_NAME))
-                    .map(|id| strip_package_prefix(id).to_owned())
-                    .unwrap_or_else(|| {
-                        let name = album.album_name.as_deref().unwrap_or_default();
-                        let artist = album.album_artist.as_deref().unwrap_or_default();
-                        format!("{name}:{artist}")
-                    });
-                ("album", id_or_name)
-            }
-            Item::Artist(artist) => {
-                let id_or_name = artist
-                    .artist_id
-                    .as_deref()
-                    .filter(|id| is_subsonic_identifier(id) || artist.extension.as_deref() == Some(PACKAGE_NAME))
-                    .map(|id| strip_package_prefix(id).to_owned())
-                    .unwrap_or_else(|| artist.artist_name.clone().unwrap_or_default());
-                ("artist", id_or_name)
-            }
-        };
-
-        let cache_key = cache_keys::cover_art(&ns, kind, &key);
+        let (kind, key) = cover_cache_key(&item);
+        let cache_key = cache_keys::cover_art(&session.cache_namespace(), kind, &key);
         if let Ok(Some(cached)) = get_cache::<RequestedCoverArtResponse>(&cache_key) {
             return Ok(cached);
         }
@@ -718,85 +703,9 @@ impl Provider for SubsonicExtension {
         }
 
         let cover_urls = match item {
-            Item::Song(song) => {
-                let cover_id = if is_subsonic_song(&song) {
-                    song_raw_id(&song)
-                        .and_then(|id| session.fetch_song_raw(&id).ok())
-                        .and_then(|child| child.cover_art)
-                } else {
-                    find_exact_song_id(&session, &song)
-                        .and_then(|id| session.fetch_song_raw(&id).ok())
-                        .and_then(|child| child.cover_art)
-                };
-                cover_id
-                    .as_deref()
-                    .map(|cid| build_cover_url_pair(&session, cid))
-                    .unwrap_or_default()
-            }
-            Item::Album(album) => {
-                let direct_id = album
-                    .album_id
-                    .as_deref()
-                    .filter(|id| is_subsonic_identifier(id) || album.extension.as_deref() == Some(PACKAGE_NAME))
-                    .map(strip_package_prefix);
-                let cover_id = if let Some(id) = direct_id {
-                    session
-                        .fetch_album_children(id)
-                        .ok()
-                        .and_then(|children| children.into_iter().find_map(|c| c.cover_art))
-                } else if let Some(name) = album.album_name.as_deref().filter(|n| !n.trim().is_empty()) {
-                    let norm_name = normalize_text(name);
-                    let norm_artist = album.album_artist.as_deref().map(normalize_text);
-                    session
-                        .search_raw(name, 0, 10, 0)
-                        .ok()
-                        .and_then(|(_, albums, _)| {
-                            albums.into_iter().find_map(|candidate| {
-                                if normalize_text(&candidate.name) != norm_name {
-                                    return None;
-                                }
-                                if let Some(expected) = norm_artist.as_deref().filter(|a| !a.is_empty())
-                                    && !candidate
-                                        .artist
-                                        .as_deref()
-                                        .is_some_and(|actual| normalize_text(actual) == expected)
-                                {
-                                    return None;
-                                }
-                                candidate.cover_art
-                            })
-                        })
-                } else {
-                    None
-                };
-                cover_id
-                    .as_deref()
-                    .map(|cid| build_cover_url_pair(&session, cid))
-                    .unwrap_or_default()
-            }
-            Item::Artist(artist) => {
-                let direct_id = artist
-                    .artist_id
-                    .as_deref()
-                    .filter(|id| is_subsonic_identifier(id) || artist.extension.as_deref() == Some(PACKAGE_NAME))
-                    .map(|id| strip_package_prefix(id).to_owned());
-                let resolved_id = direct_id.or_else(|| {
-                    let name = artist.artist_name.as_deref()?.trim();
-                    if name.is_empty() {
-                        return None;
-                    }
-                    let norm_name = normalize_text(name);
-                    let (artists, _, _) = session.search_raw(name, 10, 0, 0).ok()?;
-                    artists
-                        .into_iter()
-                        .find(|candidate| normalize_text(&candidate.name) == norm_name)
-                        .map(|candidate| candidate.id)
-                });
-                resolved_id
-                    .as_deref()
-                    .map(|id| session.fetch_cover_urls_for_artist(id))
-                    .unwrap_or_default()
-            }
+            Item::Song(song) => resolve_song_cover(&session, &song),
+            Item::Album(album) => resolve_album_cover(&session, &album),
+            Item::Artist(artist) => resolve_artist_cover(&session, &artist),
         };
 
         let resp = RequestedCoverArtResponse { cover_urls };
@@ -806,6 +715,7 @@ impl Provider for SubsonicExtension {
         Ok(resp)
     }
 
+    /// Fetches synced OpenSubsonic or classic Subsonic lyrics with caching and miss tracking.
     fn requested_lyrics(
         &self,
         req: RequestedLyricsRequest,
@@ -819,16 +729,14 @@ impl Provider for SubsonicExtension {
             return Ok(RequestedLyricsResponse { lyrics: None });
         }
 
-        let ns = session.cache_namespace();
         let title = song.song.as_ref().and_then(|s| s.title.as_deref());
         let artist = song.artists.first().and_then(|a| a.artist_name.as_deref());
-
         let key = if is_subsonic_song(&song) {
             song_raw_id(&song).unwrap_or_default()
         } else {
             format!("{}:{}", title.unwrap_or_default(), artist.unwrap_or_default())
         };
-        let cache_key = cache_keys::lyrics(&ns, &key);
+        let cache_key = cache_keys::lyrics(&session.cache_namespace(), &key);
         if let Ok(Some(cached)) = get_cache::<Lyrics>(&cache_key) {
             return Ok(RequestedLyricsResponse {
                 lyrics: Some(cached),
@@ -841,7 +749,7 @@ impl Provider for SubsonicExtension {
         let subsonic_song_id = if is_subsonic_song(&song) {
             song_raw_id(&song)
         } else {
-            find_exact_song_id(&session, &song)
+            find_exact_song(&session, &song).map(|child| child.id)
         };
 
         let lyrics = session.fetch_lyrics(subsonic_song_id.as_deref(), artist, title);
@@ -851,6 +759,7 @@ impl Provider for SubsonicExtension {
         Ok(RequestedLyricsResponse { lyrics })
     }
 
+    /// Submits a playback scrobble to Subsonic for Subsonic tracks when scrobbling is enabled.
     fn scrobble(&self, req: ScrobbleRequest) -> MoosyncResult<()> {
         let Some(song) = req.song else {
             return Ok(());

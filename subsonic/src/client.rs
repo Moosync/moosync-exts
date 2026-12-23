@@ -1,3 +1,5 @@
+//! Session wrapper around `opensubsonic::Client` for blocking WASM command handlers.
+
 use std::collections::HashSet;
 
 use futures::executor::block_on;
@@ -8,15 +10,19 @@ use moosync_edk::{
 use opensubsonic::{
     AlbumListOptions, AlbumListType, Auth, Client, Error as SubsonicError, RandomSongsOptions,
     Search2Options, Search3Options, StreamOptions, SubsonicErrorCode,
-    data::{Child, ServerInfo},
+    data::{AlbumId3, ArtistId3, Child, ServerInfo},
 };
 
-use crate::config::{AuthMode, CLIENT_NAME, ConnectionStatus, SubsonicConfig, load_behavior_settings, load_config};
+use crate::config::{
+    AuthMode, CLIENT_NAME, ConnectionStatus, SubsonicConfig, load_behavior_settings, load_config,
+};
 use crate::mapper::{
     COVER_SIZE_HIGH, map_album, map_artist, map_classic_lyrics, map_playlist, map_song,
     map_structured_lyrics,
 };
 use crate::matching::{build_stream_cache_key, fnv1a_hex};
+
+const UNCONFIGURED_MSG: &str = "Configure Server URL and credentials in extension settings";
 
 pub struct SearchBundle {
     pub songs: Vec<Song>,
@@ -24,53 +30,61 @@ pub struct SearchBundle {
     pub artists: Vec<Artist>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectError {
+    Unconfigured,
+    Failed(String),
+}
+
 pub struct SubsonicSession {
     pub config: Option<SubsonicConfig>,
     client: Option<Client>,
     connected: bool,
     username: Option<String>,
-    server_info: Option<ServerInfo>,
     supports_song_lyrics: Option<bool>,
     pub status: ConnectionStatus,
     starred_ids: Option<HashSet<String>>,
 }
 
 impl SubsonicSession {
+    /// Creates a new disconnected session in the unconfigured state.
     pub fn new() -> Self {
         Self {
             config: None,
             client: None,
             connected: false,
             username: None,
-            server_info: None,
             supports_song_lyrics: None,
-            status: ConnectionStatus::Unconfigured(
-                "Configure Server URL and credentials in extension settings".into(),
-            ),
+            status: ConnectionStatus::Unconfigured(UNCONFIGURED_MSG.into()),
             starred_ids: None,
         }
     }
 
+    /// Returns `true` when an authenticated `opensubsonic::Client` is active.
     pub fn is_connected(&self) -> bool {
         self.connected && self.client.is_some()
     }
 
+    /// Returns the display username for account status, if known.
     pub fn display_username(&self) -> Option<String> {
         self.username.clone()
     }
 
+    /// Returns whether scrobbling and Now Playing reporting are enabled.
     pub fn scrobble_enabled(&self) -> bool {
         self.config
             .as_ref()
-            .is_some_and(|cfg| cfg.scrobble_enabled)
+            .is_some_and(|cfg| cfg.behavior.scrobble_enabled)
     }
 
+    /// Returns whether virtual smart playlists should be included in playlist listings.
     pub fn show_virtual_playlists(&self) -> bool {
         self.config
             .as_ref()
-            .map_or(true, |cfg| cfg.show_virtual_playlists)
+            .map_or(true, |cfg| cfg.behavior.show_virtual_playlists)
     }
 
+    /// Returns a stable FNV-1a cache namespace scoped to server URL and account identity.
     pub fn cache_namespace(&self) -> String {
         let Some(cfg) = self.config.as_ref() else {
             return "unconfigured".into();
@@ -83,76 +97,55 @@ impl SubsonicSession {
         fnv1a_hex(&format!("{}|{identity}", cfg.server_url))
     }
 
-    pub fn load_and_check_config(&mut self) -> bool {
-        match load_config() {
-            Ok(Some(cfg)) => {
-                self.config = Some(cfg);
-                true
-            }
-            Ok(None) => {
-                self.disconnect();
-                false
-            }
-            Err(err) => {
-                self.status = ConnectionStatus::Error(format!("Failed to load config: {err}"));
-                false
-            }
-        }
-    }
-
+    /// Reloads transcode, scrobble, and virtual playlist settings without reconnecting.
     pub fn reload_behavior_settings(&mut self) {
-        let (transcode_format, max_bitrate, scrobble_enabled, show_virtual_playlists) =
-            load_behavior_settings();
+        let behavior = load_behavior_settings();
         if let Some(cfg) = self.config.as_mut() {
-            cfg.transcode_format = transcode_format;
-            cfg.max_bitrate = max_bitrate;
-            cfg.scrobble_enabled = scrobble_enabled;
-            cfg.show_virtual_playlists = show_virtual_playlists;
+            cfg.behavior = behavior;
         }
     }
 
+    /// Clears active credentials, client state, and caches, resetting status to unconfigured.
     pub fn disconnect(&mut self) {
         self.config = None;
         self.client = None;
         self.connected = false;
         self.username = None;
-        self.server_info = None;
         self.supports_song_lyrics = None;
         self.starred_ids = None;
-        self.status = ConnectionStatus::Unconfigured(
-            "Configure Server URL and credentials in extension settings".into(),
-        );
+        self.status = ConnectionStatus::Unconfigured(UNCONFIGURED_MSG.into());
     }
 
-    pub fn connect(&mut self) -> Result<(), String> {
+    /// Loads preferences, pings the server, and detects OpenSubsonic capabilities.
+    ///
+    /// # Examples
+    /// ```ignore
+    /// match session.connect() {
+    ///     Ok(()) => println!("Connected"),
+    ///     Err(ConnectError::Unconfigured) => println!("Missing settings"),
+    ///     Err(ConnectError::Failed(msg)) => eprintln!("{msg}"),
+    /// }
+    /// ```
+    pub fn connect(&mut self) -> Result<(), ConnectError> {
         let cfg = match load_config() {
             Ok(Some(cfg)) => cfg,
             Ok(None) => {
                 self.disconnect();
-                return Err("Subsonic server URL and credentials are not configured".into());
+                return Err(ConnectError::Unconfigured);
             }
             Err(err) => {
                 let msg = format!("Failed to load Subsonic settings: {err}");
                 self.status = ConnectionStatus::Error(msg.clone());
-                return Err(msg);
+                return Err(ConnectError::Failed(msg));
             }
         };
 
-        let (auth, configured_username) = match &cfg.auth {
-            AuthMode::ApiKey(api_key) => (Auth::api_key(api_key.clone()), None),
-            AuthMode::Token { username, password } => {
-                (Auth::token(username.clone(), password.clone()), Some(username.clone()))
-            }
-            AuthMode::Plain { username, password } => {
-                (Auth::plain(username.clone(), password.clone()), Some(username.clone()))
-            }
-        };
-
+        let (auth, configured_username) = build_client_auth(&cfg.auth);
         let client = Client::new(&cfg.server_url, auth)
             .map_err(|err| {
                 let msg = format!("Invalid server URL: {err}");
                 self.status = ConnectionStatus::Error(msg.clone());
-                msg
+                ConnectError::Failed(msg)
             })?
             .with_client_name(CLIENT_NAME);
 
@@ -163,110 +156,73 @@ impl SubsonicSession {
                 self.connected = false;
                 self.client = None;
                 self.status = ConnectionStatus::Error(msg.clone());
-                return Err(msg);
+                return Err(ConnectError::Failed(msg));
             }
         };
 
-        let mut supports_song_lyrics = None;
-        if server_info.open_subsonic {
-            match block_on(client.get_open_subsonic_extensions()) {
-                Ok(exts) => {
-                    supports_song_lyrics = Some(exts.iter().any(|ext| ext.name == "songLyrics"));
-                }
-                Err(err) => {
-                    warn!("getOpenSubsonicExtensions failed: {err}");
-                }
-            }
-        }
-
-        let username = match configured_username {
-            Some(name) => Some(name),
-            None => match block_on(client.token_info()) {
-                Ok(info) if !info.username.is_empty() => Some(info.username),
-                Ok(_) => None,
-                Err(err) => {
-                    warn!("tokenInfo failed for API key auth: {err}");
-                    None
-                }
-            },
-        };
-
-        let server_label = match (
-            server_info.server_type.as_deref(),
-            server_info.server_version.as_deref(),
-        ) {
-            (Some(st), Some(sv)) => format!("{st} {sv}"),
-            (Some(st), None) => st.to_owned(),
-            (None, _) => "Subsonic".to_owned(),
-        };
-        let os_badge = if server_info.open_subsonic {
-            " (OpenSubsonic)"
-        } else {
-            ""
-        };
-        self.status = ConnectionStatus::Connected(format!("{server_label}{os_badge}"));
+        self.supports_song_lyrics = detect_song_lyrics_support(&client, server_info.open_subsonic);
+        self.username = resolve_username(&client, configured_username);
+        self.status = ConnectionStatus::Connected(format_server_status(&server_info));
         self.config = Some(cfg);
         self.client = Some(client);
         self.connected = true;
-        self.username = username;
-        self.server_info = Some(server_info);
-        self.supports_song_lyrics = supports_song_lyrics;
         self.starred_ids = None;
         Ok(())
     }
 
-    fn require_client(&self) -> Result<&Client, String> {
-        self.client
-            .as_ref()
-            .filter(|_| self.connected)
-            .ok_or_else(|| "Not connected to a Subsonic server".to_owned())
-    }
-
+    /// Builds an authenticated cover art URL for `cover_id` at an optional pixel `size`.
     pub fn cover_art_url(&self, cover_id: &str, size: Option<i32>) -> Option<String> {
         let client = self.client.as_ref()?;
         if cover_id.trim().is_empty() {
             return None;
         }
-        client.cover_art_url(cover_id, size).ok().map(|u| u.to_string())
+        client
+            .cover_art_url(cover_id, size)
+            .ok()
+            .map(|url| url.to_string())
     }
 
+    /// Builds streaming options from the active transcode format and max bitrate settings.
     pub fn stream_options(&self) -> StreamOptions {
         let mut opts = StreamOptions::new().estimate_content_length(true);
         if let Some(cfg) = self.config.as_ref() {
-            if let Some(fmt) = cfg.transcode_format.as_deref() {
+            if let Some(fmt) = cfg.behavior.transcode_format.as_deref() {
                 opts = opts.format(fmt);
             }
-            if let Some(br) = cfg.max_bitrate {
+            if let Some(br) = cfg.behavior.max_bitrate {
                 opts = opts.max_bit_rate(br as i32);
             }
         }
         opts
     }
 
+    /// Builds an authenticated streaming URL for `song_id` using current transcode settings.
     pub fn stream_url(&self, song_id: &str) -> Result<String, String> {
         let client = self.require_client()?;
         let opts = self.stream_options();
         client
             .stream_url(song_id, &opts)
-            .map(|u| u.to_string())
+            .map(|url| url.to_string())
             .map_err(|err| format_subsonic_error(&err))
     }
 
+    /// Returns a deterministic audio-cache key for `song_id` and current transcode settings.
     pub fn stream_cache_key(&self, song_id: &str) -> String {
         let (fmt, br) = match self.config.as_ref() {
-            Some(cfg) => (cfg.transcode_format.as_deref(), cfg.max_bitrate),
+            Some(cfg) => (cfg.behavior.transcode_format.as_deref(), cfg.behavior.max_bitrate),
             None => (None, None),
         };
         build_stream_cache_key(song_id, fmt, br)
     }
 
+    /// Executes `search3` (falling back to `search2`) and returns raw Subsonic entities.
     pub fn search_raw(
         &self,
         query: &str,
         artist_count: i32,
         album_count: i32,
         song_count: i32,
-    ) -> Result<(Vec<opensubsonic::data::ArtistId3>, Vec<opensubsonic::data::AlbumId3>, Vec<Child>), String> {
+    ) -> Result<(Vec<ArtistId3>, Vec<AlbumId3>, Vec<Child>), String> {
         let client = self.require_client()?;
         let opts3 = Search3Options::new()
             .artist_count(artist_count)
@@ -287,6 +243,7 @@ impl SubsonicSession {
         }
     }
 
+    /// Executes a search query and maps matching songs, albums, and artists to Moosync types.
     pub fn search_mapped(
         &self,
         query: &str,
@@ -304,6 +261,7 @@ impl SubsonicSession {
         })
     }
 
+    /// Fetches all user playlists from the Subsonic server.
     pub fn fetch_playlists(&self) -> Result<Vec<Playlist>, String> {
         let client = self.require_client()?;
         let list = block_on(client.get_playlists(None)).map_err(|e| format_subsonic_error(&e))?;
@@ -311,19 +269,22 @@ impl SubsonicSession {
         Ok(list.iter().map(|pl| map_playlist(pl, &cover_fn)).collect())
     }
 
+    /// Fetches non-directory tracks belonging to a playlist by raw Subsonic ID.
     pub fn fetch_playlist_songs(&self, playlist_id: &str) -> Result<Vec<Song>, String> {
         let client = self.require_client()?;
         let playlist = block_on(client.get_playlist(playlist_id))
             .map_err(|e| format_subsonic_error(&e))?;
+        let entries: Vec<&Child> = playlist.entry.iter().filter(|e| !e.is_dir).collect();
         let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        Ok(playlist
-            .entry
-            .iter()
-            .filter(|entry| !entry.is_dir)
-            .map(|entry| map_song(entry, &cover_fn))
-            .collect())
+        Ok(entries.into_iter().map(|e| map_song(e, &cover_fn)).collect())
     }
 
+    /// Fetches a page of albums by `list_type` and returns their tracks plus album count.
+    ///
+    /// # Examples
+    /// ```ignore
+    /// let (songs, album_count) = session.fetch_album_list_songs(AlbumListType::Newest, 10, 0)?;
+    /// ```
     pub fn fetch_album_list_songs(
         &self,
         list_type: AlbumListType,
@@ -337,37 +298,19 @@ impl SubsonicSession {
         let albums = block_on(client.get_album_list2(list_type, &opts))
             .map_err(|e| format_subsonic_error(&e))?;
         let album_count = albums.len();
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        let mut songs = Vec::new();
-        for album in albums {
-            match self.fetch_album_children(&album.id) {
-                Ok(children) => {
-                    for child in children {
-                        songs.push(map_song(&child, &cover_fn));
-                    }
-                }
-                Err(err) => {
-                    warn!("Failed to fetch album {} for virtual playlist: {err}", album.id);
-                }
-            }
-        }
+        let songs = self.fetch_songs_for_albums(&albums, "virtual playlist");
         Ok((songs, album_count))
     }
 
+    /// Fetches starred tracks and refreshes the session's cached starred ID set.
     pub fn fetch_starred_songs(&mut self) -> Result<Vec<Song>, String> {
         let client = self.require_client()?;
         let starred = block_on(client.get_starred2(None)).map_err(|e| format_subsonic_error(&e))?;
-        let mut ids = HashSet::new();
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        let mut songs = Vec::with_capacity(starred.song.len());
-        for child in &starred.song {
-            ids.insert(child.id.clone());
-            songs.push(map_song(child, &cover_fn));
-        }
-        self.starred_ids = Some(ids);
-        Ok(songs)
+        self.starred_ids = Some(starred.song.iter().map(|c| c.id.clone()).collect());
+        Ok(self.map_song_children(&starred.song))
     }
 
+    /// Fetches up to `size` random songs, optionally filtered by `genre`.
     pub fn fetch_random_songs(&self, size: usize, genre: Option<&str>) -> Result<Vec<Song>, String> {
         let client = self.require_client()?;
         let mut opts = RandomSongsOptions::new().size(size as i32);
@@ -375,10 +318,10 @@ impl SubsonicSession {
             opts = opts.genre(genre_name);
         }
         let raw = block_on(client.get_random_songs(&opts)).map_err(|e| format_subsonic_error(&e))?;
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        Ok(raw.iter().map(|s| map_song(s, &cover_fn)).collect())
+        Ok(self.map_song_children(&raw))
     }
 
+    /// Fetches similar songs via `getSimilarSongs2`, falling back to `getSimilarSongs`.
     pub fn fetch_similar_songs(&self, song_id: &str, count: i32) -> Result<Vec<Song>, String> {
         let client = self.require_client()?;
         let raw = match block_on(client.get_similar_songs2(song_id, Some(count))) {
@@ -386,10 +329,10 @@ impl SubsonicSession {
             _ => block_on(client.get_similar_songs(song_id, Some(count)))
                 .map_err(|e| format_subsonic_error(&e))?,
         };
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        Ok(raw.iter().map(|s| map_song(s, &cover_fn)).collect())
+        Ok(self.map_song_children(&raw))
     }
 
+    /// Fetches album tracks sorted by `(disc_number, track)` with `getMusicDirectory` fallback.
     pub fn fetch_album_children(&self, album_id: &str) -> Result<Vec<Child>, String> {
         let client = self.require_client()?;
         let mut children = match block_on(client.get_album(album_id)) {
@@ -410,12 +353,13 @@ impl SubsonicSession {
         Ok(children)
     }
 
+    /// Fetches all tracks for an album mapped into Moosync `Song` objects.
     pub fn fetch_album_songs(&self, album_id: &str) -> Result<Vec<Song>, String> {
         let children = self.fetch_album_children(album_id)?;
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        Ok(children.iter().map(|s| map_song(s, &cover_fn)).collect())
+        Ok(self.map_song_children(&children))
     }
 
+    /// Fetches a paginated slice of an artist's discography tracks and the album count fetched.
     pub fn fetch_artist_songs_page(
         &self,
         artist_id: &str,
@@ -429,43 +373,32 @@ impl SubsonicSession {
         if offset >= slice_end {
             return Ok((Vec::new(), 0));
         }
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        let mut songs = Vec::new();
         let slice = &artist.album[offset..slice_end];
-        for album in slice {
-            match self.fetch_album_children(&album.id) {
-                Ok(children) => {
-                    for child in children {
-                        songs.push(map_song(&child, &cover_fn));
-                    }
-                }
-                Err(err) => {
-                    warn!("Failed to fetch album {} for artist {artist_id}: {err}", album.id);
-                }
-            }
-        }
+        let songs = self.fetch_songs_for_albums(slice, &format!("artist {artist_id}"));
         Ok((songs, slice.len()))
     }
 
+    /// Fetches top songs for an artist name.
     pub fn fetch_top_songs(&self, artist_name: &str, count: i32) -> Result<Vec<Song>, String> {
         let client = self.require_client()?;
         let raw = block_on(client.get_top_songs(artist_name, Some(count)))
             .map_err(|e| format_subsonic_error(&e))?;
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        Ok(raw.iter().map(|s| map_song(s, &cover_fn)).collect())
+        Ok(self.map_song_children(&raw))
     }
 
+    /// Fetches raw Subsonic metadata for a song by ID.
     pub fn fetch_song_raw(&self, song_id: &str) -> Result<Child, String> {
         let client = self.require_client()?;
         block_on(client.get_song(song_id)).map_err(|e| format_subsonic_error(&e))
     }
 
+    /// Fetches a song by ID and maps it into a Moosync `Song`.
     pub fn fetch_song_mapped(&self, song_id: &str) -> Result<Song, String> {
         let raw = self.fetch_song_raw(song_id)?;
-        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
-        Ok(map_song(&raw, &cover_fn))
+        Ok(self.map_song_child(&raw))
     }
 
+    /// Collects candidate cover image URLs for an artist from `getArtistInfo2` and `getArtist`.
     pub fn fetch_cover_urls_for_artist(&self, artist_id: &str) -> Vec<String> {
         let Ok(client) = self.require_client() else {
             return Vec::new();
@@ -495,6 +428,7 @@ impl SubsonicSession {
         urls
     }
 
+    /// Fetches lyrics via OpenSubsonic `getLyricsBySongId`, falling back to classic `getLyrics`.
     pub fn fetch_lyrics(
         &self,
         subsonic_song_id: Option<&str>,
@@ -512,9 +446,7 @@ impl SubsonicSession {
                         return Some(lyrics);
                     }
                 }
-                Err(err) => {
-                    warn!("getLyricsBySongId failed for {song_id}: {err}");
-                }
+                Err(err) => warn!("getLyricsBySongId failed for {song_id}: {err}"),
             }
         }
 
@@ -525,21 +457,32 @@ impl SubsonicSession {
                         return Some(lyrics);
                     }
                 }
-                Err(err) => {
-                    warn!("getLyrics failed: {err}");
-                }
+                Err(err) => warn!("getLyrics failed: {err}"),
             }
         }
 
         None
     }
 
-    pub fn scrobble(&self, song_id: &str, time_ms: Option<i64>, submission: bool) -> Result<(), String> {
+    /// Sends a Now Playing (`submission = false`) or scrobble (`submission = true`) report.
+    ///
+    /// # Examples
+    /// ```ignore
+    /// session.scrobble("song-1", None, false)?;        // Now Playing
+    /// session.scrobble("song-1", Some(1700000), true)?; // Scrobble
+    /// ```
+    pub fn scrobble(
+        &self,
+        song_id: &str,
+        time_ms: Option<i64>,
+        submission: bool,
+    ) -> Result<(), String> {
         let client = self.require_client()?;
         block_on(client.scrobble(song_id, time_ms, Some(submission)))
             .map_err(|e| format_subsonic_error(&e))
     }
 
+    /// Returns whether `song_id` is starred, lazily loading starred IDs on first check.
     pub fn is_song_starred(&mut self, song_id: &str) -> bool {
         if self.starred_ids.is_none()
             && let Err(err) = self.fetch_starred_songs()
@@ -552,6 +495,7 @@ impl SubsonicSession {
             .is_some_and(|set| set.contains(song_id))
     }
 
+    /// Stars `song_id` on the server and updates the local starred cache.
     pub fn star_song(&mut self, song_id: &str) -> Result<(), String> {
         let client = self.require_client()?;
         block_on(client.star(&[song_id], &[], &[])).map_err(|e| format_subsonic_error(&e))?;
@@ -561,6 +505,7 @@ impl SubsonicSession {
         Ok(())
     }
 
+    /// Unstars `song_id` on the server and removes it from the local starred cache.
     pub fn unstar_song(&mut self, song_id: &str) -> Result<(), String> {
         let client = self.require_client()?;
         block_on(client.unstar(&[song_id], &[], &[])).map_err(|e| format_subsonic_error(&e))?;
@@ -569,14 +514,104 @@ impl SubsonicSession {
         }
         Ok(())
     }
+
+    /// Returns the active client reference or an error when disconnected.
+    fn require_client(&self) -> Result<&Client, String> {
+        self.client
+            .as_ref()
+            .filter(|_| self.connected)
+            .ok_or_else(|| "Not connected to a Subsonic server".to_owned())
+    }
+
+    /// Maps a single Subsonic `Child` into a Moosync `Song` with session cover URLs.
+    fn map_song_child(&self, child: &Child) -> Song {
+        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
+        map_song(child, &cover_fn)
+    }
+
+    /// Maps a slice of Subsonic `Child` entries into Moosync `Song` objects.
+    fn map_song_children(&self, children: &[Child]) -> Vec<Song> {
+        let cover_fn = |id: &str, size: Option<i32>| self.cover_art_url(id, size);
+        children.iter().map(|c| map_song(c, &cover_fn)).collect()
+    }
+
+    /// Fetches and maps all tracks across `albums`, logging individual album fetch errors.
+    fn fetch_songs_for_albums(&self, albums: &[AlbumId3], context: &str) -> Vec<Song> {
+        let mut songs = Vec::new();
+        for album in albums {
+            match self.fetch_album_children(&album.id) {
+                Ok(children) => songs.extend(self.map_song_children(&children)),
+                Err(err) => warn!("Failed to fetch album {} for {context}: {err}", album.id),
+            }
+        }
+        songs
+    }
 }
 
+/// Converts internal `AuthMode` into `opensubsonic::Auth` and an optional display username.
+fn build_client_auth(mode: &AuthMode) -> (Auth, Option<String>) {
+    match mode {
+        AuthMode::ApiKey(api_key) => (Auth::api_key(api_key.clone()), None),
+        AuthMode::Token { username, password } => {
+            (Auth::token(username.clone(), password.clone()), Some(username.clone()))
+        }
+        AuthMode::Plain { username, password } => {
+            (Auth::plain(username.clone(), password.clone()), Some(username.clone()))
+        }
+    }
+}
+
+/// Checks whether an OpenSubsonic server advertises the `songLyrics` extension.
+fn detect_song_lyrics_support(client: &Client, is_open_subsonic: bool) -> Option<bool> {
+    if !is_open_subsonic {
+        return None;
+    }
+    match block_on(client.get_open_subsonic_extensions()) {
+        Ok(exts) => Some(exts.iter().any(|ext| ext.name == "songLyrics")),
+        Err(err) => {
+            warn!("getOpenSubsonicExtensions failed: {err}");
+            None
+        }
+    }
+}
+
+/// Returns `configured_username` or queries `tokenInfo` when authenticated via API key.
+fn resolve_username(client: &Client, configured_username: Option<String>) -> Option<String> {
+    if configured_username.is_some() {
+        return configured_username;
+    }
+    match block_on(client.token_info()) {
+        Ok(info) if !info.username.is_empty() => Some(info.username),
+        Ok(_) => None,
+        Err(err) => {
+            warn!("tokenInfo failed for API key auth: {err}");
+            None
+        }
+    }
+}
+
+/// Formats a human-readable server label including an OpenSubsonic badge when applicable.
+fn format_server_status(server_info: &ServerInfo) -> String {
+    let label = match (
+        server_info.server_type.as_deref(),
+        server_info.server_version.as_deref(),
+    ) {
+        (Some(kind), Some(version)) => format!("{kind} {version}"),
+        (Some(kind), None) => kind.to_owned(),
+        (None, _) => "Subsonic".to_owned(),
+    };
+    if server_info.open_subsonic {
+        format!("{label} (OpenSubsonic)")
+    } else {
+        label
+    }
+}
+
+/// Maps Subsonic API error codes into actionable user-facing messages.
 fn format_subsonic_error(err: &SubsonicError) -> String {
     if let SubsonicError::Api(api_err) = err {
         return match SubsonicErrorCode::from_code(api_err.code) {
-            Some(SubsonicErrorCode::WrongCredentials) => {
-                "Invalid username or password".to_owned()
-            }
+            Some(SubsonicErrorCode::WrongCredentials) => "Invalid username or password".to_owned(),
             Some(SubsonicErrorCode::TokenAuthNotSupported) => {
                 "Token authentication is not supported by this server (e.g. LDAP). Enable Legacy Authentication in Subsonic extension settings.".to_owned()
             }

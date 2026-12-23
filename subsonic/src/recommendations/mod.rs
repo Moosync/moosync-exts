@@ -1,3 +1,5 @@
+//! Seed collection, diversity sampling, and deduplication for Subsonic recommendations.
+
 pub mod helper;
 
 use std::collections::HashSet;
@@ -11,9 +13,9 @@ use moosync_edk::{
     },
 };
 
-use crate::matching::strip_package_prefix;
-
-pub use helper::{format_song_identity_key, history_fingerprint_from_pieces};
+use self::helper::{accept_unique_recommendation, format_song_identity_key};
+use crate::mapper::song_raw_id;
+use crate::matching::history_fingerprint_from_pieces;
 
 pub const MAX_RECOMMENDATIONS: usize = 30;
 
@@ -25,6 +27,14 @@ pub struct RecommendationCollector {
 }
 
 impl RecommendationCollector {
+    /// Creates a collector pre-seeded with `seed_songs` so seeds are excluded from results.
+    ///
+    /// # Examples
+    /// ```ignore
+    /// let mut collector = RecommendationCollector::from_seeds(&seeds, MAX_RECOMMENDATIONS);
+    /// collector.extend_unique(similar_songs);
+    /// let songs = collector.into_songs();
+    /// ```
     pub fn from_seeds(seed_songs: &[Song], limit: usize) -> Self {
         let mut seen_ids = HashSet::new();
         let mut seen_keys = HashSet::new();
@@ -45,14 +55,16 @@ impl RecommendationCollector {
         }
     }
 
+    /// Returns `true` when the collector has reached its configured item limit.
     pub fn is_full(&self) -> bool {
         self.results.len() >= self.limit
     }
 
+    /// Appends `song` if under limit and not previously seen by ID or `title|artist`.
     pub fn push_unique(&mut self, song: Song) {
         let raw_id = song_raw_id(&song).unwrap_or_default();
         let key = song_identity_key(&song);
-        if helper::accept_unique_recommendation(
+        if accept_unique_recommendation(
             &raw_id,
             &key,
             &mut self.seen_ids,
@@ -64,26 +76,30 @@ impl RecommendationCollector {
         }
     }
 
+    /// Appends all unique songs from `songs` until the collector reaches its limit.
+    pub fn extend_unique(&mut self, songs: impl IntoIterator<Item = Song>) {
+        for song in songs {
+            if self.is_full() {
+                break;
+            }
+            self.push_unique(song);
+        }
+    }
+
+    /// Consumes the collector and returns the accumulated recommendations.
     pub fn into_songs(self) -> Vec<Song> {
         self.results
     }
 }
 
-pub fn song_raw_id(song: &Song) -> Option<String> {
-    song.song
-        .as_ref()
-        .and_then(|s| s.id.as_deref())
-        .map(strip_package_prefix)
-        .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned)
-}
-
+/// Computes the normalized `title|artist` identity key for `song`.
 pub fn song_identity_key(song: &Song) -> String {
     let title = song.song.as_ref().and_then(|s| s.title.as_deref());
     let artist = song.artists.first().and_then(|a| a.artist_name.as_deref());
     format_song_identity_key(title, artist)
 }
 
+/// Selects up to `max_seeds` songs while preferring distinct primary artists.
 pub fn sample_diverse_seeds<'a>(songs: &'a [Song], max_seeds: usize) -> Vec<&'a Song> {
     let mut seeds = Vec::new();
     let mut seen_artists = HashSet::new();
@@ -117,6 +133,7 @@ pub fn sample_diverse_seeds<'a>(songs: &'a [Song], max_seeds: usize) -> Vec<&'a 
     seeds
 }
 
+/// Returns a stable fingerprint summarizing the ordered list of seed `songs`.
 pub fn history_fingerprint(songs: &[Song]) -> String {
     history_fingerprint_from_pieces(songs.iter().map(|song| {
         song.song
@@ -126,6 +143,7 @@ pub fn history_fingerprint(songs: &[Song]) -> String {
     }))
 }
 
+/// Builds seed songs from Moosync listening history, analytics, and top artists.
 pub fn build_analytics_seeds() -> Vec<Song> {
     let mut seeds = Vec::new();
     let mut seen_song_ids = HashSet::new();
@@ -197,6 +215,7 @@ pub fn build_analytics_seeds() -> Vec<Song> {
     seeds
 }
 
+/// Loads up to `limit` non-empty top genre names from Moosync analytics.
 pub fn load_top_genre_names(limit: u32) -> Vec<String> {
     let Ok(resp) = get_top_genres(GetTopGenresRequest {
         options: Some(AnalyticsQueryOptions {
