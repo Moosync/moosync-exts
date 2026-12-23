@@ -4,6 +4,12 @@ common:linux --repo_env=BAZEL_CONLYOPTS="-std=gnu17"
 build --java_runtime_version=remotejdk_21
 build --tool_java_runtime_version=remotejdk_21
 
+build:release -c opt
+build:release --strip=always
+build:release --@rules_rust//rust/settings:lto=fat
+build:release --@rules_rust//rust/settings:codegen_units=1
+build:release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+
 try-import %workspace%/.bazelrc.user
 try-import %workspace%/.bazelrc.local
 

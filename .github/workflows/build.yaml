@@ -42,7 +42,7 @@ jobs:
           BASE_MANIFEST="https://github.com/${{ github.repository }}/releases/latest/download/manifest.pb"
           RELEASE_URL="https://github.com/${{ github.repository }}/releases/download/release-${{ github.sha }}"
 
-          CHANGED_TARGETS=$(bazel run //tools:gen_manifest -- \
+          CHANGED_TARGETS=$(bazel run --config=release //tools:gen_manifest -- \
             --detect-changed \
             --workspace "$PWD" \
             --base-manifest "$BASE_MANIFEST")
@@ -54,9 +54,9 @@ jobs:
           fi
 
           echo "Building changed targets: $CHANGED_TARGETS"
-          bazel build --action_env=MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE $CHANGED_TARGETS
+          bazel build --config=release --action_env=MOOSYNC_EXT_SIGNING_KEY_PASSPHRASE $CHANGED_TARGETS
           mkdir -p dist
-          bazel run //tools:gen_manifest -- \
+          bazel run --config=release //tools:gen_manifest -- \
             --out "$PWD/dist/manifest.pb" \
             --base-manifest "$BASE_MANIFEST" \
             --release-url "$RELEASE_URL" \
