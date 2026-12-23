@@ -4,6 +4,11 @@ load("@apple_music_crates//:defs.bzl", "all_crate_deps")
 
 package(default_visibility = ["//visibility:public"])
 
+alias(
+    name = "protoc",
+    actual = "@protobuf//:protoc",
+)
+
 rust_extension(
     name = "apple_music",
     srcs = glob(["src/**/*.rs"]),
@@ -15,6 +20,7 @@ rust_extension(
     allowed_paths = {},
     scopes = [
         PROVIDER_SCOPES.SEARCH,
+        PROVIDER_SCOPES.PLAYLISTS,
         PROVIDER_SCOPES.PLAYLIST_SONGS,
         PROVIDER_SCOPES.ALBUM_SONGS,
         PROVIDER_SCOPES.ARTIST_SONGS,
@@ -29,6 +35,10 @@ rust_extension(
 moounit_test(
     name = "test",
     srcs = ["test.py"],
+    data = glob(
+        [".env"],
+        allow_empty = True,
+    ),
     debug = True,
     extension = ":apple_music",
 )

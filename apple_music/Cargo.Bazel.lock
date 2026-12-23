@@ -1,5 +1,5 @@
 {
-  "checksum": "bab814125f8efff1cc1e4113b806714e95c841f0563cbedd5ab46979cd4d56b3",
+  "checksum": "7c5a35c510233ef8c5f0906bd227bae764db44e49b5d6b0fb4f947aa6800cddd",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -367,6 +367,10 @@
           {
             "id": "hex 0.4.3",
             "target": "hex"
+          },
+          {
+            "id": "m3u8-rs 6.0.1",
+            "target": "m3u8_rs"
           },
           {
             "id": "ramdl 1.0.3",
@@ -8221,11 +8225,17 @@
     },
     "pssh-box 0.1.11": {
       "build_script_attrs": {
+        "build_script_env": {
+          "PROTOC": "$(execpath @@//apple_music:protoc)"
+        },
         "deps": [
           {
             "id": "prost-build 0.13.5",
             "target": "prost_build"
           }
+        ],
+        "tools": [
+          "@@//apple_music:protoc"
         ]
       },
       "common_attrs": {
@@ -14930,6 +14940,7 @@
     "base64 0.22.1",
     "futures 0.3.34",
     "hex 0.4.3",
+    "m3u8-rs 6.0.1",
     "ramdl 1.0.3",
     "regex 1.13.1",
     "reqwest 0.12.23",

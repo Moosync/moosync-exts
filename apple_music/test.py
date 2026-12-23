@@ -1,5 +1,12 @@
 # pylint: disable=no-member,unused-import
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
 import pytest
+from google.protobuf.struct_pb2 import Value
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
     ExtensionAccountDetail,
@@ -11,24 +18,29 @@ from core.types.protos.extensions_pb2 import (
     GetSecureResponse,
     MainCommand,
     MainCommandResponse,
+    OauthCallbackRequest,
+    PerformAccountLoginRequest,
     PlaybackDetailsRequestedRequest,
     PreferenceData,
+    RegisterOauthRequest,
+    RegisterOauthResponse,
     RegisterUserPreferenceRequest,
     RegisterUserPreferenceResponse,
     RequestedAlbumSongsRequest,
     RequestedArtistSongsRequest,
     RequestedPlaylistSongsRequest,
+    RequestedPlaylistsRequest,
     RequestedRecommendationsRequest,
     RequestedSearchResultRequest,
     RequestedSongFromIdRequest,
     SetAccountRequest,
     SetAccountResponse,
+    SetCacheRequest,
 )
 from core.types.protos.songs_pb2 import (
     Album,
     Artist,
     InnerSong,
-    Playlist,
     SearchResult,
     Song,
 )
@@ -36,15 +48,109 @@ import core.types.protos.preferences_pb2 as pref_pb
 from moounit import Moounit
 
 
-@pytest.fixture
-def entry(moounit: Moounit):
+def load_env() -> dict[str, str]:
+    env_vars: dict[str, str] = {}
+    candidates = [
+        os.path.join(os.path.dirname(__file__), ".env"),
+        os.path.join(
+            os.environ.get("BUILD_WORKSPACE_DIRECTORY", ""), "apple_music", ".env"
+        ),
+        ".env",
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            with open(candidate, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        env_vars[k.strip()] = v.strip().strip("'\"")
+            break
+    return env_vars
+
+
+_ENV = load_env()
+IS_RECORD_MODE = "--record" in sys.argv
+DUMMY_MEDIA_USER_TOKEN = "dummy_apple_music_media_user_token"
+
+if IS_RECORD_MODE:
+    MEDIA_USER_TOKEN = _ENV.get(
+        "APPLE_MUSIC_MEDIA_USER_TOKEN",
+        os.environ.get("APPLE_MUSIC_MEDIA_USER_TOKEN", ""),
+    )
+else:
+    MEDIA_USER_TOKEN = DUMMY_MEDIA_USER_TOKEN
+
+
+def update_env_file(token: str) -> None:
+    workspace_dir = os.environ.get("BUILD_WORKSPACE_DIRECTORY", "")
+    if workspace_dir:
+        env_path = os.path.join(workspace_dir, "apple_music", ".env")
+    else:
+        env_path = os.path.join(os.path.dirname(__file__), ".env")
+    lines: list[str] = []
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.startswith("APPLE_MUSIC_MEDIA_USER_TOKEN="):
+                    lines.append(line.rstrip("\n"))
+    lines.append(f"APPLE_MUSIC_MEDIA_USER_TOKEN={token}")
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _register_common_mocks(moounit: Moounit) -> None:
     moounit.replay_ignore(
         request=BatchHttpRequest(),
         ignore_fields=[
+            "requests.headers",
+            "requests.body",
             "headers.user-agent",
             "headers.User-Agent",
+            "headers.authorization",
+            "headers.Authorization",
+            "headers.media-user-token",
+            "headers.music-user-token",
+            "headers.Music-User-Token",
         ],
     )
+    moounit.replay_ignore(
+        request=MainCommand(),
+        ignore_fields=[
+            "set_secure.data.value.string_value",
+            "set_cache.data",
+        ],
+    )
+    moounit.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["data"],
+    )
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="applemusic")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            register_user_preference=RegisterUserPreferenceRequest(
+                prefs=[
+                    pref_pb.PreferenceItem(
+                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="Media User Token",
+                        id="media_user_token",
+                        subtitle="Apple Music account media-user-token cookie",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(register_user_preference=RegisterUserPreferenceResponse()),
+        times=-1,
+    )
+
+
+@pytest.fixture
+def entry(moounit: Moounit):
+    _register_common_mocks(moounit)
     moounit.expect_command(
         MainCommand(
             get_secure=GetSecureRequest(data=PreferenceData(key="media_user_token"))
@@ -64,44 +170,161 @@ def entry(moounit: Moounit):
                 )
             )
         ),
-        MainCommandResponse(set_account=SetAccountResponse()),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
     )
+    moounit.call_entry()
+    return moounit
+
+
+@pytest.fixture
+def authed_entry(moounit: Moounit):
+    _register_common_mocks(moounit)
     moounit.expect_command(
         MainCommand(
-            register_user_preference=RegisterUserPreferenceRequest(
-                prefs=[
-                    pref_pb.PreferenceItem(
-                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
-                        title="Media User Token",
-                        id="media_user_token",
-                        subtitle="Apple Music account media-user-token cookie",
-                    )
-                ]
+            get_secure=GetSecureRequest(data=PreferenceData(key="media_user_token"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="media_user_token",
+                    value=Value(string_value=MEDIA_USER_TOKEN),
+                )
             )
         ),
-        MainCommandResponse(register_user_preference=RegisterUserPreferenceResponse()),
     )
     moounit.call_entry()
     return moounit
 
 
 def test_get_provider_scopes(entry: Moounit):
-    scopes = list(entry.manifest.scopes)
-    scopes.sort()
+    scopes = sorted(s.scope for s in entry.manifest.scopes)
 
-    # Check that our active scopes are reported
-    assert ExtensionProviderScope.SEARCH in scopes
-    assert ExtensionProviderScope.PLAYBACK_DETAILS in scopes
-    assert ExtensionProviderScope.ALBUM_SONGS in scopes
-    assert ExtensionProviderScope.ARTIST_SONGS in scopes
-    assert ExtensionProviderScope.PLAYLIST_SONGS in scopes
-    assert ExtensionProviderScope.RECOMMENDATIONS in scopes
-    assert ExtensionProviderScope.ACCOUNTS in scopes
-    assert len(scopes) == 7
+    assert len(scopes) == 8
+    expected = sorted(
+        [
+            ExtensionProviderScope.SEARCH,
+            ExtensionProviderScope.PLAYLISTS,
+            ExtensionProviderScope.PLAYLIST_SONGS,
+            ExtensionProviderScope.ALBUM_SONGS,
+            ExtensionProviderScope.ARTIST_SONGS,
+            ExtensionProviderScope.RECOMMENDATIONS,
+            ExtensionProviderScope.PLAYBACK_DETAILS,
+            ExtensionProviderScope.ACCOUNTS,
+        ]
+    )
+    assert scopes == expected
 
 
-def test_search(entry: Moounit):
+def test_login_flow(entry: Moounit):
+    pre_account = entry.accounts.get("apple_music")
+    assert pre_account is not None
+    assert pre_account.logged_in is False
+
     ret = entry.send_command(
+        ExtensionCommand(
+            perform_account_login=PerformAccountLoginRequest(login_status=True)
+        )
+    )
+    assert ret.HasField("perform_account_login")
+    assert ret.perform_account_login.url == "https://music.apple.com/login"
+    assert ret.perform_account_login.extra_content
+
+    token = MEDIA_USER_TOKEN
+    if IS_RECORD_MODE and not token:
+        print("\n" + "=" * 60, flush=True)
+        print(">>> APPLE MUSIC LOGIN <<<", flush=True)
+        print("Sign in at https://music.apple.com and copy the", flush=True)
+        print("`media-user-token` cookie into 'apple_music/.auth_code'", flush=True)
+        print("=" * 60, flush=True)
+
+        code_file = os.path.join(
+            os.environ.get("BUILD_WORKSPACE_DIRECTORY", ""),
+            "apple_music",
+            ".auth_code",
+        )
+        if not os.path.exists(os.path.dirname(code_file)):
+            code_file = os.path.join(os.path.dirname(__file__), ".auth_code")
+        if os.path.exists(code_file):
+            os.remove(code_file)
+
+        start_time = time.time()
+        token = ""
+        while time.time() - start_time < 600:
+            if os.path.exists(code_file):
+                with open(code_file, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                if content:
+                    token = content
+                    break
+            time.sleep(1)
+
+        assert token, "Timed out waiting for Apple Music media-user-token"
+        if os.path.exists(code_file):
+            os.remove(code_file)
+
+    cb_ret = entry.send_command(
+        ExtensionCommand(oauth_callback=OauthCallbackRequest(callback_uri=token))
+    )
+    assert cb_ret.HasField("oauth_callback")
+
+    if IS_RECORD_MODE and token:
+        update_env_file(token)
+
+    account = entry.accounts.get("apple_music")
+    assert account is not None
+    assert account.id == "apple_music"
+    assert account.name == "Apple Music"
+    assert account.package_name == "app.moosync.apple.music"
+    assert account.bg_color == "#FA233B"
+    assert account.logged_in is True
+    assert account.username == "Apple Music User"
+
+
+def test_logout_flow(authed_entry: Moounit):
+    account = authed_entry.accounts.get("apple_music")
+    assert account is not None
+    assert account.logged_in is True
+
+    logout_ret = authed_entry.send_command(
+        ExtensionCommand(
+            perform_account_login=PerformAccountLoginRequest(login_status=False)
+        )
+    )
+    assert logout_ret.HasField("perform_account_login")
+
+    logged_out_account = authed_entry.accounts.get("apple_music")
+    assert logged_out_account is not None
+    assert logged_out_account.logged_in is False
+
+    with pytest.raises(Exception) as exc_info:
+        authed_entry.send_command(
+            ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+        )
+    assert "Not logged in" in str(exc_info.value)
+
+
+def test_playlists_unauthenticated(entry: Moounit):
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+        )
+    assert "Not logged in" in str(exc_info.value)
+
+
+def test_playlists(authed_entry: Moounit):
+    ret = authed_entry.send_command(
+        ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+    )
+    assert ret.HasField("requested_playlists")
+    playlists = ret.requested_playlists.playlists
+    assert len(playlists) >= 0
+    for pl in playlists:
+        assert pl.playlist_id.startswith("app.moosync.apple.music:applemusic:playlist:")
+        assert pl.playlist_name
+
+
+def test_search(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(
             requested_search_result=RequestedSearchResultRequest(
                 query="Michael Jackson Billie Jean"
@@ -113,22 +336,22 @@ def test_search(entry: Moounit):
     assert len(songs) == 25
 
     first = songs[0]
-    assert first.song.id == "app.moosync.apple.music:applemusic:269573364"
-    assert first.song.title == "Billie Jean"
-    assert first.song.duration.seconds == 293
-    assert first.album.album_name == "Thriller"
+    assert first.song.id == "app.moosync.apple.music:applemusic:159293848"
+    assert first.song.title == "Billie Jean (Single Version)"
+    assert first.song.duration.seconds == 294
+    assert first.album.album_name == "The Essential Michael Jackson"
     assert len(first.artists) == 1
     assert first.artists[0].artist_name == "Michael Jackson"
 
     second = songs[1]
-    assert second.song.id == "app.moosync.apple.music:applemusic:273048805"
-    assert second.song.title == "Billie Jean (1981 Home Demo)"
-    assert second.song.duration.seconds == 140
-    assert second.album.album_name == "Thriller (25th Anniversary) [Deluxe Edition]"
+    assert second.song.id == "app.moosync.apple.music:applemusic:655272226"
+    assert second.song.title == "Billie Jean (Live)"
+    assert second.song.duration.seconds == 338
+    assert second.album.album_name == "The Indispensable Collection"
 
 
-def test_song_from_id(entry: Moounit):
-    ret = entry.send_command(
+def test_song_from_id(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(
             requested_song_from_id=RequestedSongFromIdRequest(id="applemusic:269573364")
         )
@@ -144,8 +367,8 @@ def test_song_from_id(entry: Moounit):
     assert song.artists[0].artist_name == "Michael Jackson"
 
 
-def test_playlist_songs(entry: Moounit):
-    ret = entry.send_command(
+def test_playlist_songs(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(
             requested_playlist_songs=RequestedPlaylistSongsRequest(
                 id="pl.f4d106fed2bd41149aaacabb233eb5eb"
@@ -154,17 +377,35 @@ def test_playlist_songs(entry: Moounit):
     )
 
     songs = ret.requested_playlist_songs.songs
-    assert len(songs) == 50
+    assert len(songs) == 58
     first = songs[0]
-    assert first.song.id == "app.moosync.apple.music:applemusic:6818209989"
-    assert first.song.title == "Solar Eclipse"
-    assert first.song.duration.seconds == 218
-    assert len(first.artists) >= 1
-    assert "Drake" in first.artists[0].artist_name
+    assert first.song.id == "app.moosync.apple.music:applemusic:6822497774"
+    assert first.song.title == "Housewife"
+    assert first.song.duration.seconds == 208
+    assert len(first.artists) == 1
+    assert first.artists[0].artist_name == "Tate McRae"
+
+    second = songs[1]
+    assert second.song.id == "app.moosync.apple.music:applemusic:6792884088"
+    assert second.song.title == "Nicole Kidman"
+    assert second.song.duration.seconds == 181
+
+    pl_ret = authed_entry.send_command(
+        ExtensionCommand(requested_playlists=RequestedPlaylistsRequest())
+    )
+    user_playlists = pl_ret.requested_playlists.playlists
+    if user_playlists:
+        user_pl_id = user_playlists[0].playlist_id
+        user_songs_ret = authed_entry.send_command(
+            ExtensionCommand(
+                requested_playlist_songs=RequestedPlaylistSongsRequest(id=user_pl_id)
+            )
+        )
+        assert user_songs_ret.HasField("requested_playlist_songs")
 
 
-def test_album_songs(entry: Moounit):
-    ret = entry.send_command(
+def test_album_songs(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(
             requested_album_songs=RequestedAlbumSongsRequest(
                 album=Album(album_id="applemusic:album:269572838")
@@ -188,8 +429,8 @@ def test_album_songs(entry: Moounit):
     assert billie_jean.song.track_no == 6.0
 
 
-def test_artist_songs(entry: Moounit):
-    ret = entry.send_command(
+def test_artist_songs(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(
             requested_artist_songs=RequestedArtistSongsRequest(
                 artist=Artist(artist_id="applemusic:artist:32940")
@@ -200,27 +441,87 @@ def test_artist_songs(entry: Moounit):
     songs = ret.requested_artist_songs.songs
     assert len(songs) == 50
     first = songs[0]
-    assert first.song.id == "app.moosync.apple.music:applemusic:269573303"
-    assert first.song.title == "Thriller"
-    assert first.song.duration.seconds == 358
+    assert first.song.id == "app.moosync.apple.music:applemusic:269573364"
+    assert first.song.title == "Billie Jean"
+    assert first.song.duration.seconds == 293
     assert len(first.artists) == 1
     assert first.artists[0].artist_name == "Michael Jackson"
 
+    second = songs[1]
+    assert second.song.id == "app.moosync.apple.music:applemusic:310505569"
+    assert second.song.title == "They Don't Care About Us"
+    assert second.song.duration.seconds == 284
 
-def test_recommendations(entry: Moounit):
-    ret = entry.send_command(
+
+def test_recommendations(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
     )
 
     songs = ret.requested_recommendations.songs
     assert len(songs) == 25
     first = songs[0]
-    assert first.song.id == "app.moosync.apple.music:applemusic:6818209989"
-    assert first.song.title == "Solar Eclipse"
+    assert first.song.id == "app.moosync.apple.music:applemusic:6814002647"
+    assert first.song.title == "Ashke"
+    assert first.song.duration.seconds == 217
+    assert first.artists[0].artist_name == "Karan Aujla & MXRCI"
+
+    second = songs[1]
+    assert second.song.id == "app.moosync.apple.music:applemusic:6814002652"
+    assert second.song.title == "Straight Up"
+    assert second.song.duration.seconds == 214
 
 
-def test_playback_details(entry: Moounit):
-    ret = entry.send_command(
+def _decode_ffmpeg_duration(
+    url: str, decryption_key: str, seek_seconds: int | None = None
+) -> float:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None, "ffmpeg is required to verify live stream playback"
+    cmd = [ffmpeg_bin, "-v", "info", "-decryption_key", decryption_key]
+    if seek_seconds is not None:
+        cmd.extend(["-ss", str(seek_seconds)])
+    cmd.extend(["-i", url, "-f", "null", "-"])
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ffmpeg failed (seek={seek_seconds}): {proc.stderr}"
+    matches = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr)
+    assert matches, f"no decoded duration in ffmpeg output: {proc.stderr}"
+    hours, minutes, seconds = matches[-1]
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def _assert_live_stream_playable_and_seekable(
+    url: str, decryption_key: str, expected_duration_secs: int
+) -> None:
+    full_secs = _decode_ffmpeg_duration(url, decryption_key)
+    assert (
+        abs(full_secs - expected_duration_secs) <= 2.0
+    ), f"full decoded duration {full_secs:.2f}s != reported {expected_duration_secs}s"
+
+    half_seek = expected_duration_secs // 2
+    half_tail_secs = _decode_ffmpeg_duration(
+        url, decryption_key, seek_seconds=half_seek
+    )
+    assert (
+        abs((half_seek + half_tail_secs) - expected_duration_secs) <= 2.0
+    ), f"seek {half_seek}s + tail {half_tail_secs:.2f}s != reported {expected_duration_secs}s"
+
+    late_seek = int(expected_duration_secs * 0.85)
+    late_tail_secs = _decode_ffmpeg_duration(
+        url, decryption_key, seek_seconds=late_seek
+    )
+    assert (
+        abs((late_seek + late_tail_secs) - expected_duration_secs) <= 2.0
+    ), f"seek {late_seek}s + tail {late_tail_secs:.2f}s != reported {expected_duration_secs}s"
+
+
+def test_playback_details(authed_entry: Moounit):
+    ret = authed_entry.send_command(
         ExtensionCommand(
             playback_details_requested=PlaybackDetailsRequestedRequest(
                 song=Song(song=InnerSong(id="applemusic:269573364"))
@@ -229,9 +530,18 @@ def test_playback_details(entry: Moounit):
     )
 
     resp = ret.playback_details_requested
-    assert resp.url.startswith("https://audio-ssl.itunes.apple.com/")
-    assert ".m4a" in resp.url
+    assert resp.url == (
+        "https://aod-ssl.itunes.apple.com/itunes-assets/Music221/v4/"
+        "1a/50/78/1a5078a5-ce74-f074-b1f5-4228b63df719/"
+        "mzaf_A269573364.rmhq.aac.wa.mp4"
+    )
     assert resp.duration.seconds == 293
+    if IS_RECORD_MODE:
+        assert resp.decryption_key
+        assert len(resp.decryption_key) == 32
+        _assert_live_stream_playable_and_seekable(
+            resp.url, resp.decryption_key, resp.duration.seconds
+        )
 
 
 def test_search_cache_hit(entry: Moounit):

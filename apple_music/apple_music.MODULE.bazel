@@ -5,4 +5,11 @@ apple_music_crate.from_cargo(
     lockfile = "//apple_music:Cargo.Bazel.lock",
     manifests = ["//apple_music:Cargo.toml"],
 )
+apple_music_crate.annotation(
+    build_script_env = {
+        "PROTOC": "$(execpath @@//apple_music:protoc)",
+    },
+    build_script_tools = ["@@//apple_music:protoc"],
+    crate = "pssh-box",
+)
 use_repo(apple_music_crate, "apple_music_crates")

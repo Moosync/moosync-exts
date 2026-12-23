@@ -1,54 +1,56 @@
-#![allow(dead_code)]
-
 use moosync_edk::{
-    api::duration_to_proto,
-    types::{Album, Artist, InnerSong, PlaybackUrl, Playlist, PreferenceData, Song, SongType},
     MoosyncError, MoosyncResult,
+    api::duration_to_proto,
+    extensions_proto::struct_proto::google::protobuf::value::Kind,
+    extensions_proto::struct_proto::google::protobuf::{
+        ListValue, Struct as ProtoStruct, Value as ProtoValue,
+    },
+    types::{Album, Artist, InnerSong, PlaybackUrl, Playlist, PreferenceData, Song, SongType},
 };
-use moosync_edk::extensions_proto::struct_proto::google::protobuf::value::Kind;
-use moosync_edk::extensions_proto::struct_proto::google::protobuf::{
-    ListValue, Struct as ProtoStruct, Value as ProtoValue,
-};
-use ramdl::api::{albums, playlists, search, songs};
-use regex::Regex;
+use m3u8_rs::{ByteRange, Map, parse_media_playlist_res};
+use ramdl::api::{search, songs};
 use serde::de::DeserializeOwned;
-use std::sync::LazyLock;
+use serde_json::Value as JsonValue;
 use std::time::Duration;
+use url::{Url, form_urlencoded};
 
-pub fn google_value_to_serde(v: ProtoValue) -> serde_json::Value {
+const EXTENSION_PACKAGE_NAME: &str = "app.moosync.apple.music";
+const TOKEN_PARAM_NAMES: &[&str] = &["media-user-token", "media_user_token", "token"];
+
+pub fn google_value_to_serde(v: ProtoValue) -> JsonValue {
     match v.kind {
-        Some(Kind::NullValue(_)) => serde_json::Value::Null,
-        Some(Kind::NumberValue(n)) => serde_json::Value::Number(
+        Some(Kind::NullValue(_)) => JsonValue::Null,
+        Some(Kind::NumberValue(n)) => JsonValue::Number(
             serde_json::Number::from_f64(n).unwrap_or(serde_json::Number::from(0)),
         ),
-        Some(Kind::StringValue(s)) => serde_json::Value::String(s),
-        Some(Kind::BoolValue(b)) => serde_json::Value::Bool(b),
+        Some(Kind::StringValue(s)) => JsonValue::String(s),
+        Some(Kind::BoolValue(b)) => JsonValue::Bool(b),
         Some(Kind::StructValue(s)) => google_struct_to_serde(s),
         Some(Kind::ListValue(l)) => {
-            serde_json::Value::Array(l.values.into_iter().map(google_value_to_serde).collect())
+            JsonValue::Array(l.values.into_iter().map(google_value_to_serde).collect())
         }
-        None => serde_json::Value::Null,
+        None => JsonValue::Null,
     }
 }
 
-pub fn google_struct_to_serde(s: ProtoStruct) -> serde_json::Value {
+pub fn google_struct_to_serde(s: ProtoStruct) -> JsonValue {
     let mut map = serde_json::Map::new();
     for (k, v) in s.fields {
         map.insert(k, google_value_to_serde(v));
     }
-    serde_json::Value::Object(map)
+    JsonValue::Object(map)
 }
 
-pub fn serde_to_google_value(v: serde_json::Value) -> ProtoValue {
+pub fn serde_to_google_value(v: JsonValue) -> ProtoValue {
     let kind = match v {
-        serde_json::Value::Null => Some(Kind::NullValue(0)),
-        serde_json::Value::Bool(b) => Some(Kind::BoolValue(b)),
-        serde_json::Value::Number(n) => Some(Kind::NumberValue(n.as_f64().unwrap_or(0.0))),
-        serde_json::Value::String(s) => Some(Kind::StringValue(s)),
-        serde_json::Value::Array(a) => Some(Kind::ListValue(ListValue {
+        JsonValue::Null => Some(Kind::NullValue(0)),
+        JsonValue::Bool(b) => Some(Kind::BoolValue(b)),
+        JsonValue::Number(n) => Some(Kind::NumberValue(n.as_f64().unwrap_or(0.0))),
+        JsonValue::String(s) => Some(Kind::StringValue(s)),
+        JsonValue::Array(a) => Some(Kind::ListValue(ListValue {
             values: a.into_iter().map(serde_to_google_value).collect(),
         })),
-        serde_json::Value::Object(o) => {
+        JsonValue::Object(o) => {
             let fields = o
                 .into_iter()
                 .map(|(k, v)| (k, serde_to_google_value(v)))
@@ -63,51 +65,79 @@ pub fn cast_prefdata<T: DeserializeOwned>(prefs: PreferenceData) -> MoosyncResul
     let value = prefs
         .value
         .map(google_value_to_serde)
-        .unwrap_or(serde_json::Value::Null);
+        .unwrap_or(JsonValue::Null);
     let res: Option<T> =
         serde_json::from_value(value).map_err(|e| MoosyncError::String(e.to_string()))?;
     Ok(res)
 }
 
-static SONG_URL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"https?://music\.apple\.com/[a-z]{2}/(?:album/[^/]+/|song/[^/]+/)?(?:\d+\?i=(\d+)|(\d+))"#).unwrap()
-});
-
-static PLAYLIST_URL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"https?://music\.apple\.com/[a-z]{2}/playlist/[^/]+/(pl\.[a-zA-Z0-9]+|pl\.u-[a-zA-Z0-9]+)"#).unwrap()
-});
-
-static ALBUM_URL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"https?://music\.apple\.com/[a-z]{2}/album/[^/]+/(\d+)(?:\?.*)?$"#).unwrap()
-});
-
-static ARTIST_URL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"https?://music\.apple\.com/[a-z]{2}/artist/[^/]+/(\d+)"#).unwrap()
-});
-
-pub fn extract_song_id(url: &str) -> Option<String> {
-    let caps = SONG_URL_REGEX.captures(url)?;
-    caps.get(1)
-        .or_else(|| caps.get(2))
-        .map(|m| m.as_str().to_string())
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
-pub fn extract_playlist_id(url: &str) -> Option<String> {
-    let caps = PLAYLIST_URL_REGEX.captures(url)?;
-    caps.get(1).map(|m| m.as_str().to_string())
+fn extract_from_query(query: &str) -> Option<String> {
+    let safe_query = query.replace('+', "%2B");
+    for (key, value) in form_urlencoded::parse(safe_query.as_bytes()) {
+        if TOKEN_PARAM_NAMES.contains(&key.as_ref()) {
+            return non_empty(&value);
+        }
+    }
+    None
 }
 
-pub fn extract_album_id(url: &str) -> Option<String> {
-    if url.contains("?i=") {
+pub fn extract_media_user_token(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let caps = ALBUM_URL_REGEX.captures(url)?;
-    caps.get(1).map(|m| m.as_str().to_string())
+
+    if trimmed.contains(';') {
+        for pair in trimmed.split(';') {
+            if let Some((name, value)) = pair.trim().split_once('=') {
+                if TOKEN_PARAM_NAMES.contains(&name.trim()) {
+                    return non_empty(value);
+                }
+            }
+        }
+        return None;
+    }
+
+    if let Some((_, query)) = trimmed.split_once('?') {
+        let query_part = query.split('#').next().unwrap_or(query);
+        if let Some(token) = extract_from_query(query_part) {
+            return Some(token);
+        }
+    }
+
+    if trimmed.contains('&') {
+        if let Some(token) = extract_from_query(trimmed) {
+            return Some(token);
+        }
+    }
+
+    if let Some((name, value)) = trimmed.split_once('=') {
+        let clean_name = name.trim();
+        if TOKEN_PARAM_NAMES.contains(&clean_name) {
+            return non_empty(value);
+        }
+    }
+
+    non_empty(trimmed)
 }
 
-pub fn extract_artist_id(url: &str) -> Option<String> {
-    let caps = ARTIST_URL_REGEX.captures(url)?;
-    caps.get(1).map(|m| m.as_str().to_string())
+pub fn strip_id_prefix<'a>(raw_id: &'a str, entity_prefix: Option<&str>) -> &'a str {
+    let mut id = raw_id
+        .trim_start_matches("app.moosync.apple.music:")
+        .trim_start_matches("applemusic:");
+    if let Some(prefix) = entity_prefix {
+        id = id.trim_start_matches(prefix);
+    }
+    id.trim_start_matches("applemusic:")
 }
 
 pub fn format_artwork_url(template: &str, size: u32) -> String {
@@ -118,12 +148,93 @@ pub fn format_artwork_url(template: &str, size: u32) -> String {
         .replace("{c}", "")
 }
 
+fn next_contiguous_end(prev_end: Option<u64>, raw: &ByteRange) -> Option<u64> {
+    if raw.length == 0 {
+        return None;
+    }
+    let expected_start = match prev_end {
+        Some(end) => end.checked_add(1)?,
+        None => 0,
+    };
+    let start = raw.offset.unwrap_or(expected_start);
+    if start != expected_start {
+        return None;
+    }
+    start.checked_add(raw.length - 1)
+}
+
+fn try_resolve_single_mp4_url(
+    base_url: &Url,
+    map: &Map,
+    segments: &[m3u8_rs::MediaSegment],
+) -> Option<String> {
+    let map_url = base_url.join(&map.uri).ok()?;
+    let mut prev_end = if let Some(ref map_range) = map.byte_range {
+        Some(next_contiguous_end(None, map_range)?)
+    } else {
+        None
+    };
+
+    for segment in segments {
+        let seg_url = base_url.join(&segment.uri).ok()?;
+        if seg_url != map_url {
+            return None;
+        }
+        let seg_range = segment.byte_range.as_ref()?;
+        prev_end = Some(next_contiguous_end(prev_end, seg_range)?);
+    }
+
+    prev_end?;
+    Some(map_url.to_string())
+}
+
+pub fn resolve_m3u8_stream(m3u8_url: &str, m3u8_bytes: &[u8]) -> Option<(String, String)> {
+    let playlist = parse_media_playlist_res(m3u8_bytes).ok()?;
+    let base_url = Url::parse(m3u8_url).ok()?;
+
+    let mut pssh: Option<String> = None;
+    let mut single_map: Option<&Map> = None;
+    let mut multiple_maps = false;
+
+    for segment in &playlist.segments {
+        if pssh.is_none() {
+            if let Some(ref key) = segment.key {
+                if let Some(ref uri) = key.uri {
+                    if !uri.starts_with("skd://") {
+                        pssh = Some(uri.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ref map) = segment.map {
+            if single_map.is_none() {
+                single_map = Some(map);
+            } else {
+                multiple_maps = true;
+            }
+        }
+    }
+
+    let pssh = pssh?;
+    let stream_url = if !multiple_maps {
+        single_map
+            .and_then(|map| try_resolve_single_mp4_url(&base_url, map, &playlist.segments))
+            .unwrap_or_else(|| m3u8_url.to_string())
+    } else {
+        m3u8_url.to_string()
+    };
+
+    Some((stream_url, pssh))
+}
+
 pub fn song_from_ramdl(song: &songs::Songs) -> Song {
     let id = format!("applemusic:{}", song.id);
     let attr = &song.attributes;
     let cover = format_artwork_url(&attr.artwork.url, 600);
     let preview_url = attr.previews.first().map(|p| p.url.clone());
-    let duration = Some(duration_to_proto(Duration::from_millis(attr.duration_in_millis)));
+    let duration = Some(duration_to_proto(Duration::from_millis(
+        attr.duration_in_millis,
+    )));
 
     let album = attr.album_name.as_ref().map(|name| Album {
         album_name: Some(name.clone()),
@@ -140,13 +251,12 @@ pub fn song_from_ramdl(song: &songs::Songs) -> Song {
 
     Song {
         song: Some(InnerSong {
-            id: Some(id.clone()),
+            id: Some(id),
             title: Some(attr.name.clone()),
             duration,
             r#type: SongType::Url as i32,
             url: Some(attr.url.clone()),
             playback_url: preview_url
-                .clone()
                 .or_else(|| Some(attr.url.clone()))
                 .map(|url| PlaybackUrl {
                     url,
@@ -185,13 +295,12 @@ pub fn song_from_search(song: &search::Song) -> Song {
 
     Song {
         song: Some(InnerSong {
-            id: Some(id.clone()),
+            id: Some(id),
             title: Some(attr.name.clone()),
             duration: Some(duration),
             r#type: SongType::Url as i32,
             url: Some(attr.url.clone()),
             playback_url: preview_url
-                .clone()
                 .or_else(|| Some(attr.url.clone()))
                 .map(|url| PlaybackUrl {
                     url,
@@ -208,27 +317,6 @@ pub fn song_from_search(song: &search::Song) -> Song {
     }
 }
 
-pub fn album_from_ramdl(album: &albums::Albums) -> Album {
-    let id = format!("applemusic:album:{}", album.id);
-    let attr = album.attributes.as_ref();
-    let name = attr.map(|a| a.name.clone()).unwrap_or_default();
-    let artist = attr.map(|a| a.artist_name.clone());
-    let cover = attr.map(|a| format_artwork_url(&a.artwork.url, 600));
-    let count = attr.map(|a| a.track_count as f64).unwrap_or(0.0);
-    let year = attr.and_then(|a| a.release_date.clone());
-
-    Album {
-        album_id: Some(id),
-        album_name: Some(name),
-        album_artist: artist,
-        album_coverpath_high: cover,
-        album_song_count: count,
-        year,
-        extension: Some("app.moosync.apple.music".into()),
-        ..Default::default()
-    }
-}
-
 pub fn album_from_search(album: &search::Album) -> Album {
     let id = format!("applemusic:album:{}", album.id);
     let attr = &album.attributes;
@@ -241,28 +329,35 @@ pub fn album_from_search(album: &search::Album) -> Album {
         album_coverpath_high: Some(cover),
         album_song_count: attr.track_count as f64,
         year: Some(attr.release_date.clone()),
-        extension: Some("app.moosync.apple.music".into()),
+        extension: Some(EXTENSION_PACKAGE_NAME.into()),
         ..Default::default()
     }
 }
 
 pub fn artist_from_search(artist: &search::Artist) -> Artist {
     let id = format!("applemusic:artist:{}", artist.id);
-    let cover = artist.attributes.artwork.as_ref().map(|a| format_artwork_url(&a.url, 600));
+    let cover = artist
+        .attributes
+        .artwork
+        .as_ref()
+        .map(|a| format_artwork_url(&a.url, 600));
 
     Artist {
         artist_id: Some(id),
         artist_name: Some(artist.attributes.name.clone()),
         artist_coverpath: cover,
-        extension: Some("app.moosync.apple.music".into()),
+        extension: Some(EXTENSION_PACKAGE_NAME.into()),
         ..Default::default()
     }
 }
 
-pub fn playlist_from_ramdl(playlist: &playlists::Playlists) -> Playlist {
+pub fn playlist_from_search(playlist: &search::Playlist) -> Playlist {
     let id = format!("applemusic:playlist:{}", playlist.id);
     let attr = &playlist.attributes;
-    let cover = attr.artwork.as_ref().map(|a| format_artwork_url(&a.url, 600));
+    let cover = attr
+        .artwork
+        .as_ref()
+        .map(|a| format_artwork_url(&a.url, 600));
     let desc = attr
         .description
         .as_ref()
@@ -273,23 +368,119 @@ pub fn playlist_from_ramdl(playlist: &playlists::Playlists) -> Playlist {
         playlist_name: attr.name.clone(),
         playlist_coverpath: cover,
         playlist_desc: desc,
-        extension: Some("app.moosync.apple.music".into()),
+        extension: Some(EXTENSION_PACKAGE_NAME.into()),
         ..Default::default()
     }
 }
 
-pub fn playlist_from_search(playlist: &search::Playlist) -> Playlist {
-    let id = format!("applemusic:playlist:{}", playlist.id);
-    let attr = &playlist.attributes;
-    let cover = attr.artwork.as_ref().map(|a| format_artwork_url(&a.url, 600));
-    let desc = attr.description.as_ref().and_then(|d| d.short.clone().or_else(|| d.standard.clone()));
+pub fn library_playlist_from_json(item: &JsonValue) -> Option<Playlist> {
+    let raw_id = item.get("id").and_then(JsonValue::as_str)?;
+    let attrs = item.get("attributes")?;
+    let name = attrs
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let cover = attrs
+        .get("artwork")
+        .and_then(|artwork| artwork.get("url"))
+        .and_then(JsonValue::as_str)
+        .map(|url| format_artwork_url(url, 600));
+    let desc = attrs
+        .get("description")
+        .and_then(|d| d.get("standard").or_else(|| d.get("short")))
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
 
-    Playlist {
-        playlist_id: Some(id),
-        playlist_name: attr.name.clone(),
+    Some(Playlist {
+        playlist_id: Some(format!("applemusic:playlist:{raw_id}")),
+        playlist_name: name,
         playlist_coverpath: cover,
         playlist_desc: desc,
-        extension: Some("app.moosync.apple.music".into()),
+        extension: Some(EXTENSION_PACKAGE_NAME.into()),
         ..Default::default()
-    }
+    })
+}
+
+pub fn library_song_from_json(item: &JsonValue) -> Option<Song> {
+    let attrs = item.get("attributes")?;
+    let song_id = attrs
+        .get("playParams")
+        .and_then(|pp| pp.get("catalogId"))
+        .and_then(JsonValue::as_str)
+        .or_else(|| item.get("id").and_then(JsonValue::as_str))?;
+
+    let title = attrs
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let artist_name = attrs
+        .get("artistName")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let album_name = attrs
+        .get("albumName")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+    let cover = attrs
+        .get("artwork")
+        .and_then(|artwork| artwork.get("url"))
+        .and_then(JsonValue::as_str)
+        .map(|url| format_artwork_url(url, 600));
+    let duration = attrs
+        .get("durationInMillis")
+        .and_then(JsonValue::as_u64)
+        .map(|ms| duration_to_proto(Duration::from_millis(ms)));
+    let track_no = attrs.get("trackNumber").and_then(JsonValue::as_f64);
+    let date = attrs
+        .get("releaseDate")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+    let url = attrs
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+    let preview_url = attrs
+        .get("previews")
+        .and_then(JsonValue::as_array)
+        .and_then(|previews| previews.first())
+        .and_then(|preview| preview.get("url"))
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+
+    let album = album_name.map(|name| Album {
+        album_name: Some(name),
+        album_artist: Some(artist_name.clone()),
+        album_coverpath_high: cover.clone(),
+        ..Default::default()
+    });
+
+    let artist = Artist {
+        artist_name: Some(artist_name),
+        artist_coverpath: cover.clone(),
+        ..Default::default()
+    };
+
+    Some(Song {
+        song: Some(InnerSong {
+            id: Some(format!("applemusic:{song_id}")),
+            title: Some(title),
+            duration,
+            r#type: SongType::Url as i32,
+            url: url.clone(),
+            playback_url: preview_url.or(url).map(|u| PlaybackUrl {
+                url: u,
+                ..Default::default()
+            }),
+            song_cover_path_high: cover,
+            track_no,
+            date,
+            ..Default::default()
+        }),
+        album,
+        artists: vec![artist],
+        ..Default::default()
+    })
 }

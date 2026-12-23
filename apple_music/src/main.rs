@@ -1,26 +1,28 @@
 #![no_main]
-#![allow(dead_code)]
 
 use moosync_edk::{
+    MoosyncResult,
     api::{
-        self, duration_to_proto, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents,
-        PlayerProvider, PreferenceEvents, Provider,
+        self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
+        PreferenceEvents, Provider, duration_to_proto,
     },
     cache::{get_cache, set_cache, set_cache_with_ttl},
+    error,
     handler::register_extension,
     info,
     types::{
         CustomRequest, CustomRequestResponse, ExtensionAccountDetail, GetSecureRequest,
-        PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
+        OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
+        PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceData, PreferenceItem,
-        PreferenceType, RegisterUserPreferenceRequest, RequestedAlbumSongsRequest,
-        RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
-        RequestedPlaylistSongsRequest, RequestedPlaylistSongsResponse,
+        PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
+        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
+        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
+        RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
         RequestedRecommendationsRequest, RequestedRecommendationsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
         RequestedSongFromIdResponse, SearchResult, SetAccountRequest, SetSecureRequest, Song,
     },
-    MoosyncResult,
 };
 
 mod cache_keys;
@@ -29,8 +31,14 @@ mod utils;
 
 use client::AppleMusicClient;
 use utils::{
-    cast_prefdata, serde_to_google_value,
+    cast_prefdata, extract_media_user_token, google_struct_to_serde, serde_to_google_value,
+    strip_id_prefix,
 };
+
+const MEDIA_USER_TOKEN_KEY: &str = "media_user_token";
+const APPLE_MUSIC_LOGIN_URL: &str = "https://music.apple.com/login";
+const APPLE_MUSIC_OAUTH_ROUTE: &str = "applemusic";
+const LOGIN_INSTRUCTIONS: &str = "Sign in at https://music.apple.com, copy the `media-user-token` cookie from DevTools, and paste it in Apple Music extension preferences.";
 
 struct AppleMusic {
     client: AppleMusicClient,
@@ -50,33 +58,57 @@ impl AppleMusic {
     fn get_stored_token() -> Option<String> {
         let resp = api::get_secure(GetSecureRequest {
             data: Some(PreferenceData {
-                key: "media_user_token".into(),
+                key: MEDIA_USER_TOKEN_KEY.into(),
                 ..Default::default()
             }),
         })
         .ok()?;
         let pref = resp.data?;
-        cast_prefdata::<String>(pref).ok().flatten()
+        cast_prefdata::<String>(pref)
+            .ok()
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
     }
 
     fn sync_account(&self, token: Option<&str>) {
-        let logged_in = token.is_some();
+        let logged_in = token.is_some_and(|t| !t.trim().is_empty());
         let username = if logged_in {
-            Some("Apple Music User".into())
+            self.client
+                .get_username()
+                .or_else(|| Some("Apple Music User".into()))
         } else {
             None
         };
-        let _ = api::set_account(SetAccountRequest {
+        if let Err(e) = api::set_account(SetAccountRequest {
             account: Some(ExtensionAccountDetail {
                 id: "apple_music".into(),
                 package_name: "app.moosync.apple.music".into(),
                 name: "Apple Music".into(),
                 bg_color: "#FA233B".into(),
                 logged_in,
-                icon: "".into(),
+                icon: String::new(),
                 username,
             }),
-        });
+        }) {
+            error!("Failed to set Apple Music account state: {:?}", e);
+        }
+    }
+
+    fn apply_user_token(&self, raw_input: &str) -> MoosyncResult<()> {
+        let token = extract_media_user_token(raw_input)
+            .ok_or("No valid media-user-token found in input")?;
+        api::set_secure(SetSecureRequest {
+            data: Some(PreferenceData {
+                key: MEDIA_USER_TOKEN_KEY.into(),
+                value: Some(serde_to_google_value(serde_json::Value::String(
+                    token.clone(),
+                ))),
+                ..Default::default()
+            }),
+        })?;
+        self.client.set_user_token(&token)?;
+        self.sync_account(Some(&token));
+        Ok(())
     }
 }
 
@@ -88,56 +120,73 @@ impl PlayerProvider for AppleMusic {}
 
 impl PreferenceEvents for AppleMusic {
     fn preference_changed(&self, req: PreferenceChangedRequest) -> MoosyncResult<()> {
-        if let Some(pref_args) = req.preference {
-            if pref_args.key == "media_user_token" {
-                if let Some(st) = pref_args.value {
-                    let val = utils::google_struct_to_serde(st);
-                    let token = val
-                        .get("value")
-                        .or_else(|| val.get("media_user_token"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.as_str());
+        let Some(pref_args) = req.preference else {
+            return Ok(());
+        };
+        if pref_args.key != MEDIA_USER_TOKEN_KEY {
+            return Ok(());
+        }
+        let Some(st) = pref_args.value else {
+            return Ok(());
+        };
+        let val = google_struct_to_serde(st);
+        let token = val
+            .get("value")
+            .or_else(|| val.get(MEDIA_USER_TOKEN_KEY))
+            .and_then(|v| v.as_str())
+            .or_else(|| val.as_str());
 
-                    if let Some(token) = token {
-                        let _ = api::set_secure(SetSecureRequest {
-                            data: Some(PreferenceData {
-                                key: "media_user_token".into(),
-                                value: Some(serde_to_google_value(serde_json::Value::String(token.to_string()))),
-                                ..Default::default()
-                            }),
-                        });
-                        self.client.set_user_token(token)?;
-                        self.sync_account(Some(token));
-                    }
-                }
-            }
+        if let Some(token) = token {
+            self.apply_user_token(token)?;
         }
         Ok(())
     }
 }
 
 impl Accounts for AppleMusic {
-    fn perform_account_login(&self, args: PerformAccountLoginRequest) -> MoosyncResult<PerformAccountLoginResponse> {
-        let status = if args.login_status {
-            "Please set your Apple Music media-user-token in extension preferences.".into()
-        } else {
-            let _ = api::set_secure(SetSecureRequest {
-                data: Some(PreferenceData {
-                    key: "media_user_token".into(),
-                    value: None,
-                    ..Default::default()
-                }),
+    fn perform_account_login(
+        &self,
+        args: PerformAccountLoginRequest,
+    ) -> MoosyncResult<PerformAccountLoginResponse> {
+        if args.login_status {
+            return Ok(PerformAccountLoginResponse {
+                url: APPLE_MUSIC_LOGIN_URL.into(),
+                device_code: None,
+                extra_content: Some(LOGIN_INSTRUCTIONS.into()),
             });
-            let _ = self.client.set_user_token("");
-            self.sync_account(None);
-            "".into()
-        };
-        Ok(PerformAccountLoginResponse { status })
+        }
+
+        if let Err(e) = api::set_secure(SetSecureRequest {
+            data: Some(PreferenceData {
+                key: MEDIA_USER_TOKEN_KEY.into(),
+                value: None,
+                ..Default::default()
+            }),
+        }) {
+            error!("Failed to clear Apple Music token: {:?}", e);
+        }
+        self.client.set_user_token("")?;
+        self.sync_account(None);
+        Ok(PerformAccountLoginResponse {
+            url: String::new(),
+            device_code: None,
+            extra_content: None,
+        })
+    }
+
+    fn oauth_callback(&self, req: OauthCallbackRequest) -> MoosyncResult<OauthCallbackResponse> {
+        self.apply_user_token(&req.callback_uri)?;
+        Ok(OauthCallbackResponse {
+            extra_content: None,
+        })
     }
 }
 
 impl Provider for AppleMusic {
-    fn requested_search_result(&self, req: RequestedSearchResultRequest) -> MoosyncResult<RequestedSearchResultResponse> {
+    fn requested_search_result(
+        &self,
+        req: RequestedSearchResultRequest,
+    ) -> MoosyncResult<RequestedSearchResultResponse> {
         info!("Search requested for query: {}", req.query);
         let cache_key = cache_keys::search(&req.query);
         if let Ok(Some(cached)) = get_cache::<SearchResult>(&cache_key) {
@@ -159,8 +208,11 @@ impl Provider for AppleMusic {
         })
     }
 
-    fn requested_song_from_id(&self, req: RequestedSongFromIdRequest) -> MoosyncResult<RequestedSongFromIdResponse> {
-        let id = req.id.trim_start_matches("applemusic:");
+    fn requested_song_from_id(
+        &self,
+        req: RequestedSongFromIdRequest,
+    ) -> MoosyncResult<RequestedSongFromIdResponse> {
+        let id = strip_id_prefix(&req.id, None);
         info!("Get song from ID: {}", id);
         let cache_key = cache_keys::song(id);
         if let Ok(Some(cached)) = get_cache::<Song>(&cache_key) {
@@ -174,14 +226,32 @@ impl Provider for AppleMusic {
         Ok(RequestedSongFromIdResponse { song })
     }
 
+    fn requested_playlists(
+        &self,
+        req: RequestedPlaylistsRequest,
+    ) -> MoosyncResult<RequestedPlaylistsResponse> {
+        if !self.client.has_user_token() {
+            return Err("Not logged in".into());
+        }
+
+        let cache_key = cache_keys::user_playlists();
+        if !req.refresh {
+            if let Ok(Some(cached)) = get_cache::<RequestedPlaylistsResponse>(&cache_key) {
+                return Ok(cached);
+            }
+        }
+
+        let playlists = self.client.get_playlists()?;
+        let resp = RequestedPlaylistsResponse { playlists };
+        let _ = set_cache_with_ttl(&cache_key, &resp, Some(3600));
+        Ok(resp)
+    }
+
     fn requested_playlist_songs(
         &self,
         req: RequestedPlaylistSongsRequest,
     ) -> MoosyncResult<RequestedPlaylistSongsResponse> {
-        let id = req
-            .id
-            .trim_start_matches("applemusic:playlist:")
-            .trim_start_matches("applemusic:");
+        let id = strip_id_prefix(&req.id, Some("playlist:"));
         info!("Get playlist songs: {}", id);
         let cache_key = cache_keys::playlist_songs(id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key) {
@@ -193,11 +263,7 @@ impl Provider for AppleMusic {
             songs,
             next_page_token: None,
         };
-        let _ = set_cache_with_ttl(
-            &cache_key,
-            &resp,
-            Some(3600),
-        );
+        let _ = set_cache_with_ttl(&cache_key, &resp, Some(3600));
 
         Ok(resp)
     }
@@ -208,9 +274,7 @@ impl Provider for AppleMusic {
     ) -> MoosyncResult<RequestedAlbumSongsResponse> {
         let album = req.album.ok_or("No album provided")?;
         let id = album.album_id.unwrap_or_default();
-        let clean_id = id
-            .trim_start_matches("applemusic:album:")
-            .trim_start_matches("applemusic:");
+        let clean_id = strip_id_prefix(&id, Some("album:"));
         info!("Get album songs: {}", clean_id);
         let cache_key = cache_keys::album_songs(clean_id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedAlbumSongsResponse>(&cache_key) {
@@ -222,10 +286,7 @@ impl Provider for AppleMusic {
             songs,
             next_page_token: None,
         };
-        let _ = set_cache(
-            &cache_key,
-            &resp,
-        );
+        let _ = set_cache(&cache_key, &resp);
 
         Ok(resp)
     }
@@ -236,9 +297,7 @@ impl Provider for AppleMusic {
     ) -> MoosyncResult<RequestedArtistSongsResponse> {
         let artist = req.artist.ok_or("No artist provided")?;
         let id = artist.artist_id.unwrap_or_default();
-        let clean_id = id
-            .trim_start_matches("applemusic:artist:")
-            .trim_start_matches("applemusic:");
+        let clean_id = strip_id_prefix(&id, Some("artist:"));
         info!("Get artist songs: {}", clean_id);
         let cache_key = cache_keys::artist_songs(clean_id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(&cache_key) {
@@ -250,11 +309,7 @@ impl Provider for AppleMusic {
             songs,
             next_page_token: None,
         };
-        let _ = set_cache_with_ttl(
-            &cache_key,
-            &resp,
-            Some(86400),
-        );
+        let _ = set_cache_with_ttl(&cache_key, &resp, Some(86400));
 
         Ok(resp)
     }
@@ -273,11 +328,7 @@ impl Provider for AppleMusic {
 
         let songs = self.client.get_recommendations()?;
         let resp = RequestedRecommendationsResponse { songs };
-        let _ = set_cache_with_ttl(
-            &cache_key,
-            &resp,
-            Some(3600),
-        );
+        let _ = set_cache_with_ttl(&cache_key, &resp, Some(3600));
 
         Ok(resp)
     }
@@ -289,15 +340,12 @@ impl Provider for AppleMusic {
         let song = req.song.ok_or("No song provided")?;
         let inner = song.song.ok_or("No inner song provided")?;
         let id = inner.id.unwrap_or_default();
-        let clean_id = id.trim_start_matches("applemusic:");
+        let clean_id = strip_id_prefix(&id, None);
         info!("Get playback details for: {}", clean_id);
 
         let (url, drm_key, duration) = self.client.get_playback_details(clean_id)?;
-        if let Some(ref key) = drm_key {
-            info!(
-                "Acquired Widevine DRM decryption key for {}: {}",
-                clean_id, key
-            );
+        if drm_key.is_some() {
+            info!("Acquired Widevine DRM decryption key for {}", clean_id);
         }
 
         Ok(PlaybackDetailsRequestedResponse {
@@ -311,9 +359,9 @@ impl Provider for AppleMusic {
     fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
         if req.request_id == "get_drm_key" {
             if let Some(ref payload) = req.payload {
-                let val = utils::google_struct_to_serde(payload.clone());
+                let val = google_struct_to_serde(payload.clone());
                 if let Some(song_id) = val.get("song_id").and_then(|v| v.as_str()) {
-                    let clean_id = song_id.trim_start_matches("applemusic:");
+                    let clean_id = strip_id_prefix(song_id, None);
                     let (_url, drm_key, _duration) = self.client.get_playback_details(clean_id)?;
                     return Ok(CustomRequestResponse {
                         mime_type: Some("text/plain".into()),
@@ -335,15 +383,23 @@ pub extern "C" fn init() {
     ext.sync_account(token.as_deref());
     register_extension(Box::new(ext)).unwrap();
 
-    let _ = api::register_user_preference(RegisterUserPreferenceRequest {
+    if let Err(e) = api::register_oauth(RegisterOauthRequest {
+        url: APPLE_MUSIC_OAUTH_ROUTE.into(),
+    }) {
+        error!("Failed to register Apple Music oauth route: {:?}", e);
+    }
+
+    if let Err(e) = api::register_user_preference(RegisterUserPreferenceRequest {
         prefs: vec![PreferenceItem {
             pref_type: PreferenceType::TextInputGroup as i32,
             title: "Media User Token".into(),
-            id: "media_user_token".into(),
+            id: MEDIA_USER_TOKEN_KEY.into(),
             subtitle: "Apple Music account media-user-token cookie".into(),
             ..Default::default()
         }],
-    });
+    }) {
+        error!("Failed to register Apple Music preferences: {:?}", e);
+    }
     info!("Initialized Apple Music extension");
 }
 

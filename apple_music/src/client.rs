@@ -3,17 +3,21 @@ use std::time::Duration;
 
 use futures::executor::block_on;
 use moosync_edk::{
-    error, info,
+    MoosyncResult, error, info,
     types::{Album, Artist, Playlist, SearchResult, Song},
-    warn, MoosyncResult,
+    warn,
 };
 use ramdl::stream_info::StreamInfo;
-use ramdl::AppleMusicDownloader;
+use ramdl::{AMP_API_URL, AppleMusicDownloader};
+use serde_json::Value as JsonValue;
 
 use crate::utils::{
-    album_from_ramdl, album_from_search, artist_from_search, playlist_from_ramdl,
-    playlist_from_search, song_from_ramdl, song_from_search,
+    album_from_search, artist_from_search, library_playlist_from_json, library_song_from_json,
+    playlist_from_search, resolve_m3u8_stream, song_from_ramdl, song_from_search,
 };
+
+const MUSIC_USER_TOKEN_HEADER: &str = "Music-User-Token";
+const DEFAULT_USERNAME: &str = "Apple Music User";
 
 pub struct AppleMusicClient {
     downloader: Mutex<AppleMusicDownloader>,
@@ -34,6 +38,10 @@ impl AppleMusicClient {
         }
     }
 
+    pub fn has_user_token(&self) -> bool {
+        !self.downloader.lock().unwrap().media_user_token().is_empty()
+    }
+
     pub fn set_user_token(&self, token: &str) -> MoosyncResult<()> {
         let mut downloader = self.downloader.lock().unwrap();
         *downloader = block_on(AppleMusicDownloader::new_with_media_user_token(token))
@@ -41,10 +49,64 @@ impl AppleMusicClient {
         Ok(())
     }
 
+    fn get_me_json(downloader: &AppleMusicDownloader, path: &str) -> MoosyncResult<JsonValue> {
+        let token = downloader.media_user_token();
+        if token.is_empty() {
+            return Err("Not logged in".into());
+        }
+        let url = format!("{AMP_API_URL}{path}");
+        let resp = block_on(
+            downloader
+                .client()
+                .get(&url)
+                .header(MUSIC_USER_TOKEN_HEADER, token)
+                .send(),
+        )
+        .map_err(|e| format!("Apple Music request to {path} failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = block_on(resp.text()).unwrap_or_default();
+            return Err(format!("Apple Music {path} returned {status}: {body}").into());
+        }
+        block_on(resp.json::<JsonValue>())
+            .map_err(|e| format!("Failed to parse JSON from {path}: {e}").into())
+    }
+
+    pub fn get_username(&self) -> Option<String> {
+        let downloader = self.downloader.lock().unwrap();
+        if downloader.media_user_token().is_empty() {
+            return None;
+        }
+        match Self::get_me_json(&downloader, "/v1/me/social-profile") {
+            Ok(json) => {
+                let name = json["data"][0]["attributes"]["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                Some(name.unwrap_or_else(|| DEFAULT_USERNAME.to_string()))
+            }
+            Err(e) => {
+                warn!("Failed to fetch Apple Music social profile: {:?}", e);
+                Some(DEFAULT_USERNAME.to_string())
+            }
+        }
+    }
+
+    pub fn get_playlists(&self) -> MoosyncResult<Vec<Playlist>> {
+        let downloader = self.downloader.lock().unwrap();
+        let json = Self::get_me_json(&downloader, "/v1/me/library/playlists?limit=100")?;
+        let playlists = json["data"]
+            .as_array()
+            .map(|items| items.iter().filter_map(library_playlist_from_json).collect())
+            .unwrap_or_default();
+        Ok(playlists)
+    }
+
     pub fn search(&self, query: String) -> MoosyncResult<SearchResult> {
         let downloader = self.downloader.lock().unwrap();
-        let res = block_on(downloader.search(&query))
-            .map_err(|e| format!("Search failed: {:?}", e))?;
+        let res =
+            block_on(downloader.search(&query)).map_err(|e| format!("Search failed: {:?}", e))?;
 
         let songs: Vec<Song> = res.songs.iter().map(song_from_search).collect();
         let albums: Vec<Album> = res.albums.iter().map(album_from_search).collect();
@@ -71,17 +133,6 @@ impl AppleMusicClient {
         }
     }
 
-    pub fn get_album(&self, id: &str) -> MoosyncResult<Option<Album>> {
-        let downloader = self.downloader.lock().unwrap();
-        match block_on(downloader.get_album(id)) {
-            Ok(album) => Ok(Some(album_from_ramdl(&album))),
-            Err(e) => {
-                warn!("Failed to fetch album {}: {:?}", id, e);
-                Ok(None)
-            }
-        }
-    }
-
     pub fn get_album_songs(&self, id: &str) -> MoosyncResult<Vec<Song>> {
         let downloader = self.downloader.lock().unwrap();
         let tracks = block_on(downloader.get_album_tracks(id))
@@ -89,19 +140,18 @@ impl AppleMusicClient {
         Ok(tracks.iter().map(song_from_ramdl).collect())
     }
 
-    pub fn get_playlist(&self, id: &str) -> MoosyncResult<Option<Playlist>> {
-        let downloader = self.downloader.lock().unwrap();
-        match block_on(downloader.get_playlist(id)) {
-            Ok(playlist) => Ok(Some(playlist_from_ramdl(&playlist))),
-            Err(e) => {
-                warn!("Failed to fetch playlist {}: {:?}", id, e);
-                Ok(None)
-            }
-        }
-    }
-
     pub fn get_playlist_songs(&self, id: &str) -> MoosyncResult<Vec<Song>> {
         let downloader = self.downloader.lock().unwrap();
+        if id.starts_with("p.") {
+            let path = format!("/v1/me/library/playlists/{id}/tracks?limit=100");
+            let json = Self::get_me_json(&downloader, &path)?;
+            let songs = json["data"]
+                .as_array()
+                .map(|items| items.iter().filter_map(library_song_from_json).collect())
+                .unwrap_or_default();
+            return Ok(songs);
+        }
+
         let tracks = block_on(downloader.get_playlist_tracks(id))
             .map_err(|e| format!("Failed to fetch playlist tracks: {:?}", e))?;
         Ok(tracks.iter().map(song_from_ramdl).collect())
@@ -121,51 +171,60 @@ impl AppleMusicClient {
         Ok(songs.iter().map(song_from_ramdl).collect())
     }
 
-    pub fn get_playback_details(&self, song_id: &str) -> MoosyncResult<(String, Option<String>, Option<Duration>)> {
+    pub fn get_playback_details(
+        &self,
+        song_id: &str,
+    ) -> MoosyncResult<(String, Option<String>, Option<Duration>)> {
         let downloader = self.downloader.lock().unwrap();
         info!("Resolving playback details for song: {}", song_id);
 
         // 1. Try actual WebPlayback endpoint and DRM decryption keys:
         match block_on(downloader.get_webplayback(song_id)) {
             Ok(webplayback) => {
-                let stream_info = block_on(StreamInfo::new_with_webplayback(&webplayback)).ok();
-                let drm_key = if let Some(ref si) = stream_info {
-                    match block_on(downloader.get_decryption_key(si, song_id)) {
-                        Ok(k) => {
-                            info!("Successfully acquired Widevine DRM decryption key: {}", k);
-                            Some(k)
-                        }
-                        Err(e) => {
-                            warn!("Failed to acquire DRM key: {:?}", e);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
+                let asset = webplayback.song_list.first().and_then(|s| {
+                    s.assets
+                        .iter()
+                        .find(|t| t.flavor == "28:ctrp256")
+                        .or_else(|| s.assets.iter().find(|t| t.flavor == "32:ctrp64"))
+                });
 
-                let stream_url = stream_info
-                    .map(|si| si.stream_url)
-                    .or_else(|| {
-                        webplayback
-                            .song_list
-                            .first()
-                            .and_then(|s| s.assets.iter().find(|t| t.flavor == "28:ctrp256"))
-                            .map(|a| a.url.clone())
-                    });
+                if let Some(asset) = asset {
+                    let duration = Some(Duration::from_millis(asset.metadata.duration));
+                    let m3u8_res = block_on(downloader.client().get(&asset.url).send())
+                        .ok()
+                        .and_then(|resp| block_on(resp.bytes()).ok())
+                        .and_then(|bytes| resolve_m3u8_stream(&asset.url, &bytes));
 
-                let duration = webplayback
-                    .song_list
-                    .first()
-                    .and_then(|s| s.assets.iter().find(|t| t.flavor == "28:ctrp256"))
-                    .map(|a| Duration::from_millis(a.metadata.duration));
+                    let (stream_url, drm_key) = if let Some((resolved_url, pssh)) = m3u8_res {
+                        let stream_info = StreamInfo {
+                            stream_url: resolved_url.clone(),
+                            pssh,
+                            codec: String::new(),
+                        };
+                        let key = match block_on(downloader.get_decryption_key(&stream_info, song_id))
+                        {
+                            Ok(k) => {
+                                info!("Successfully acquired Widevine DRM decryption key");
+                                Some(k)
+                            }
+                            Err(e) => {
+                                warn!("Failed to acquire DRM key: {:?}", e);
+                                None
+                            }
+                        };
+                        (resolved_url, key)
+                    } else {
+                        (asset.url.clone(), None)
+                    };
 
-                if let Some(url) = stream_url {
-                    return Ok((url, drm_key, duration));
+                    return Ok((stream_url, drm_key, duration));
                 }
             }
             Err(e) => {
-                warn!("Webplayback resolution failed for {}: {:?}. Trying catalog preview.", song_id, e);
+                warn!(
+                    "Webplayback resolution failed for {}: {:?}. Trying catalog preview.",
+                    song_id, e
+                );
             }
         }
 
