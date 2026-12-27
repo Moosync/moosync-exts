@@ -51,18 +51,48 @@ impl SoloistPlayer {
         self.runtime.is_paired()
     }
 
-    pub fn has_verification_failure(&self) -> bool {
-        matches!(*provision::SOLOIST_PROVISION_STATE.lock().unwrap(), Some(Err(_)))
+    pub fn has_provision_failure(&self) -> bool {
+        matches!(
+            *provision::SOLOIST_PROVISION_STATE.lock().unwrap(),
+            Some(Err(_))
+        )
+    }
+
+    pub fn has_daemon_failure(&self) -> bool {
+        self.runtime.daemon_failed.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_daemon_failed(&self) {
+        self.runtime.daemon_failed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn has_pairing_failure(&self) -> bool {
+        self.runtime.pairing_failed.load(Ordering::SeqCst)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.runtime.is_own_process_running()
+    }
+
+    pub fn is_running_or_pairing_handoff(&self) -> bool {
+        if self.runtime.is_own_process_running() {
+            return true;
+        }
+        !self.runtime.daemon_started.load(Ordering::SeqCst)
+            && !self.runtime.daemon_failed.load(Ordering::SeqCst)
+            && self.runtime.pairing_process.lock().unwrap().is_some()
     }
 
     pub fn has_session_lock_conflict(&self) -> bool {
         self.runtime.session_lock_conflict.load(Ordering::SeqCst)
     }
 
-    pub fn clear_session_lock_conflict(&self) {
+    pub fn clear_runtime_failures(&self) {
         self.runtime
             .session_lock_conflict
             .store(false, Ordering::SeqCst);
+        self.runtime.daemon_failed.store(false, Ordering::SeqCst);
+        self.runtime.pairing_failed.store(false, Ordering::SeqCst);
     }
 
     pub fn set_port(&self, port: u16) {

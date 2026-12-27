@@ -126,12 +126,18 @@ impl DaemonContext {
 
         if code == EXPIRATION_EXIT_CODE {
             cleanup_expired_binaries();
+            self.runtime.daemon_failed.store(true, Ordering::SeqCst);
+            self.runtime.set_status(SoloistStatus::Error(
+                "Spotify Soloist build expired (exit code 10).".into(),
+            ));
+            return;
         }
 
         if self.another_session_running.swap(false, Ordering::SeqCst) {
             self.runtime
                 .session_lock_conflict
                 .store(true, Ordering::SeqCst);
+            self.runtime.daemon_failed.store(true, Ordering::SeqCst);
             let detail = self
                 .last_error_line
                 .lock()
@@ -168,6 +174,7 @@ impl DaemonContext {
                 session.port
             };
             if let Err(err) = spawn_soloist_daemon(&self.runtime, port, &api_key, true, true) {
+                self.runtime.daemon_failed.store(true, Ordering::SeqCst);
                 self.runtime.set_status(SoloistStatus::Error(format!(
                     "Spotify Soloist exited (code: {code}) and restart failed: {err}"
                 )));
@@ -175,6 +182,7 @@ impl DaemonContext {
             return;
         }
 
+        self.runtime.daemon_failed.store(true, Ordering::SeqCst);
         let detail = self
             .last_error_line
             .lock()
@@ -297,7 +305,10 @@ pub(super) fn spawn_soloist_daemon(
     allow_retry_soloist: bool,
     allow_retry_aaudio: bool,
 ) -> MoosyncResult<()> {
-    ensure_soloist_dirs()?;
+    if let Err(err) = ensure_soloist_dirs() {
+        runtime.daemon_failed.store(true, Ordering::SeqCst);
+        return Err(err);
+    }
 
     let is_android = get_platform()
         .map(|p| p.os == "android")
@@ -316,8 +327,9 @@ pub(super) fn spawn_soloist_daemon(
         api_key,
     ];
 
-    if is_android {
-        ensure_aaudio_sink_started(runtime, allow_retry_aaudio)?;
+    if is_android && let Err(err) = ensure_aaudio_sink_started(runtime, allow_retry_aaudio) {
+        runtime.daemon_failed.store(true, Ordering::SeqCst);
+        return Err(err);
     }
 
     let env = build_soloist_env(Some(api_key));
@@ -346,11 +358,18 @@ pub(super) fn spawn_soloist_daemon(
     }
 
     info!("Spawning Spotify Soloist on ws port {port}");
-    let child = spawn_soloist_process(&args, &env, allow_retry_soloist)?;
+    let child = match spawn_soloist_process(&args, &env, allow_retry_soloist) {
+        Ok(child) => child,
+        Err(err) => {
+            runtime.daemon_failed.store(true, Ordering::SeqCst);
+            return Err(err);
+        }
+    };
 
     match child.get_status() {
         Ok((true, _)) => {}
         Ok((false, exit_code)) => {
+            runtime.daemon_failed.store(true, Ordering::SeqCst);
             if exit_code == Some(EXPIRATION_EXIT_CODE) {
                 cleanup_expired_binaries();
                 return Err(MoosyncError::String(
@@ -362,6 +381,7 @@ pub(super) fn spawn_soloist_daemon(
             return Err(MoosyncError::String(err_msg));
         }
         Err(err) => {
+            runtime.daemon_failed.store(true, Ordering::SeqCst);
             let err_msg = format!("Spotify Soloist exited immediately ({err})");
             runtime.set_status(SoloistStatus::Error(err_msg.clone()));
             return Err(MoosyncError::String(err_msg));
@@ -387,6 +407,8 @@ pub(super) fn spawn_soloist_daemon(
     child.on_exit(move |code| exit_ctx.on_exit(code));
 
     *runtime.process.lock().unwrap() = Some(child);
+    runtime.daemon_started.store(true, Ordering::SeqCst);
+    runtime.daemon_failed.store(false, Ordering::SeqCst);
     runtime.ws_ready.store(false, Ordering::SeqCst);
 
     if connect_socket_once(runtime, port).is_ok() {
@@ -419,6 +441,16 @@ pub(super) fn start_pairing_mode(
         return Ok(());
     }
 
+    if api_key.is_empty() {
+        runtime.pairing_failed.store(true, Ordering::SeqCst);
+        runtime.set_status(SoloistStatus::Inactive(
+            "Soloist API Key not configured".into(),
+        ));
+        return Err(MoosyncError::String(
+            "Soloist API Key is required to pair Spotify Soloist".into(),
+        ));
+    }
+
     let mut pairing_guard = runtime.pairing_process.lock().unwrap();
     if let Some(proc) = pairing_guard.as_ref() {
         if proc.get_status().map(|(running, _)| running).unwrap_or(false) {
@@ -431,6 +463,7 @@ pub(super) fn start_pairing_mode(
     }
 
     if let Some(Err(ref err)) = *SOLOIST_PROVISION_STATE.lock().unwrap() {
+        runtime.pairing_failed.store(true, Ordering::SeqCst);
         runtime.set_status(SoloistStatus::Error(err.clone()));
         return Err(MoosyncError::String(err.clone()));
     }
@@ -438,12 +471,17 @@ pub(super) fn start_pairing_mode(
     let freshly_downloaded = match ensure_binary_downloaded(is_premium) {
         Ok(downloaded) => downloaded,
         Err(err) => {
+            runtime.pairing_failed.store(true, Ordering::SeqCst);
             runtime.set_status(SoloistStatus::Error(err.to_string()));
             return Err(err);
         }
     };
 
-    ensure_soloist_dirs()?;
+    if let Err(err) = ensure_soloist_dirs() {
+        runtime.pairing_failed.store(true, Ordering::SeqCst);
+        runtime.set_status(SoloistStatus::Error(err.to_string()));
+        return Err(err);
+    }
 
     let is_android = get_platform()
         .map(|p| p.os == "android")
@@ -469,6 +507,7 @@ pub(super) fn start_pairing_mode(
     let child = match spawn_soloist_process(&args, &env, !freshly_downloaded) {
         Ok(child) => child,
         Err(err) => {
+            runtime.pairing_failed.store(true, Ordering::SeqCst);
             runtime.set_status(SoloistStatus::Error(err.to_string()));
             return Err(err);
         }
@@ -499,6 +538,7 @@ pub(super) fn start_pairing_mode(
     });
     let child_id = child.id;
     let runtime_for_exit = Arc::clone(runtime);
+    let api_key_for_exit = api_key.to_string();
     child.on_exit(move |code| {
         {
             let mut guard = runtime_for_exit.pairing_process.lock().unwrap();
@@ -506,29 +546,53 @@ pub(super) fn start_pairing_mode(
                 *guard = None;
             }
         }
-        let status = if code == EXPIRATION_EXIT_CODE {
+        if code == EXPIRATION_EXIT_CODE {
             cleanup_expired_binaries();
-            SoloistStatus::Error("Spotify Soloist build expired (exit code 10).".into())
-        } else if code == 0 || SoloistRuntime::has_stored_session() {
+            runtime_for_exit
+                .pairing_failed
+                .store(true, Ordering::SeqCst);
+            runtime_for_exit.daemon_failed.store(true, Ordering::SeqCst);
+            runtime_for_exit.set_status(SoloistStatus::Error(
+                "Spotify Soloist build expired (exit code 10).".into(),
+            ));
+            return;
+        }
+        if code == 0 || SoloistRuntime::has_stored_session() {
             runtime_for_exit.session.lock().unwrap().is_paired = true;
-            SoloistStatus::Connected("Paired and ready".into())
-        } else {
-            let detail = last_output
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|msg| format!(" ({msg})"))
-                .unwrap_or_default();
-            SoloistStatus::Error(format!("Pairing exited with code {code}{detail}"))
-        };
-        runtime_for_exit.set_status(status);
+            runtime_for_exit
+                .pairing_failed
+                .store(false, Ordering::SeqCst);
+            if !api_key_for_exit.is_empty() {
+                if let Err(err) = start_soloist(&runtime_for_exit, is_premium, &api_key_for_exit) {
+                    warn!("Failed to start Spotify Soloist after pairing: {err}");
+                    runtime_for_exit.set_status(SoloistStatus::Error(err.to_string()));
+                }
+                return;
+            }
+            runtime_for_exit.set_status(SoloistStatus::Connected("Paired and ready".into()));
+            return;
+        }
+        runtime_for_exit
+            .pairing_failed
+            .store(true, Ordering::SeqCst);
+        let detail = last_output
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|msg| format!(" ({msg})"))
+            .unwrap_or_default();
+        runtime_for_exit.set_status(SoloistStatus::Error(format!(
+            "Pairing exited with code {code}{detail}"
+        )));
     });
 
     match child.get_status() {
         Ok((true, _)) => {}
         Ok((false, exit_code)) => {
+            runtime.pairing_failed.store(true, Ordering::SeqCst);
             if exit_code == Some(EXPIRATION_EXIT_CODE) {
                 cleanup_expired_binaries();
+                runtime.daemon_failed.store(true, Ordering::SeqCst);
                 let err_msg = "Spotify Soloist build expired (exit code 10).".to_string();
                 runtime.set_status(SoloistStatus::Error(err_msg.clone()));
                 return Err(MoosyncError::String(err_msg));
@@ -541,6 +605,7 @@ pub(super) fn start_pairing_mode(
             if runtime.is_paired() {
                 return Ok(());
             }
+            runtime.pairing_failed.store(true, Ordering::SeqCst);
             let err_msg = format!("Pairing exited immediately ({err})");
             runtime.set_status(SoloistStatus::Error(err_msg.clone()));
             return Err(MoosyncError::String(err_msg));
@@ -548,6 +613,7 @@ pub(super) fn start_pairing_mode(
     }
 
     *pairing_guard = Some(child);
+    runtime.pairing_failed.store(false, Ordering::SeqCst);
     runtime.set_status(SoloistStatus::Discovery(
         "Advertising 'Moosync' via Spotify Connect".into(),
     ));
@@ -579,6 +645,7 @@ pub(super) fn poll_pairing_status(runtime: &Arc<SoloistRuntime>) -> MoosyncResul
                 runtime.set_status(SoloistStatus::Connected("Paired and ready".into()));
                 return Ok(true);
             }
+            runtime.pairing_failed.store(true, Ordering::SeqCst);
             let still_discovering = matches!(
                 runtime.session.lock().unwrap().status,
                 SoloistStatus::Discovery(_)
@@ -594,17 +661,21 @@ pub(super) fn poll_pairing_status(runtime: &Arc<SoloistRuntime>) -> MoosyncResul
     if exit_code == Some(0) {
         info!("Soloist pairing completed successfully");
         runtime.session.lock().unwrap().is_paired = true;
+        runtime.pairing_failed.store(false, Ordering::SeqCst);
         runtime.set_status(SoloistStatus::Connected("Paired and ready".into()));
         return Ok(true);
     }
     if exit_code == Some(EXPIRATION_EXIT_CODE) {
         cleanup_expired_binaries();
+        runtime.pairing_failed.store(true, Ordering::SeqCst);
+        runtime.daemon_failed.store(true, Ordering::SeqCst);
         let msg = "Spotify Soloist build expired (exit code 10).".to_string();
         runtime.set_status(SoloistStatus::Error(msg.clone()));
         return Err(MoosyncError::String(msg));
     }
 
     warn!("Soloist pairing process exited with code: {exit_code:?}");
+    runtime.pairing_failed.store(true, Ordering::SeqCst);
     runtime.set_status(SoloistStatus::Error(format!(
         "Pairing exited with code {exit_code:?}"
     )));
@@ -622,6 +693,7 @@ pub(super) fn start_soloist(
         ));
     }
     if api_key.is_empty() {
+        runtime.daemon_failed.store(true, Ordering::SeqCst);
         runtime.set_status(SoloistStatus::Inactive(
             "Soloist API Key not configured".into(),
         ));
@@ -631,6 +703,7 @@ pub(super) fn start_soloist(
     }
 
     if let Some(Err(ref err)) = *SOLOIST_PROVISION_STATE.lock().unwrap() {
+        runtime.daemon_failed.store(true, Ordering::SeqCst);
         runtime.set_status(SoloistStatus::Error(err.clone()));
         return Err(MoosyncError::String(err.clone()));
     }
@@ -644,7 +717,13 @@ pub(super) fn start_soloist(
     runtime.last_is_premium.store(is_premium, Ordering::SeqCst);
     runtime.session.lock().unwrap().last_api_key = api_key.to_string();
 
-    let mut freshly_downloaded = ensure_binary_downloaded(is_premium)?;
+    let mut freshly_downloaded = match ensure_binary_downloaded(is_premium) {
+        Ok(downloaded) => downloaded,
+        Err(err) => {
+            runtime.daemon_failed.store(true, Ordering::SeqCst);
+            return Err(err);
+        }
+    };
 
     if let Some(pairing_proc) = runtime.pairing_process.lock().unwrap().take() {
         let _ = pairing_proc.kill();
@@ -662,7 +741,13 @@ pub(super) fn start_soloist(
                 if exit_code == Some(EXPIRATION_EXIT_CODE) {
                     cleanup_expired_binaries();
                     drop(proc_guard);
-                    freshly_downloaded = ensure_binary_downloaded(is_premium)?;
+                    freshly_downloaded = match ensure_binary_downloaded(is_premium) {
+                        Ok(downloaded) => downloaded,
+                        Err(err) => {
+                            runtime.daemon_failed.store(true, Ordering::SeqCst);
+                            return Err(err);
+                        }
+                    };
                 }
                 false
             }

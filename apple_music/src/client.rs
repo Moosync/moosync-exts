@@ -223,67 +223,51 @@ impl AppleMusicClient {
         let downloader = self.downloader.lock().unwrap();
         info!("Resolving playback details for song: {}", song_id);
 
-        // 1. Try actual WebPlayback endpoint and DRM decryption keys:
-        match block_on(downloader.get_webplayback(song_id)) {
-            Ok(webplayback) => {
-                let asset = webplayback.song_list.first().and_then(|s| {
-                    s.assets
-                        .iter()
-                        .find(|t| t.flavor == "28:ctrp256")
-                        .or_else(|| s.assets.iter().find(|t| t.flavor == "32:ctrp64"))
-                });
-
-                if let Some(asset) = asset {
-                    let duration = Some(Duration::from_millis(asset.metadata.duration));
-                    let m3u8_res = block_on(downloader.client().get(&asset.url).send())
-                        .ok()
-                        .and_then(|resp| block_on(resp.bytes()).ok())
-                        .and_then(|bytes| resolve_m3u8_stream(&asset.url, &bytes));
-
-                    let (stream_url, drm_key) = if let Some((resolved_url, pssh)) = m3u8_res {
-                        let stream_info = StreamInfo {
-                            stream_url: resolved_url.clone(),
-                            pssh,
-                            codec: String::new(),
-                        };
-                        let key = match block_on(downloader.get_decryption_key(&stream_info, song_id))
-                        {
-                            Ok(k) => {
-                                info!("Successfully acquired Widevine DRM decryption key");
-                                Some(k)
-                            }
-                            Err(e) => {
-                                warn!("Failed to acquire DRM key: {:?}", e);
-                                None
-                            }
-                        };
-                        (resolved_url, key)
-                    } else {
-                        (asset.url.clone(), None)
-                    };
-
-                    return Ok((stream_url, drm_key, duration));
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "Webplayback resolution failed for {}: {:?}. Trying catalog preview.",
-                    song_id, e
-                );
-            }
-        }
-
-        // 2. Fallback to catalog preview stream URL:
-        let song = block_on(downloader.get_songs(song_id))
-            .map_err(|e| format!("Failed to get song {}: {:?}", song_id, e))?;
-        let preview_url = song
-            .attributes
-            .previews
+        let webplayback = block_on(downloader.get_webplayback(song_id))
+            .map_err(|e| format!("Webplayback resolution failed for {}: {:?}", song_id, e))?;
+        let asset = webplayback
+            .song_list
             .first()
-            .map(|p| p.url.clone())
-            .ok_or_else(|| format!("No playback or preview URL available for song {}", song_id))?;
-        let duration = Some(Duration::from_millis(song.attributes.duration_in_millis));
+            .and_then(|s| {
+                s.assets
+                    .iter()
+                    .find(|t| t.flavor == "28:ctrp256")
+                    .or_else(|| s.assets.iter().find(|t| t.flavor == "32:ctrp64"))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "No playable webplayback asset available for song {}",
+                    song_id
+                )
+            })?;
 
-        Ok((preview_url, None, duration))
+        let duration = Some(Duration::from_millis(asset.metadata.duration));
+        let m3u8_res = block_on(downloader.client().get(&asset.url).send())
+            .ok()
+            .and_then(|resp| block_on(resp.bytes()).ok())
+            .and_then(|bytes| resolve_m3u8_stream(&asset.url, &bytes));
+
+        let (stream_url, drm_key) = if let Some((resolved_url, pssh)) = m3u8_res {
+            let stream_info = StreamInfo {
+                stream_url: resolved_url.clone(),
+                pssh,
+                codec: String::new(),
+            };
+            let key = match block_on(downloader.get_decryption_key(&stream_info, song_id)) {
+                Ok(k) => {
+                    info!("Successfully acquired Widevine DRM decryption key");
+                    Some(k)
+                }
+                Err(e) => {
+                    warn!("Failed to acquire DRM key: {:?}", e);
+                    None
+                }
+            };
+            (resolved_url, key)
+        } else {
+            (asset.url.clone(), None)
+        };
+
+        Ok((stream_url, drm_key, duration))
     }
 }

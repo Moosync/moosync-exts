@@ -27,6 +27,10 @@ const DOWNLOAD_ALREADY_ATTEMPTED_ERR: &str =
 
 pub(super) static SOLOIST_PROVISION_STATE: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
+fn record_provision_error(err: &MoosyncError) {
+    *SOLOIST_PROVISION_STATE.lock().unwrap() = Some(Err(err.to_string()));
+}
+
 pub(super) fn soloist_bin_path() -> String {
     let is_android = get_platform()
         .map(|platform| platform.os == "android")
@@ -165,7 +169,10 @@ pub(super) fn refresh_soloist_binary() -> MoosyncResult<()> {
     drop(state);
 
     cleanup_expired_binaries();
-    download_soloist_binary()
+    download_soloist_binary().map_err(|err| {
+        record_provision_error(&err);
+        err
+    })
 }
 
 pub(super) fn ensure_binary_downloaded(is_premium: bool) -> MoosyncResult<bool> {
@@ -181,8 +188,14 @@ pub(super) fn ensure_binary_downloaded(is_premium: bool) -> MoosyncResult<bool> 
     let platform = get_platform()?;
     let is_android = platform.os == "android";
     if is_android {
-        extract_glibc_archive(&platform.arch)?;
-        extract_aaudio_sink(&platform.arch)?;
+        if let Err(err) = extract_glibc_archive(&platform.arch) {
+            record_provision_error(&err);
+            return Err(err);
+        }
+        if let Err(err) = extract_aaudio_sink(&platform.arch) {
+            record_provision_error(&err);
+            return Err(err);
+        }
     }
     if find_soloist_binary(Path::new(SOLOIST_BIN_DIR), is_android).is_some() {
         return Ok(false);
@@ -198,7 +211,12 @@ pub(super) fn ensure_binary_downloaded(is_premium: bool) -> MoosyncResult<bool> 
     *state = Some(Ok(()));
     drop(state);
 
-    download_soloist_binary().map(|()| true)
+    download_soloist_binary()
+        .map(|()| true)
+        .map_err(|err| {
+            record_provision_error(&err);
+            err
+        })
 }
 
 pub(super) fn build_soloist_env(api_key: Option<&str>) -> HashMap<String, String> {

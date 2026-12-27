@@ -86,7 +86,7 @@ impl PlayerProvider for SpotifyExtension {
             return Ok(CanPlayResponse { can_play: false });
         }
 
-        if self.soloist_player.has_verification_failure() {
+        if self.soloist_player.has_provision_failure() {
             return Ok(CanPlayResponse { can_play: false });
         }
 
@@ -95,18 +95,45 @@ impl PlayerProvider for SpotifyExtension {
             return Ok(CanPlayResponse { can_play: false });
         }
 
+        if self.soloist_player.has_daemon_failure() {
+            warn!("can_play: soloist daemon previously failed");
+            return Ok(CanPlayResponse { can_play: false });
+        }
+
         if !self.soloist_player.is_paired() {
+            if self.soloist_player.has_pairing_failure() {
+                warn!("can_play: soloist pairing previously failed");
+                return Ok(CanPlayResponse { can_play: false });
+            }
             let api_key = load_soloist_api_key();
+            if api_key.is_empty() {
+                self.soloist_player.mark_daemon_failed();
+                return Ok(CanPlayResponse { can_play: false });
+            }
             let paired = self.soloist_player.poll_pairing_status().unwrap_or(false);
             if paired {
                 if let Err(err) = self.soloist_player.start_soloist(true, &api_key) {
                     error!("start_soloist failed: {}", err);
+                    self.update_soloist_status();
+                    return Ok(CanPlayResponse { can_play: false });
                 }
-            } else if let Err(err) = self.soloist_player.start_pairing_mode(true, &api_key) {
+                self.update_soloist_status();
+                return Ok(CanPlayResponse {
+                    can_play: self.soloist_player.is_running(),
+                });
+            }
+            if !self.soloist_player.has_pairing_failure()
+                && let Err(err) = self.soloist_player.start_pairing_mode(true, &api_key)
+            {
                 error!("start_pairing_mode failed: {}", err);
             }
             self.update_soloist_status();
-            return Ok(CanPlayResponse { can_play: paired });
+            return Ok(CanPlayResponse { can_play: false });
+        }
+
+        if !self.soloist_player.is_running_or_pairing_handoff() {
+            warn!("can_play: soloist process is not running");
+            return Ok(CanPlayResponse { can_play: false });
         }
 
         Ok(CanPlayResponse { can_play: true })

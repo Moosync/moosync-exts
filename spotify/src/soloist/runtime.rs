@@ -62,6 +62,9 @@ pub(super) struct SoloistRuntime {
     pub(super) pending_restart: AtomicBool,
     pub(super) last_is_premium: AtomicBool,
     pub(super) session_lock_conflict: AtomicBool,
+    pub(super) daemon_started: AtomicBool,
+    pub(super) daemon_failed: AtomicBool,
+    pub(super) pairing_failed: AtomicBool,
     pub(super) restart_attempts: AtomicU32,
 }
 
@@ -98,6 +101,9 @@ impl SoloistRuntime {
             pending_restart: AtomicBool::new(false),
             last_is_premium: AtomicBool::new(false),
             session_lock_conflict: AtomicBool::new(false),
+            daemon_started: AtomicBool::new(false),
+            daemon_failed: AtomicBool::new(false),
+            pairing_failed: AtomicBool::new(false),
             restart_attempts: AtomicU32::new(0),
         }
     }

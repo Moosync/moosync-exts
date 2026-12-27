@@ -5,7 +5,7 @@ use moosync_edk::{
     extensions_proto::struct_proto::google::protobuf::{
         ListValue, Struct as ProtoStruct, Value as ProtoValue,
     },
-    types::{Album, Artist, InnerSong, PlaybackUrl, Playlist, PreferenceData, Song, SongType},
+    types::{Album, Artist, InnerSong, Playlist, PreferenceData, Song, SongType},
 };
 use m3u8_rs::{ByteRange, Map, parse_media_playlist_res};
 use ramdl::api::{search, songs};
@@ -238,7 +238,6 @@ pub fn song_from_ramdl(song: &songs::Songs) -> Song {
     let id = format!("applemusic:{}", song.id);
     let attr = &song.attributes;
     let cover = format_artwork_url(&attr.artwork.url, 600);
-    let preview_url = attr.previews.first().map(|p| p.url.clone());
     let duration = Some(duration_to_proto(Duration::from_millis(
         attr.duration_in_millis,
     )));
@@ -263,12 +262,7 @@ pub fn song_from_ramdl(song: &songs::Songs) -> Song {
             duration,
             r#type: SongType::Url as i32,
             url: Some(attr.url.clone()),
-            playback_url: preview_url
-                .or_else(|| Some(attr.url.clone()))
-                .map(|url| PlaybackUrl {
-                    url,
-                    ..Default::default()
-                }),
+            playback_url: None,
             song_cover_path_high: Some(cover),
             track_no: attr.track_number.map(|n| n as f64),
             date: attr.release_date.clone(),
@@ -284,7 +278,6 @@ pub fn song_from_search(song: &search::Song) -> Song {
     let id = format!("applemusic:{}", song.id);
     let attr = &song.attributes;
     let cover = format_artwork_url(&attr.artwork.url, 600);
-    let preview_url = attr.previews.first().map(|p| p.url.clone());
     let duration = duration_to_proto(Duration::from_millis(attr.duration_in_millis as u64));
 
     let album = Album {
@@ -307,12 +300,7 @@ pub fn song_from_search(song: &search::Song) -> Song {
             duration: Some(duration),
             r#type: SongType::Url as i32,
             url: Some(attr.url.clone()),
-            playback_url: preview_url
-                .or_else(|| Some(attr.url.clone()))
-                .map(|url| PlaybackUrl {
-                    url,
-                    ..Default::default()
-                }),
+            playback_url: None,
             song_cover_path_high: Some(cover),
             track_no: Some(attr.track_number as f64),
             date: Some(attr.release_date.clone()),
@@ -449,13 +437,6 @@ pub fn library_song_from_json(item: &JsonValue) -> Option<Song> {
         .get("url")
         .and_then(JsonValue::as_str)
         .map(ToString::to_string);
-    let preview_url = attrs
-        .get("previews")
-        .and_then(JsonValue::as_array)
-        .and_then(|previews| previews.first())
-        .and_then(|preview| preview.get("url"))
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
 
     let album = album_name.map(|name| Album {
         album_name: Some(name),
@@ -476,11 +457,8 @@ pub fn library_song_from_json(item: &JsonValue) -> Option<Song> {
             title: Some(title),
             duration,
             r#type: SongType::Url as i32,
-            url: url.clone(),
-            playback_url: preview_url.or(url).map(|u| PlaybackUrl {
-                url: u,
-                ..Default::default()
-            }),
+            url,
+            playback_url: None,
             song_cover_path_high: cover,
             track_no,
             date,

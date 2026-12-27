@@ -105,6 +105,7 @@ impl SpotifyExtension {
         }
         let api_key = load_soloist_api_key();
         if api_key.is_empty() {
+            self.soloist_player.mark_daemon_failed();
             self.soloist_player.set_status(SoloistStatus::Inactive(
                 "Soloist API Key not configured".into(),
             ));
@@ -165,11 +166,11 @@ impl PreferenceEvents for SpotifyExtension {
         };
         if is_pref_key(&pref.key, PREF_SOLOIST_WS_PORT) {
             self.soloist_player.set_port(load_soloist_port());
-            self.soloist_player.clear_session_lock_conflict();
+            self.soloist_player.clear_runtime_failures();
             self.ensure_soloist_pairing();
             self.update_soloist_status();
         } else if is_pref_key(&pref.key, PREF_SOLOIST_API_KEY) {
-            self.soloist_player.clear_session_lock_conflict();
+            self.soloist_player.clear_runtime_failures();
             self.ensure_soloist_pairing();
             self.update_soloist_status();
         } else if is_pref_key(&pref.key, PREF_SOLOIST_AUDIO_QUALITY) {
@@ -209,6 +210,7 @@ impl Accounts for SpotifyExtension {
                 url: String::new(),
                 device_code: None,
                 extra_content,
+                webview: None,
             });
         };
 
@@ -218,6 +220,7 @@ impl Accounts for SpotifyExtension {
                 url,
                 device_code: None,
                 extra_content: None,
+                webview: None,
             });
         }
 
@@ -231,6 +234,7 @@ impl Accounts for SpotifyExtension {
             url: String::new(),
             device_code: None,
             extra_content: None,
+            webview: None,
         })
     }
 
@@ -245,7 +249,7 @@ impl Accounts for SpotifyExtension {
         drop(guard);
 
         self.sync_account();
-        self.soloist_player.clear_session_lock_conflict();
+        self.soloist_player.clear_runtime_failures();
         let pairing_outcome = self.ensure_soloist_pairing();
         self.update_soloist_status();
         Ok(OauthCallbackResponse {
