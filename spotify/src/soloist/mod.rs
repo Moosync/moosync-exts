@@ -6,6 +6,7 @@ mod prefs;
 mod process;
 mod protocol;
 mod provision;
+mod provision_state;
 mod runtime;
 mod state;
 mod ws;
@@ -52,10 +53,7 @@ impl SoloistPlayer {
     }
 
     pub fn has_provision_failure(&self) -> bool {
-        matches!(
-            *provision::SOLOIST_PROVISION_STATE.lock().unwrap(),
-            Some(Err(_))
-        )
+        provision::SOLOIST_PROVISION_STATE.has_failure()
     }
 
     pub fn has_daemon_failure(&self) -> bool {

@@ -201,13 +201,10 @@ pub(super) fn spawn_soloist_process(
     env: &HashMap<String, String>,
     allow_retry: bool,
 ) -> MoosyncResult<ChildProcess> {
-    let allow_retry = {
-        let state = SOLOIST_PROVISION_STATE.lock().unwrap();
-        if let Some(Err(ref err)) = *state {
-            return Err(MoosyncError::String(err.clone()));
-        }
-        allow_retry && state.is_none()
-    };
+    let can_retry = SOLOIST_PROVISION_STATE
+        .can_retry()
+        .map_err(MoosyncError::String)?;
+    let allow_retry = allow_retry && can_retry;
     let result = spawn_with_hash_mismatch_retry(
         allow_retry,
         || {
@@ -227,7 +224,7 @@ pub(super) fn spawn_soloist_process(
     if let Err(ref err) = result
         && is_hash_mismatch_error(&err.to_string())
     {
-        *SOLOIST_PROVISION_STATE.lock().unwrap() = Some(Err(err.to_string()));
+        SOLOIST_PROVISION_STATE.record_error(err.to_string());
     }
     result
 }
@@ -263,7 +260,7 @@ fn ensure_aaudio_sink_started(runtime: &Arc<SoloistRuntime>, allow_retry: bool) 
         Ok(child) => child,
         Err(err) => {
             if is_hash_mismatch_error(&err.to_string()) {
-                *SOLOIST_PROVISION_STATE.lock().unwrap() = Some(Err(err.to_string()));
+                SOLOIST_PROVISION_STATE.record_error(err.to_string());
             }
             return Err(err);
         }
@@ -462,10 +459,10 @@ pub(super) fn start_pairing_mode(
         *pairing_guard = None;
     }
 
-    if let Some(Err(ref err)) = *SOLOIST_PROVISION_STATE.lock().unwrap() {
+    if let Some(err) = SOLOIST_PROVISION_STATE.cached_error() {
         runtime.pairing_failed.store(true, Ordering::SeqCst);
         runtime.set_status(SoloistStatus::Error(err.clone()));
-        return Err(MoosyncError::String(err.clone()));
+        return Err(MoosyncError::String(err));
     }
 
     let freshly_downloaded = match ensure_binary_downloaded(is_premium) {
@@ -702,10 +699,10 @@ pub(super) fn start_soloist(
         ));
     }
 
-    if let Some(Err(ref err)) = *SOLOIST_PROVISION_STATE.lock().unwrap() {
+    if let Some(err) = SOLOIST_PROVISION_STATE.cached_error() {
         runtime.daemon_failed.store(true, Ordering::SeqCst);
         runtime.set_status(SoloistStatus::Error(err.clone()));
-        return Err(MoosyncError::String(err.clone()));
+        return Err(MoosyncError::String(err));
     }
 
     if runtime.session_lock_conflict.load(Ordering::SeqCst) {

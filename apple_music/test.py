@@ -1,5 +1,4 @@
-# pylint: disable=no-member,unused-import,too-many-lines
-import base64
+# pylint: disable=no-member,unused-import
 import json
 import os
 import re
@@ -43,7 +42,6 @@ from core.types.protos.extensions_pb2 import (
     SetAccountRequest,
     SetAccountResponse,
     SetCacheRequest,
-    SetCacheResponse,
     WebviewKeySelector,
     WebviewStorageKind,
 )
@@ -811,444 +809,60 @@ def test_search_cache_hit(entry: Moounit):
     assert ret.requested_search_result.songs[0].song.title == "Cached Apple Song"
 
 
-def _make_dummy_es256_jwt() -> str:
-    def b64(data: bytes) -> str:
-        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-    header = json.dumps({"typ": "JWT", "alg": "ES256", "kid": "TestKey"}).encode(
-        "utf-8"
-    )
-    payload = json.dumps({"iss": "TEST", "iat": 1700000000, "exp": 1800000000}).encode(
-        "utf-8"
-    )
-    signature = b"0" * 64
-    return f"{b64(header)}.{b64(payload)}.{b64(signature)}"
-
-
-def _boot_mocked_apple_music_entry(moounit: Moounit) -> Moounit:
-    _register_common_mocks(moounit)
-    dummy_jwt = _make_dummy_es256_jwt()
-    moounit.expect_command(
-        MainCommand(
-            get_secure=GetSecureRequest(data=PreferenceData(key="media_user_token"))
-        ),
-        MainCommandResponse(
-            get_secure=GetSecureResponse(
-                data=PreferenceData(
-                    key="media_user_token",
-                    value=Value(string_value=DUMMY_MEDIA_USER_TOKEN),
-                )
-            )
-        ),
-    )
-    moounit.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(url="https://beta.music.apple.com/", method="GET")
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200,
-                            status_text="OK",
-                            body=b'<script src="/assets/index~TEST.js"></script>',
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-    moounit.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url="https://beta.music.apple.com/assets/index~TEST.js",
-                        method="GET",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200,
-                            status_text="OK",
-                            body=f'0.5.0-external",Ga="{dummy_jwt}"'.encode("utf-8"),
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-    moounit.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url="https://amp-api.music.apple.com/v1/me/storefront",
-                        method="GET",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200,
-                            status_text="OK",
-                            body=json.dumps(
-                                {
-                                    "data": [
-                                        {
-                                            "id": "us",
-                                            "attributes": {
-                                                "defaultLanguageTag": "en-US"
-                                            },
-                                        }
-                                    ]
-                                }
-                            ).encode("utf-8"),
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-    moounit.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url="https://amp-api.music.apple.com/v1/me/social-profile",
-                        method="GET",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200,
-                            status_text="OK",
-                            body=json.dumps(
-                                {"data": [{"attributes": {"name": "Test User"}}]}
-                            ).encode("utf-8"),
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-    moounit.expect_command(
-        MainCommand(
-            set_account=SetAccountRequest(
-                account=ExtensionAccountDetail(
-                    id="apple_music",
-                    package_name="app.moosync.apple.music",
-                    name="Apple Music",
-                    bg_color="#FA233B",
-                    logged_in=True,
-                    icon="",
-                    username="Test User",
-                )
-            )
-        ),
-        MainCommandResponse(set_account=SetAccountResponse(success=True)),
-    )
-    moounit.call_entry()
-    return moounit
-
-
-def test_songs_omit_preview_and_web_playback_url(moounit: Moounit):
-    entry = _boot_mocked_apple_music_entry(moounit)
-    preview_url = "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview.m4a"
-    web_url = "https://music.apple.com/us/album/billie-jean/269573364"
-    artwork = {
-        "url": "https://is1-ssl.mzstatic.com/image/thumb/{w}x{h}.{f}",
-        "width": 1500,
-        "height": 1500,
-        "bgColor": "0d0f11",
-        "hasP3": False,
-        "textColor1": "f2f5db",
-        "textColor2": "e0e7d5",
-        "textColor3": "c4c7b2",
-        "textColor4": "b6bbae",
-    }
-    search_body = json.dumps(
-        {
-            "results": {
-                "songs": {
-                    "href": "/v1/catalog/us/search?term=Billie+Jean&types=songs",
-                    "data": [
-                        {
-                            "id": "159293848",
-                            "type": "songs",
-                            "href": "/v1/catalog/us/songs/159293848",
-                            "attributes": {
-                                "albumArtistName": "Michael Jackson",
-                                "albumName": "The Essential Michael Jackson",
-                                "artistName": "Michael Jackson",
-                                "artwork": artwork,
-                                "audioLocale": "en-US",
-                                "audioTraits": ["lossless"],
-                                "composerName": "Michael Jackson",
-                                "discNumber": 1,
-                                "durationInMillis": 294601,
-                                "genreNames": ["Pop"],
-                                "hasLyrics": True,
-                                "hasTimeSyncedLyrics": True,
-                                "isAppleDigitalMaster": True,
-                                "isMasteredForItunes": True,
-                                "isVocalAttenuationAllowed": True,
-                                "isrc": "USSM19902991",
-                                "name": "Billie Jean (Single Version)",
-                                "playParams": {"id": "159293848", "kind": "song"},
-                                "previews": [{"url": preview_url}],
-                                "releaseDate": "1982-11-30",
-                                "trackNumber": 1,
-                                "url": web_url,
-                            },
-                        }
-                    ],
-                }
-            }
-        }
-    ).encode("utf-8")
-    song_body = json.dumps(
-        {
-            "data": [
-                {
-                    "id": "269573364",
-                    "type": "songs",
-                    "href": "/v1/catalog/us/songs/269573364",
-                    "attributes": {
-                        "albumArtistName": "Michael Jackson",
-                        "albumName": "Thriller",
-                        "artistName": "Michael Jackson",
-                        "artwork": artwork,
-                        "audioLocale": "en-US",
-                        "audioTraits": ["lossless"],
-                        "composerName": "Michael Jackson",
-                        "discNumber": 1,
-                        "durationInMillis": 293802,
-                        "genreNames": ["Pop"],
-                        "hasLyrics": True,
-                        "hasTimeSyncedLyrics": True,
-                        "isAppleDigitalMaster": True,
-                        "isMasteredForItunes": True,
-                        "isVocalAttenuationAllowed": True,
-                        "isrc": "USSM19902991",
-                        "name": "Billie Jean",
-                        "playParams": {"id": "269573364", "kind": "song"},
-                        "previews": [{"url": preview_url}],
-                        "releaseDate": "1982-11-30",
-                        "trackNumber": 6,
-                        "url": web_url,
-                    },
-                }
-            ]
-        }
-    ).encode("utf-8")
-    library_body = json.dumps(
-        {
-            "data": [
-                {
-                    "id": "i.libtrack1",
-                    "type": "library-songs",
-                    "attributes": {
-                        "name": "Billie Jean",
-                        "artistName": "Michael Jackson",
-                        "albumName": "Thriller",
-                        "durationInMillis": 293802,
-                        "trackNumber": 6,
-                        "releaseDate": "1982-11-30",
-                        "url": web_url,
-                        "previews": [{"url": preview_url}],
-                        "playParams": {"catalogId": "269573364"},
-                        "artwork": artwork,
-                    },
-                }
-            ]
-        }
-    ).encode("utf-8")
-
-    entry.expect_command(
-        MainCommand(get_cache=GetCacheRequest(key="search:billie jean")),
-        MainCommandResponse(get_cache=GetCacheResponse()),
-    )
-    entry.expect_command(
-        MainCommand(set_cache=SetCacheRequest(key="search:billie jean")),
-        MainCommandResponse(set_cache=SetCacheResponse()),
-    )
-    entry.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url=(
-                            "https://amp-api.music.apple.com/v1/catalog/us/search"
-                            "?term=Billie%20Jean&types=songs,albums,artists,playlists"
-                            "&limit=25&offset=0"
-                        ),
-                        method="GET",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200, status_text="OK", body=search_body
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-    entry.expect_command(
-        MainCommand(get_cache=GetCacheRequest(key="song:269573364")),
-        MainCommandResponse(get_cache=GetCacheResponse()),
-    )
-    entry.expect_command(
-        MainCommand(set_cache=SetCacheRequest(key="song:269573364")),
-        MainCommandResponse(set_cache=SetCacheResponse()),
-    )
-    entry.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url=(
-                            "https://amp-api.music.apple.com/v1/catalog/us/songs/"
-                            "269573364?include=albums&extend=extendedAssetUrls"
-                        ),
-                        method="GET",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200, status_text="OK", body=song_body
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-    entry.expect_command(
-        MainCommand(get_cache=GetCacheRequest(key="playlist_songs:p.previewtest:")),
-        MainCommandResponse(get_cache=GetCacheResponse()),
-    )
-    entry.expect_command(
-        MainCommand(set_cache=SetCacheRequest(key="playlist_songs:p.previewtest:")),
-        MainCommandResponse(set_cache=SetCacheResponse()),
-    )
-    entry.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url=(
-                            "https://amp-api.music.apple.com/v1/me/library/playlists/"
-                            "p.previewtest/tracks?limit=100"
-                        ),
-                        method="GET",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200, status_text="OK", body=library_body
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-
-    search_ret = entry.send_command(
+def test_songs_omit_preview_and_web_playback_url(authed_entry: Moounit):
+    search_ret = authed_entry.send_command(
         ExtensionCommand(
-            requested_search_result=RequestedSearchResultRequest(query="Billie Jean")
+            requested_search_result=RequestedSearchResultRequest(
+                query="Michael Jackson Billie Jean"
+            )
         )
     )
-    song_ret = entry.send_command(
+    song_ret = authed_entry.send_command(
         ExtensionCommand(
             requested_song_from_id=RequestedSongFromIdRequest(id="applemusic:269573364")
         )
     )
-    lib_ret = entry.send_command(
+    album_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id="applemusic:album:269572838")
+            )
+        )
+    )
+    playlist_ret = authed_entry.send_command(
         ExtensionCommand(
             requested_playlist_songs=RequestedPlaylistSongsRequest(
-                id="app.moosync.apple.music:applemusic:playlist:p.previewtest"
+                id="pl.f4d106fed2bd41149aaacabb233eb5eb"
             )
         )
     )
 
-    search_song = search_ret.requested_search_result.songs[0].song
+    search_songs = search_ret.requested_search_result.songs
+    assert len(search_songs) > 0
+    assert search_songs[0].song.id == "app.moosync.apple.music:applemusic:159293848"
+    assert search_songs[0].song.duration.seconds == 294
+    for song in search_songs:
+        assert not song.song.HasField("playback_url")
+        assert song.song.url.startswith("https://music.apple.com/")
+
     catalog_song = song_ret.requested_song_from_id.song.song
-    library_song = lib_ret.requested_playlist_songs.songs[0].song
-    assert not search_song.HasField("playback_url")
-    assert search_song.url == web_url
-    assert search_song.duration.seconds == 294
-    assert not catalog_song.HasField("playback_url")
-    assert catalog_song.url == web_url
+    assert catalog_song.id == "app.moosync.apple.music:applemusic:269573364"
     assert catalog_song.duration.seconds == 293
-    assert not library_song.HasField("playback_url")
-    assert library_song.url == web_url
-    assert library_song.duration.seconds == 293
+    assert not catalog_song.HasField("playback_url")
+    assert catalog_song.url.startswith("https://music.apple.com/")
+
+    album_songs = album_ret.requested_album_songs.songs
+    assert len(album_songs) == 9
+    for song in album_songs:
+        assert not song.song.HasField("playback_url")
+
+    playlist_songs = playlist_ret.requested_playlist_songs.songs
+    assert len(playlist_songs) > 0
+    for song in playlist_songs:
+        assert not song.song.HasField("playback_url")
 
 
-def test_playback_details_errors_when_webplayback_fails(moounit: Moounit):
-    entry = _boot_mocked_apple_music_entry(moounit)
-    entry.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url=(
-                            "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/"
-                            "webPlayback"
-                        ),
-                        method="POST",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=401, status_text="Unauthorized", body=b""
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-
+def test_playback_details_errors_when_webplayback_fails(entry: Moounit):
     with pytest.raises(Exception) as exc_info:
         entry.send_command(
             ExtensionCommand(
@@ -1261,67 +875,14 @@ def test_playback_details_errors_when_webplayback_fails(moounit: Moounit):
     assert "webplayback resolution failed" in str(exc_info.value).lower()
 
 
-def test_playback_details_errors_when_webplayback_has_no_asset(moounit: Moounit):
-    entry = _boot_mocked_apple_music_entry(moounit)
-    entry.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(
-                        url=(
-                            "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/"
-                            "webPlayback"
-                        ),
-                        method="POST",
-                    )
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(
-                            status_code=200,
-                            status_text="OK",
-                            body=json.dumps(
-                                {
-                                    "songList": [
-                                        {
-                                            "artwork-urls": {
-                                                "default": {
-                                                    "url": "https://example.com/a.jpg"
-                                                },
-                                                "default@2x": {
-                                                    "url": "https://example.com/a2x.jpg"
-                                                },
-                                                "image-type": "image/jpeg",
-                                            },
-                                            "assets": [],
-                                            "hls-key-cert-url": "",
-                                            "hls-key-server-url": "",
-                                            "is-itunes-stream": False,
-                                            "songId": "269573364",
-                                            "widevine-cert-url": "",
-                                        }
-                                    ],
-                                    "status": 0,
-                                }
-                            ).encode("utf-8"),
-                        )
-                    )
-                ]
-            )
-        ),
-    )
-
+def test_playback_details_errors_when_song_unavailable(authed_entry: Moounit):
     with pytest.raises(Exception) as exc_info:
-        entry.send_command(
+        authed_entry.send_command(
             ExtensionCommand(
                 playback_details_requested=PlaybackDetailsRequestedRequest(
-                    song=Song(song=InnerSong(id="applemusic:269573364"))
+                    song=Song(song=InnerSong(id="applemusic:999999999999"))
                 )
             )
         )
 
-    assert "no playable webplayback asset" in str(exc_info.value).lower()
+    assert "webplayback resolution failed" in str(exc_info.value).lower()

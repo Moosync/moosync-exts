@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
 
 use flate2::read::GzDecoder;
 use futures::executor::block_on;
@@ -17,18 +16,17 @@ use super::binary_paths::{
 use super::downloader::{
     align_elf_16k_if_needed, extract_soloist_archive, get_soloist_download_url,
 };
+use super::provision_state::ProvisionState;
 use super::runtime::{
     AAUDIO_SINK_BIN_PATH, PW_ANDROID_SOCK_PATH, SOLOIST_GLIBC_DIR, cleanup_expired_binaries,
 };
 
 const EXTRACT_TMP_NAME: &str = ".soloist_extract";
-const DOWNLOAD_ALREADY_ATTEMPTED_ERR: &str =
-    "Spotify Soloist binary download already attempted in this session";
 
-pub(super) static SOLOIST_PROVISION_STATE: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+pub(super) static SOLOIST_PROVISION_STATE: ProvisionState = ProvisionState::new();
 
 fn record_provision_error(err: &MoosyncError) {
-    *SOLOIST_PROVISION_STATE.lock().unwrap() = Some(Err(err.to_string()));
+    SOLOIST_PROVISION_STATE.record_error(err.to_string());
 }
 
 pub(super) fn soloist_bin_path() -> String {
@@ -158,26 +156,17 @@ pub(super) fn download_soloist_binary() -> MoosyncResult<()> {
 }
 
 pub(super) fn refresh_soloist_binary() -> MoosyncResult<()> {
-    let mut state = SOLOIST_PROVISION_STATE.lock().unwrap();
-    if let Some(Err(ref err)) = *state {
-        return Err(MoosyncError::String(err.clone()));
-    }
-    if state.is_some() {
-        return Err(MoosyncError::String(DOWNLOAD_ALREADY_ATTEMPTED_ERR.into()));
-    }
-    *state = Some(Ok(()));
-    drop(state);
-
-    cleanup_expired_binaries();
-    download_soloist_binary().map_err(|err| {
-        record_provision_error(&err);
-        err
-    })
+    SOLOIST_PROVISION_STATE
+        .run_once(|| {
+            cleanup_expired_binaries();
+            download_soloist_binary().map_err(|err| err.to_string())
+        })
+        .map_err(MoosyncError::String)
 }
 
 pub(super) fn ensure_binary_downloaded(is_premium: bool) -> MoosyncResult<bool> {
-    if let Some(Err(ref err)) = *SOLOIST_PROVISION_STATE.lock().unwrap() {
-        return Err(MoosyncError::String(err.clone()));
+    if let Some(err) = SOLOIST_PROVISION_STATE.cached_error() {
+        return Err(MoosyncError::String(err));
     }
     if !is_premium {
         return Err(MoosyncError::String(
@@ -201,22 +190,10 @@ pub(super) fn ensure_binary_downloaded(is_premium: bool) -> MoosyncResult<bool> 
         return Ok(false);
     }
 
-    let mut state = SOLOIST_PROVISION_STATE.lock().unwrap();
-    if let Some(Err(ref err)) = *state {
-        return Err(MoosyncError::String(err.clone()));
-    }
-    if state.is_some() {
-        return Err(MoosyncError::String(DOWNLOAD_ALREADY_ATTEMPTED_ERR.into()));
-    }
-    *state = Some(Ok(()));
-    drop(state);
-
-    download_soloist_binary()
+    SOLOIST_PROVISION_STATE
+        .run_once(|| download_soloist_binary().map_err(|err| err.to_string()))
         .map(|()| true)
-        .map_err(|err| {
-            record_provision_error(&err);
-            err
-        })
+        .map_err(MoosyncError::String)
 }
 
 pub(super) fn build_soloist_env(api_key: Option<&str>) -> HashMap<String, String> {

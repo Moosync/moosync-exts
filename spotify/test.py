@@ -3223,15 +3223,29 @@ def _send_soloist_stdout(entry: Moounit, line: str):
     )
 
 
-def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> Moounit:
+_DEFAULT_SPAWN_RESPONSE = object()
+
+
+def _boot_soloist_entry(
+    moounit: Moounit,
+    *,
+    connect_on_spawn: bool = True,
+    with_binary: bool = True,
+    with_session: bool = True,
+    api_key: str = "fake_api_key",
+    api_key_times: int = -1,
+    spawn_response: MainCommandResponse | None | object = _DEFAULT_SPAWN_RESPONSE,
+) -> Moounit:
     bin_dir = moounit._mapped_paths["/cache/bin"]
     data_dir = moounit._mapped_paths["/cache/soloist_data"]
     os.makedirs(bin_dir, exist_ok=True)
     os.makedirs(data_dir, exist_ok=True)
-    with open(os.path.join(bin_dir, "soloist_v1.4.0_test"), "wb") as f:
-        f.write(b"fake-soloist-bin")
-    with open(os.path.join(data_dir, "session.json"), "w", encoding="utf-8") as f:
-        f.write("{}")
+    if with_binary:
+        with open(os.path.join(bin_dir, "soloist_v1.4.0_test"), "wb") as f:
+            f.write(b"fake-soloist-bin")
+    if with_session:
+        with open(os.path.join(data_dir, "session.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
 
     tokens_struct = Struct()
     tokens_struct["access_token"] = "fake_token"
@@ -3362,7 +3376,12 @@ def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> M
             get_secure=GetSecureRequest(data=PreferenceData(key="soloist_api_key"))
         ),
         MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
-        times=-1,
+        times=api_key_times,
+    )
+    api_key_pref_data = (
+        PreferenceData(key="soloist_api_key", value=Value(string_value=api_key))
+        if api_key
+        else PreferenceData(key="soloist_api_key")
     )
     moounit.expect_command(
         MainCommand(
@@ -3371,13 +3390,9 @@ def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> M
             )
         ),
         MainCommandResponse(
-            get_preference=GetPreferenceResponse(
-                data=PreferenceData(
-                    key="soloist_api_key", value=Value(string_value="fake_api_key")
-                )
-            )
+            get_preference=GetPreferenceResponse(data=api_key_pref_data)
         ),
-        times=-1,
+        times=api_key_times,
     )
     moounit.expect_command(
         MainCommand(
@@ -3477,33 +3492,50 @@ def _boot_soloist_entry(moounit: Moounit, *, connect_on_spawn: bool = True) -> M
         MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
         times=-1,
     )
-    moounit.expect_command(
-        MainCommand(
-            spawn_process=SpawnProcessRequest(path="/cache/bin/soloist_v1.4.0_test")
-        ),
-        MainCommandResponse(spawn_process=SpawnProcessResponse(process_id=1, pid=1234)),
-        times=1,
-    )
-    moounit.expect_command(
-        MainCommand(get_process_status=GetProcessStatusRequest(process_id=1)),
-        MainCommandResponse(
-            get_process_status=GetProcessStatusResponse(is_running=True)
-        ),
-        times=-1,
-    )
-    if connect_on_spawn:
-        moounit.expect_command(
-            MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
-            MainCommandResponse(ws_connect=WsConnectResponse(connection_id=1)),
-            times=1,
+    if spawn_response is _DEFAULT_SPAWN_RESPONSE:
+        resolved_spawn: MainCommandResponse | None = MainCommandResponse(
+            spawn_process=SpawnProcessResponse(process_id=1, pid=1234)
         )
-        _expect_ws_send(moounit, "get_state")
     else:
+        resolved_spawn = spawn_response  # type: ignore[assignment]
+    if resolved_spawn is not None:
         moounit.expect_command(
-            MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
-            MainCommandResponse(error=Error(message="connection refused")),
+            MainCommand(
+                spawn_process=SpawnProcessRequest(path="/cache/bin/soloist_v1.4.0_test")
+            ),
+            resolved_spawn,
             times=1,
         )
+        if resolved_spawn.HasField("spawn_process"):
+            moounit.expect_command(
+                MainCommand(
+                    get_process_status=GetProcessStatusRequest(
+                        process_id=resolved_spawn.spawn_process.process_id
+                    )
+                ),
+                MainCommandResponse(
+                    get_process_status=GetProcessStatusResponse(is_running=True)
+                ),
+                times=-1,
+            )
+    if (
+        with_session
+        and resolved_spawn is not None
+        and resolved_spawn.HasField("spawn_process")
+    ):
+        if connect_on_spawn:
+            moounit.expect_command(
+                MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+                MainCommandResponse(ws_connect=WsConnectResponse(connection_id=1)),
+                times=1,
+            )
+            _expect_ws_send(moounit, "get_state")
+        else:
+            moounit.expect_command(
+                MainCommand(ws_connect=WsConnectRequest(url="ws://127.0.0.1:9090")),
+                MainCommandResponse(error=Error(message="connection refused")),
+                times=1,
+            )
     moounit.call_entry()
     return moounit
 
@@ -4339,319 +4371,6 @@ def test_moounit_soloist_audio_quality_restarts_immediately_when_paused(
     _assert_no_pending_expectations(entry)
 
 
-def _boot_soloist_custom(
-    moounit: Moounit,
-    *,
-    with_binary: bool = True,
-    with_session: bool = True,
-    api_key: str = "fake_api_key",
-    api_key_times: int = -1,
-    download_status: int | None = None,
-    spawn_response: MainCommandResponse | None = None,
-) -> Moounit:
-    bin_dir = moounit._mapped_paths["/cache/bin"]
-    data_dir = moounit._mapped_paths["/cache/soloist_data"]
-    os.makedirs(bin_dir, exist_ok=True)
-    os.makedirs(data_dir, exist_ok=True)
-    if with_binary:
-        with open(os.path.join(bin_dir, "soloist_v1.4.0_test"), "wb") as f:
-            f.write(b"fake-soloist-bin")
-    if with_session:
-        with open(os.path.join(data_dir, "session.json"), "w", encoding="utf-8") as f:
-            f.write("{}")
-
-    tokens_struct = Struct()
-    tokens_struct["access_token"] = "fake_token"
-    tokens_struct["refresh_token"] = "fake_refresh"
-    tokens_struct["expires_in"] = 3600
-    tokens_struct["expires_at"] = 2500000000000
-    tokens_struct["scope"] = "user-read-private"
-
-    moounit.replay_ignore(
-        BatchHttpRequest(),
-        ignore_fields=["requests[0].headers", "requests[0].body"],
-    )
-    moounit.replay_ignore(
-        MainCommand(spawn_process=SpawnProcessRequest()),
-        ignore_fields=["spawn_process.args", "spawn_process.env"],
-    )
-    moounit.replay_ignore(
-        MainCommand(set_account=SetAccountRequest()),
-        ignore_fields=[
-            "set_account.account.package_name",
-            "set_account.account.name",
-            "set_account.account.bg_color",
-            "set_account.account.logged_in",
-            "set_account.account.username",
-            "set_account.account.icon",
-        ],
-    )
-    moounit.replay_ignore(
-        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
-        ignore_fields=[
-            "register_user_preference.prefs[0].pref_type",
-            "register_user_preference.prefs[0].title",
-            "register_user_preference.prefs[0].subtitle",
-            "register_user_preference.prefs[0].value",
-            "register_user_preference.prefs[0].default",
-            "register_user_preference.prefs[1].pref_type",
-            "register_user_preference.prefs[1].title",
-            "register_user_preference.prefs[1].subtitle",
-            "register_user_preference.prefs[1].value",
-            "register_user_preference.prefs[1].default",
-            "register_user_preference.prefs[2].pref_type",
-            "register_user_preference.prefs[2].title",
-            "register_user_preference.prefs[2].subtitle",
-            "register_user_preference.prefs[2].value",
-            "register_user_preference.prefs[2].default",
-            "register_user_preference.prefs[3].pref_type",
-            "register_user_preference.prefs[3].title",
-            "register_user_preference.prefs[3].subtitle",
-            "register_user_preference.prefs[3].value",
-            "register_user_preference.prefs[3].default",
-            "register_user_preference.prefs[4].pref_type",
-            "register_user_preference.prefs[4].title",
-            "register_user_preference.prefs[4].subtitle",
-            "register_user_preference.prefs[4].value",
-            "register_user_preference.prefs[4].default",
-            "register_user_preference.prefs[5].pref_type",
-            "register_user_preference.prefs[5].title",
-            "register_user_preference.prefs[5].subtitle",
-            "register_user_preference.prefs[5].options",
-            "register_user_preference.prefs[5].value",
-            "register_user_preference.prefs[5].default",
-        ],
-    )
-
-    moounit.expect_command(
-        MainCommand(
-            get_secure=GetSecureRequest(data=PreferenceData(key="client_secret"))
-        ),
-        MainCommandResponse(
-            get_secure=GetSecureResponse(
-                data=PreferenceData(
-                    key="client_secret", value=Value(string_value="fake_secret")
-                )
-            )
-        ),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key="client_id"))),
-        MainCommandResponse(
-            get_secure=GetSecureResponse(
-                data=PreferenceData(
-                    key="client_id", value=Value(string_value="fake_id")
-                )
-            )
-        ),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key="tokens"))),
-        MainCommandResponse(
-            get_secure=GetSecureResponse(
-                data=PreferenceData(
-                    key="tokens", value=Value(struct_value=tokens_struct)
-                )
-            )
-        ),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            get_preference=GetPreferenceRequest(
-                data=PreferenceData(key="soloist_ws_port")
-            )
-        ),
-        MainCommandResponse(
-            get_preference=GetPreferenceResponse(
-                data=PreferenceData(
-                    key="soloist_ws_port", value=Value(string_value="9090")
-                )
-            )
-        ),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            get_preference=GetPreferenceRequest(
-                data=PreferenceData(key="soloist_audio_quality")
-            )
-        ),
-        MainCommandResponse(
-            get_preference=GetPreferenceResponse(data=PreferenceData())
-        ),
-        times=1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            get_secure=GetSecureRequest(data=PreferenceData(key="soloist_api_key"))
-        ),
-        MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
-        times=api_key_times,
-    )
-    api_key_pref_data = (
-        PreferenceData(key="soloist_api_key", value=Value(string_value=api_key))
-        if api_key
-        else PreferenceData(key="soloist_api_key")
-    )
-    moounit.expect_command(
-        MainCommand(
-            get_preference=GetPreferenceRequest(
-                data=PreferenceData(key="soloist_api_key")
-            )
-        ),
-        MainCommandResponse(
-            get_preference=GetPreferenceResponse(data=api_key_pref_data)
-        ),
-        times=api_key_times,
-    )
-    moounit.expect_command(
-        MainCommand(
-            get_preference=GetPreferenceRequest(
-                data=PreferenceData(key="client_secret")
-            )
-        ),
-        MainCommandResponse(
-            get_preference=GetPreferenceResponse(data=PreferenceData())
-        ),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            get_preference=GetPreferenceRequest(data=PreferenceData(key="client_id"))
-        ),
-        MainCommandResponse(
-            get_preference=GetPreferenceResponse(data=PreferenceData())
-        ),
-        times=-1,
-    )
-    premium_user_body = json.dumps(
-        {
-            "country": "US",
-            "display_name": "Test User",
-            "email": "test@example.com",
-            "external_urls": {"spotify": "https://open.spotify.com/user/testuser"},
-            "followers": {"href": None, "total": 0},
-            "href": "https://api.spotify.com/v1/users/testuser",
-            "id": "testuser",
-            "images": [],
-            "product": "premium",
-            "type": "user",
-            "uri": "spotify:user:testuser",
-        }
-    ).encode("utf-8")
-    moounit.expect_command(
-        MainCommand(
-            batch_http_request=BatchHttpRequest(
-                requests=[
-                    HttpRequest(url="https://api.spotify.com/v1/me/", method="GET")
-                ]
-            )
-        ),
-        MainCommandResponse(
-            batch_http_request=BatchHttpResponse(
-                responses=[
-                    HttpResult(
-                        response=HttpResponse(status_code=200, body=premium_user_body)
-                    )
-                ]
-            )
-        ),
-        times=1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            set_account=SetAccountRequest(account=ExtensionAccountDetail(id="spotify"))
-        ),
-        MainCommandResponse(set_account=SetAccountResponse(success=True)),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            register_user_preference=RegisterUserPreferenceRequest(
-                prefs=[PreferenceItem(id="soloist_status")]
-            )
-        ),
-        MainCommandResponse(
-            register_user_preference=RegisterUserPreferenceResponse(success=True)
-        ),
-        times=-1,
-    )
-    moounit.expect_command(
-        MainCommand(
-            register_user_preference=RegisterUserPreferenceRequest(
-                prefs=[
-                    PreferenceItem(id="soloist_status"),
-                    PreferenceItem(id="client_id"),
-                    PreferenceItem(id="client_secret"),
-                    PreferenceItem(id="soloist_api_key"),
-                    PreferenceItem(id="soloist_ws_port"),
-                    PreferenceItem(id="soloist_audio_quality"),
-                ]
-            )
-        ),
-        MainCommandResponse(
-            register_user_preference=RegisterUserPreferenceResponse(success=True)
-        ),
-        times=1,
-    )
-    moounit.expect_command(
-        MainCommand(register_oauth=RegisterOauthRequest(url="spotifyoauthcallback")),
-        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
-        times=-1,
-    )
-    if download_status is not None:
-        moounit.expect_command(
-            MainCommand(
-                batch_http_request=BatchHttpRequest(
-                    requests=[
-                        HttpRequest(
-                            url=(
-                                "https://soloist-builds.spotifycdn.com/"
-                                "soloist_release_x86_64.tar.gz"
-                            ),
-                            method="GET",
-                        )
-                    ]
-                )
-            ),
-            MainCommandResponse(
-                batch_http_request=BatchHttpResponse(
-                    responses=[
-                        HttpResult(
-                            response=HttpResponse(status_code=download_status, body=b"")
-                        )
-                    ]
-                )
-            ),
-            times=1,
-        )
-    if spawn_response is not None:
-        moounit.expect_command(
-            MainCommand(
-                spawn_process=SpawnProcessRequest(path="/cache/bin/soloist_v1.4.0_test")
-            ),
-            spawn_response,
-            times=1,
-        )
-        if spawn_response.HasField("spawn_process"):
-            moounit.expect_command(
-                MainCommand(
-                    get_process_status=GetProcessStatusRequest(
-                        process_id=spawn_response.spawn_process.process_id
-                    )
-                ),
-                MainCommandResponse(
-                    get_process_status=GetProcessStatusResponse(is_running=True)
-                ),
-                times=-1,
-            )
-    moounit.call_entry()
-    return moounit
-
-
 def _can_play_spotify(entry: Moounit) -> bool:
     ret = entry.send_command(
         ExtensionCommand(
@@ -4667,23 +4386,6 @@ def _can_play_spotify(entry: Moounit) -> bool:
     return ret.can_play.can_play
 
 
-def test_moounit_can_play_does_not_retry_after_download_failure(moounit: Moounit):
-    entry = _boot_soloist_custom(
-        moounit,
-        with_binary=False,
-        with_session=False,
-        api_key_times=1,
-        download_status=500,
-    )
-
-    first = _can_play_spotify(entry)
-    second = _can_play_spotify(entry)
-
-    assert first is False
-    assert second is False
-    _assert_no_pending_expectations(entry)
-
-
 def test_moounit_can_play_false_when_daemon_exits_after_start(moounit: Moounit):
     entry = _boot_soloist_entry(moounit)
     assert _can_play_spotify(entry) is True
@@ -4697,7 +4399,7 @@ def test_moounit_can_play_false_when_daemon_exits_after_start(moounit: Moounit):
 
 
 def test_moounit_can_play_false_when_daemon_fails_on_init(moounit: Moounit):
-    entry = _boot_soloist_custom(
+    entry = _boot_soloist_entry(
         moounit,
         with_binary=True,
         with_session=True,
@@ -4714,12 +4416,13 @@ def test_moounit_can_play_false_when_daemon_fails_on_init(moounit: Moounit):
 
 
 def test_moounit_can_play_false_when_api_key_missing(moounit: Moounit):
-    entry = _boot_soloist_custom(
+    entry = _boot_soloist_entry(
         moounit,
         with_binary=False,
         with_session=False,
         api_key="",
         api_key_times=1,
+        spawn_response=None,
     )
 
     first = _can_play_spotify(entry)
@@ -4731,7 +4434,7 @@ def test_moounit_can_play_false_when_api_key_missing(moounit: Moounit):
 
 
 def test_moounit_can_play_false_when_pairing_exits_with_error(moounit: Moounit):
-    entry = _boot_soloist_custom(
+    entry = _boot_soloist_entry(
         moounit,
         with_binary=True,
         with_session=False,

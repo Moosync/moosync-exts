@@ -262,6 +262,16 @@ rust_test(
 )
 
 rust_test(
+    name = "soloist_provision_test",
+    srcs = [
+        "src/soloist/provision_state.rs",
+        "tests/soloist_provision_test.rs",
+    ],
+    crate_root = "tests/soloist_provision_test.rs",
+    edition = "2024",
+)
+
+rust_test(
     name = "soloist_state_test",
     srcs = [
         "src/soloist/protocol.rs",
