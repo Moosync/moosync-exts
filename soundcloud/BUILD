@@ -89,15 +89,31 @@ rust_test(
     deps = [":soundcloud_drm"] + all_crate_deps(),
 )
 
+rust_library(
+    name = "url_parser",
+    srcs = ["src/url_parser.rs"],
+    edition = "2024",
+    deps = [
+        "@soundcloud_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "url_parser_test",
+    srcs = ["tests/url_parser_test.rs"],
+    edition = "2024",
+    deps = [":url_parser"],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":auth_test",
         ":drm_test",
         ":models_test",
+        ":url_parser_test",
     ],
 )
-
 moounit_test(
     name = "test",
     srcs = ["test.py"],

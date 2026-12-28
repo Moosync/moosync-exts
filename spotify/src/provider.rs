@@ -12,6 +12,7 @@ use moosync_edk::{
         RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
         SearchResult, Song,
     },
+    warn,
 };
 
 use crate::SpotifyExtension;
@@ -20,6 +21,7 @@ use crate::errors::{OfficialApiError, SpotApiError};
 use crate::official_api::ApiClient;
 use crate::pagination::{Pagination, parse_next_page_token};
 use crate::recommendations::{build_analytics_seeds, history_fingerprint};
+use crate::url_parser::{self, ParsedSpotifyUrl, QueryKind};
 
 const HOUR_SECS: u64 = 3600;
 const SEARCH_CACHE_TTL_SECS: u64 = 7200;
@@ -76,6 +78,69 @@ impl SpotifyExtension {
             }
         }
         Ok(fallback(input)?)
+    }
+
+    fn resolve_spotify_url(
+        &self,
+        parsed: ParsedSpotifyUrl,
+    ) -> MoosyncResult<RequestedSearchResultResponse> {
+        let target = match parsed {
+            ParsedSpotifyUrl::ShortLink(short_url) => {
+                let resolved_url = match block_on(self.spotapi.resolve_short_link(&short_url)) {
+                    Ok(url) => url,
+                    Err(e) => {
+                        warn!("Failed to resolve Spotify short link '{short_url}': {e}");
+                        return Ok(RequestedSearchResultResponse::default());
+                    }
+                };
+                match url_parser::classify_query(&resolved_url) {
+                    QueryKind::Spotify(ParsedSpotifyUrl::ShortLink(_)) => {
+                        return Ok(RequestedSearchResultResponse::default());
+                    }
+                    QueryKind::Spotify(inner) => inner,
+                    _ => return Ok(RequestedSearchResultResponse::default()),
+                }
+            }
+            other => other,
+        };
+
+        let mut res = RequestedSearchResultResponse::default();
+        match target {
+            ParsedSpotifyUrl::Track(id) => match self.fetch_with_fallback(
+                id,
+                |c, id| block_on(c.song_from_id(id)),
+                |id| block_on(self.spotapi.song_from_id(id)),
+            ) {
+                Ok(song) => res.songs.push(song),
+                Err(e) => warn!("Failed to resolve Spotify track URL: {e}"),
+            },
+            ParsedSpotifyUrl::Album(id) => match self.fetch_with_fallback(
+                id,
+                |c, id| block_on(c.album_from_id(id)),
+                |id| block_on(self.spotapi.album_from_id(id)),
+            ) {
+                Ok(album) => res.albums.push(album),
+                Err(e) => warn!("Failed to resolve Spotify album URL: {e}"),
+            },
+            ParsedSpotifyUrl::Artist(id) => match self.fetch_with_fallback(
+                id,
+                |c, id| block_on(c.artist_from_id(id)),
+                |id| block_on(self.spotapi.artist_from_id(id)),
+            ) {
+                Ok(artist) => res.artists.push(artist),
+                Err(e) => warn!("Failed to resolve Spotify artist URL: {e}"),
+            },
+            ParsedSpotifyUrl::Playlist(id) => match self.fetch_with_fallback(
+                id,
+                |c, id| block_on(c.playlist_from_id(id)),
+                |id| block_on(self.spotapi.playlist_from_id(id)),
+            ) {
+                Ok(playlist) => res.playlists.push(playlist),
+                Err(e) => warn!("Failed to resolve Spotify playlist URL: {e}"),
+            },
+            ParsedSpotifyUrl::ShortLink(_) => {}
+        }
+        Ok(res)
     }
 }
 
@@ -230,13 +295,38 @@ impl Provider for SpotifyExtension {
         &self,
         req: RequestedSearchResultRequest,
     ) -> MoosyncResult<RequestedSearchResultResponse> {
-        let cache_key = cache_keys::search(&req.query);
+        let term = req.query.trim().to_string();
+        if term.is_empty() {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let query_kind = url_parser::classify_query(&term);
+        if matches!(
+            query_kind,
+            QueryKind::ForeignUrl | QueryKind::UnsupportedSpotifyUrl
+        ) {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let cache_key = cache_keys::search(&term);
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
 
+        if let QueryKind::Spotify(parsed) = query_kind {
+            let response = self.resolve_spotify_url(parsed)?;
+            if !response.songs.is_empty()
+                || !response.albums.is_empty()
+                || !response.artists.is_empty()
+                || !response.playlists.is_empty()
+            {
+                let _ = set_cache_with_ttl(&cache_key, &response, Some(SEARCH_CACHE_TTL_SECS));
+            }
+            return Ok(response);
+        }
+
         let results = self.fetch_non_empty_with_fallback(
-            req.query,
+            term,
             search_has_results,
             |client, query| block_on(client.search(query)),
             |query| block_on(self.spotapi.search(query)),

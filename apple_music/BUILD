@@ -89,10 +89,29 @@ rust_test(
     ],
 )
 
+rust_library(
+    name = "url_parser",
+    srcs = ["src/url_parser.rs"],
+    edition = "2024",
+    deps = [
+        "@apple_music_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "url_parser_test",
+    srcs = ["tests/url_parser_test.rs"],
+    edition = "2024",
+    deps = [
+        ":url_parser",
+    ],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":matching_test",
         ":pagination_test",
+        ":url_parser_test",
     ],
 )

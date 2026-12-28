@@ -30,10 +30,12 @@ mod cache_keys;
 mod client;
 mod matching;
 mod pagination;
+mod url_parser;
 mod utils;
 
 use client::AppleMusicClient;
 use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
+use url_parser::{AppleMusicQuery, classify_query};
 use utils::{
     cast_prefdata, extract_media_user_token, google_struct_to_serde, serde_to_google_value,
     strip_id_prefix,
@@ -220,8 +222,21 @@ impl Provider for AppleMusic {
         &self,
         req: RequestedSearchResultRequest,
     ) -> MoosyncResult<RequestedSearchResultResponse> {
-        info!("Search requested for query: {}", req.query);
-        let cache_key = cache_keys::search(&req.query);
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let query_kind = classify_query(query);
+        if matches!(
+            query_kind,
+            AppleMusicQuery::ForeignUrl | AppleMusicQuery::UnsupportedAppleUrl
+        ) {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        info!("Search requested for query: {}", query);
+        let cache_key = cache_keys::search(query);
         if let Ok(Some(cached)) = get_cache::<SearchResult>(&cache_key) {
             return Ok(RequestedSearchResultResponse {
                 songs: cached.songs,
@@ -231,8 +246,17 @@ impl Provider for AppleMusic {
             });
         }
 
-        let res = self.client.search(req.query)?;
-        let _ = set_cache_with_ttl(&cache_key, &res, Some(7200));
+        let res = match query_kind {
+            AppleMusicQuery::AppleMusic(target) => self.client.resolve_url(target)?,
+            _ => self.client.search(query.to_string())?,
+        };
+        if !res.songs.is_empty()
+            || !res.albums.is_empty()
+            || !res.artists.is_empty()
+            || !res.playlists.is_empty()
+        {
+            let _ = set_cache_with_ttl(&cache_key, &res, Some(7200));
+        }
         Ok(RequestedSearchResultResponse {
             songs: res.songs,
             playlists: res.playlists,

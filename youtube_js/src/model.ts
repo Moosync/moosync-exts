@@ -432,3 +432,133 @@ export function parseAlbum(
     albumCoverpathLow: getBestThumbnail(input.thumbnails)?.url,
   });
 }
+
+function getHeaderTitle(header: unknown): string | undefined {
+  if (
+    header instanceof YTNodes.MusicResponsiveHeader ||
+    header instanceof YTNodes.MusicDetailHeader ||
+    header instanceof YTNodes.MusicImmersiveHeader ||
+    header instanceof YTNodes.MusicVisualHeader
+  ) {
+    return header.title.text || undefined;
+  }
+  if (header instanceof YTNodes.MusicHeader) {
+    return header.title?.text || undefined;
+  }
+  if (header instanceof YTNodes.MusicEditablePlaylistDetailHeader) {
+    return getHeaderTitle(header.header);
+  }
+  return undefined;
+}
+
+function getHeaderThumbnail(header: unknown): string | undefined {
+  if (
+    header instanceof YTNodes.MusicResponsiveHeader ||
+    header instanceof YTNodes.MusicImmersiveHeader
+  ) {
+    return formatThumbnailUrl(getBestThumbnail(header.thumbnail?.contents)?.url);
+  }
+  if (header instanceof YTNodes.MusicDetailHeader) {
+    return formatThumbnailUrl(getBestThumbnail(header.thumbnails)?.url);
+  }
+  if (header instanceof YTNodes.MusicVisualHeader) {
+    return formatThumbnailUrl(getBestThumbnail(header.thumbnail)?.url);
+  }
+  if (header instanceof YTNodes.MusicEditablePlaylistDetailHeader) {
+    return getHeaderThumbnail(header.header);
+  }
+  return undefined;
+}
+
+export function parseMusicAlbumPage(
+  browseId: string,
+  album: YTMusic.Album,
+): Album | undefined {
+  const title = getHeaderTitle(album.header);
+  if (!title) return undefined;
+  let artistName: string | undefined;
+  if (album.header instanceof YTNodes.MusicDetailHeader) {
+    artistName = album.header.author?.name;
+  } else if (album.header instanceof YTNodes.MusicResponsiveHeader) {
+    artistName = album.header.strapline_text_one.text || undefined;
+  }
+  const cover =
+    getHeaderThumbnail(album.header) ??
+    formatThumbnailUrl(getBestThumbnail(album.background?.contents)?.url);
+  return new Album({
+    albumId: `youtube-album:${browseId}`,
+    albumName: title,
+    albumArtist: artistName,
+    albumCoverpathHigh: cover,
+    albumCoverpathLow: cover,
+    albumSongCount: album.contents.length,
+  });
+}
+
+export function parseMusicArtistPage(
+  channelId: string,
+  artist: YTMusic.Artist,
+): Artist | undefined {
+  const name = getHeaderTitle(artist.header);
+  if (!name) return undefined;
+  const cover = getHeaderThumbnail(artist.header);
+  return new Artist({
+    artistId: `youtube-artist:${channelId}`,
+    artistName: name,
+    artistCoverpath: cover,
+  });
+}
+
+export function parseYoutubeChannel(
+  channelId: string,
+  channel: YT.Channel,
+): Artist | undefined {
+  const name = channel.metadata.title;
+  if (!name) return undefined;
+  const cover = formatThumbnailUrl(
+    getBestThumbnail(channel.metadata.avatar)?.url ??
+      getBestThumbnail(channel.metadata.thumbnail)?.url,
+  );
+  return new Artist({
+    artistId: `youtube-artist:${channelId}`,
+    artistName: name,
+    artistCoverpath: cover,
+  });
+}
+
+export function parseMusicPlaylistPage(
+  playlistId: string,
+  playlist: YTMusic.Playlist,
+): Playlist | undefined {
+  const title = getHeaderTitle(playlist.header);
+  if (!title) return undefined;
+  const id = normalizePlaylistId(playlistId);
+  const cover =
+    getHeaderThumbnail(playlist.header) ??
+    formatThumbnailUrl(getBestThumbnail(playlist.background?.contents)?.url);
+  return new Playlist({
+    playlistId: `youtube-playlist:${id}`,
+    playlistName: title,
+    playlistCoverpath: cover,
+    playlistSongCount: playlist.items.length,
+  });
+}
+
+export function parseYoutubePlaylistPage(
+  playlistId: string,
+  playlist: YT.Playlist,
+): Playlist | undefined {
+  const title = playlist.info.title;
+  if (!title) return undefined;
+  const id = normalizePlaylistId(playlistId);
+  const cover = formatThumbnailUrl(
+    getBestThumbnail(playlist.info.thumbnails)?.url,
+  );
+  const count = parseInt(playlist.info.total_items, 10) || playlist.items.length;
+  return new Playlist({
+    playlistId: `youtube-playlist:${id}`,
+    playlistName: title,
+    playlistCoverpath: cover,
+    playlistSongCount: count,
+  });
+}

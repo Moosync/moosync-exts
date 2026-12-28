@@ -1,4 +1,5 @@
 import {
+  Artist,
   Duration,
   ExtensionAccountDetail,
   GetSecureRequest,
@@ -29,10 +30,16 @@ import {
   normalizePlaylistId,
   parseAlbum,
   parseArtist,
+  parseMusicAlbumPage,
+  parseMusicArtistPage,
+  parseMusicPlaylistPage,
   parsePlaylist,
   parseSong,
+  parseYoutubeChannel,
+  parseYoutubePlaylistPage,
   sanitizeId,
 } from "./model";
+import { classifyQuery, YoutubeUrlTarget } from "./url_parser";
 import {
   albumSongsCacheKey,
   artistSongsCacheKey,
@@ -700,6 +707,133 @@ class YoutubeJsExtension {
     }
 
     return undefined;
+  }
+
+  private async fetchArtistEntity(channelId: string): Promise<Artist | undefined> {
+    if (!this.innertube) {
+      return undefined;
+    }
+    try {
+      const musicArtist = await this.innertube.music.getArtist(channelId);
+      const parsed = parseMusicArtistPage(channelId, musicArtist);
+      if (parsed) {
+        return parsed;
+      }
+    } catch (error_) {
+      console.error("music.getArtist failed", error_);
+    }
+    try {
+      const channel = await this.innertube.getChannel(channelId);
+      return parseYoutubeChannel(channelId, channel);
+    } catch (error_) {
+      console.error("getChannel failed", error_);
+      return undefined;
+    }
+  }
+
+  private async resolveUrlSearch(
+    target: YoutubeUrlTarget,
+  ): Promise<RequestedSearchResultResponse> {
+    if (!this.innertube) {
+      return new RequestedSearchResultResponse();
+    }
+    switch (target.kind) {
+      case "song": {
+        const song = await this.fetchSongFromUrl(target.videoId);
+        return new RequestedSearchResultResponse({
+          songs: song ? [song] : [],
+        });
+      }
+      case "album": {
+        try {
+          const ytAlbum = await this.innertube.music.getAlbum(target.browseId);
+          const album = parseMusicAlbumPage(target.browseId, ytAlbum);
+          return new RequestedSearchResultResponse({
+            albums: album ? [album] : [],
+          });
+        } catch (error_) {
+          console.error("music.getAlbum failed", error_);
+          return new RequestedSearchResultResponse();
+        }
+      }
+      case "playlist": {
+        if (target.playlistId.startsWith("OLAK5uy_")) {
+          try {
+            const ep = await this.innertube.resolveURL(target.rawUrl);
+            const payload = isRecord(ep.payload) ? ep.payload : undefined;
+            const browseId = getString(payload, "browseId");
+            if (browseId && browseId.startsWith("MPREb_")) {
+              const ytAlbum = await this.innertube.music.getAlbum(browseId);
+              const album = parseMusicAlbumPage(browseId, ytAlbum);
+              if (album) {
+                return new RequestedSearchResultResponse({ albums: [album] });
+              }
+            }
+          } catch (error_) {
+            console.error("resolveURL for OLAK5uy_ playlist failed", error_);
+          }
+        }
+        try {
+          const musicPlaylist = await this.innertube.music.getPlaylist(
+            target.playlistId,
+          );
+          const parsed = parseMusicPlaylistPage(
+            target.playlistId,
+            musicPlaylist,
+          );
+          if (parsed) {
+            return new RequestedSearchResultResponse({ playlists: [parsed] });
+          }
+        } catch (error_) {
+          console.error("music.getPlaylist failed", error_);
+        }
+        try {
+          const ytPlaylist = await this.innertube.getPlaylist(
+            target.playlistId,
+          );
+          const parsed = parseYoutubePlaylistPage(
+            target.playlistId,
+            ytPlaylist,
+          );
+          return new RequestedSearchResultResponse({
+            playlists: parsed ? [parsed] : [],
+          });
+        } catch (error_) {
+          console.error("getPlaylist failed", error_);
+          return new RequestedSearchResultResponse();
+        }
+      }
+      case "artist": {
+        const artist = await this.fetchArtistEntity(target.channelId);
+        return new RequestedSearchResultResponse({
+          artists: artist ? [artist] : [],
+        });
+      }
+      case "resolve_channel": {
+        try {
+          const ep = await this.innertube.resolveURL(target.rawUrl);
+          const payload = isRecord(ep.payload) ? ep.payload : undefined;
+          const browseId = getString(payload, "browseId");
+          if (!browseId) {
+            return new RequestedSearchResultResponse();
+          }
+          if (browseId.startsWith("MPREb_")) {
+            const ytAlbum = await this.innertube.music.getAlbum(browseId);
+            const album = parseMusicAlbumPage(browseId, ytAlbum);
+            return new RequestedSearchResultResponse({
+              albums: album ? [album] : [],
+            });
+          }
+          const artist = await this.fetchArtistEntity(browseId);
+          return new RequestedSearchResultResponse({
+            artists: artist ? [artist] : [],
+          });
+        } catch (error_) {
+          console.error("resolveURL for channel failed", error_);
+          return new RequestedSearchResultResponse();
+        }
+      }
+    }
   }
 
   private async fetchPlaylistFromUrl(playlistId: string): Promise<Song[]> {
@@ -1551,6 +1685,14 @@ class YoutubeJsExtension {
     });
 
     api.on("requestedSearchResult", async ({ query }) => {
+      const classification = classifyQuery(query);
+      if (
+        classification.kind === "foreign_url" ||
+        classification.kind === "unsupported_youtube_url"
+      ) {
+        return new RequestedSearchResultResponse();
+      }
+
       await this.ensureReady();
       if (!this.innertube) {
         return new RequestedSearchResultResponse();
@@ -1560,6 +1702,20 @@ class YoutubeJsExtension {
       if (cached) {
         return cached;
       }
+
+      if (classification.kind === "youtube") {
+        const resp = await this.resolveUrlSearch(classification.target);
+        if (
+          resp.songs.length > 0 ||
+          resp.albums.length > 0 ||
+          resp.artists.length > 0 ||
+          resp.playlists.length > 0
+        ) {
+          await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
+        }
+        return resp;
+      }
+
       const songSearchRes = await this.innertube.music.search(query, {
         type: "song",
       });

@@ -4811,3 +4811,278 @@ def test_moounit_can_play_false_when_pairing_exits_with_error(moounit: Moounit):
     assert first is False
     assert second is False
     _assert_no_pending_expectations(entry)
+
+
+def _setup_self_contained_spotify_entry(
+    moounit: Moounit,
+    cache_key: str | None = None,
+    spotapi_body: dict | None = None,
+    hashes: dict[str, str] | None = None,
+):
+    moounit.replay_ignore(
+        request=MainCommand(),
+        ignore_fields=[
+            "register_user_preference.prefs",
+        ],
+    )
+    for key in ("client_secret", "client_id", "tokens", "soloist_api_key"):
+        moounit.expect_command(
+            MainCommand(get_secure=GetSecureRequest(data=PreferenceData(key=key))),
+            MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
+            times=-1,
+        )
+    for key in (
+        "soloist_ws_port",
+        "soloist_audio_quality",
+        "client_secret",
+        "client_id",
+        "soloist_api_key",
+    ):
+        moounit.expect_command(
+            MainCommand(
+                get_preference=GetPreferenceRequest(data=PreferenceData(key=key))
+            ),
+            MainCommandResponse(
+                get_preference=GetPreferenceResponse(data=PreferenceData())
+            ),
+            times=-1,
+        )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(account=ExtensionAccountDetail(id="spotify"))
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="spotifyoauthcallback")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(register_user_preference=RegisterUserPreferenceRequest()),
+        MainCommandResponse(
+            register_user_preference=RegisterUserPreferenceResponse(success=True)
+        ),
+        times=2,
+    )
+    moounit.call_entry()
+    if cache_key is not None and spotapi_body is not None:
+        moounit.expect_command(
+            MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+            MainCommandResponse(get_cache=GetCacheResponse()),
+            times=1,
+        )
+        cached_session = json.dumps(
+            {
+                "access_token": "dummy_web_token",
+                "client_id": "dummy_client_id",
+                "client_token": "dummy_client_token",
+                "expires_at_ms": 9999999999999,
+                "hashes": hashes or {},
+            }
+        )
+        moounit.expect_command(
+            MainCommand(
+                get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+            ),
+            MainCommandResponse(
+                get_cache=GetCacheResponse(
+                    data=StringValue(value=cached_session).SerializeToString()
+                )
+            ),
+            times=1,
+        )
+        moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+        moounit.expect_command(
+            MainCommand(batch_http_request=BatchHttpRequest()),
+            MainCommandResponse(
+                batch_http_request=BatchHttpResponse(
+                    responses=[
+                        HttpResult(
+                            response=HttpResponse(
+                                status_code=200,
+                                body=json.dumps(spotapi_body).encode("utf-8"),
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+        moounit.replay_ignore(
+            request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+        )
+        moounit.expect_command(
+            MainCommand(set_cache=SetCacheRequest(key=cache_key)),
+            MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+            times=1,
+        )
+
+
+def test_search_ignores_foreign_and_unsupported_urls(moounit: Moounit):
+    _setup_self_contained_spotify_entry(moounit)
+    for query in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://soundcloud.com/artist/track",
+        "https://music.apple.com/us/album/test/123",
+        "https://open.spotify.com/preferences",
+    ]:
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert ret.HasField("requested_search_result")
+        assert len(ret.requested_search_result.songs) == 0
+        assert len(ret.requested_search_result.albums) == 0
+        assert len(ret.requested_search_result.artists) == 0
+        assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_search_track_url_via_spotapi(moounit: Moounit):
+    url = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc"
+    _setup_self_contained_spotify_entry(
+        moounit,
+        cache_key=f"app.moosync.spotify.search:{url.lower()}",
+        spotapi_body={"data": {"trackUnion": _sample_pathfinder_track()}},
+        hashes={
+            "getTrack": (
+                "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b"
+            )
+        },
+    )
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=url)
+        )
+    )
+    assert len(ret.requested_search_result.songs) == 1
+    assert ret.requested_search_result.songs[0].song.title == "Never Gonna Give You Up"
+    assert (
+        ret.requested_search_result.songs[0].song.id
+        == "app.moosync.spotify:spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+    )
+    assert len(ret.requested_search_result.albums) == 0
+
+
+def test_search_album_url_via_spotapi(moounit: Moounit):
+    url = "https://open.spotify.com/intl-en/album/4C4LvbYS0pxXLW5sGD9EK5"
+    _setup_self_contained_spotify_entry(
+        moounit,
+        cache_key=f"app.moosync.spotify.search:{url.lower()}",
+        spotapi_body={
+            "data": {
+                "albumUnion": {
+                    "name": "Whenever You Need Somebody",
+                    "uri": "spotify:album:4C4LvbYS0pxXLW5sGD9EK5",
+                    "coverArt": {
+                        "sources": [{"url": "https://i.scdn.co/image/album_cover"}]
+                    },
+                    "tracksV2": {"items": []},
+                }
+            }
+        },
+        hashes={
+            "getAlbum": (
+                "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f"
+            )
+        },
+    )
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=url)
+        )
+    )
+    assert len(ret.requested_search_result.albums) == 1
+    assert (
+        ret.requested_search_result.albums[0].album_name == "Whenever You Need Somebody"
+    )
+    assert (
+        ret.requested_search_result.albums[0].album_id
+        == "app.moosync.spotify:spotify:album:4C4LvbYS0pxXLW5sGD9EK5"
+    )
+
+
+def test_search_artist_url_via_spotapi(moounit: Moounit):
+    url = "https://open.spotify.com/artist/0gxyHStUsqpMadRV0Di1Qt"
+    _setup_self_contained_spotify_entry(
+        moounit,
+        cache_key=f"app.moosync.spotify.search:{url.lower()}",
+        spotapi_body={
+            "data": {
+                "artistUnion": {
+                    "uri": "spotify:artist:0gxyHStUsqpMadRV0Di1Qt",
+                    "profile": {"name": "Rick Astley"},
+                    "visuals": {
+                        "avatarImage": {
+                            "sources": [
+                                {"url": "https://i.scdn.co/image/artist_avatar"}
+                            ]
+                        }
+                    },
+                }
+            }
+        },
+        hashes={
+            "queryArtistOverview": (
+                "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7"
+            )
+        },
+    )
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=url)
+        )
+    )
+    assert len(ret.requested_search_result.artists) == 1
+    assert ret.requested_search_result.artists[0].artist_name == "Rick Astley"
+    assert (
+        ret.requested_search_result.artists[0].artist_id
+        == "app.moosync.spotify:spotify:artist:0gxyHStUsqpMadRV0Di1Qt"
+    )
+
+
+def test_search_playlist_url_via_spotapi(moounit: Moounit):
+    url = "https://open.spotify.com/playlist/37i9dQZF1E8UJ1xRHXd2z2"
+    _setup_self_contained_spotify_entry(
+        moounit,
+        cache_key=f"app.moosync.spotify.search:{url.lower()}",
+        spotapi_body={
+            "data": {
+                "playlistV2": {
+                    "name": "Never Gonna Give You Up Radio",
+                    "uri": "spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2",
+                    "images": {
+                        "items": [
+                            {
+                                "sources": [
+                                    {"url": "https://i.scdn.co/image/playlist_cover"}
+                                ]
+                            }
+                        ]
+                    },
+                    "content": {"items": []},
+                }
+            }
+        },
+        hashes={
+            "fetchPlaylistContents": (
+                "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf"
+            )
+        },
+    )
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=url)
+        )
+    )
+    assert len(ret.requested_search_result.playlists) == 1
+    assert (
+        ret.requested_search_result.playlists[0].playlist_name
+        == "Never Gonna Give You Up Radio"
+    )
+    assert (
+        ret.requested_search_result.playlists[0].playlist_id
+        == "app.moosync.spotify:spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
+    )

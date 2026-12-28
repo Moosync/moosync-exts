@@ -214,6 +214,54 @@ impl ApiClient {
         self.song_from_url(stripped_id.trim().to_string()).await
     }
 
+    pub async fn album_from_id(&self, id: String) -> OfficialApiResult<Album> {
+        let stripped = id
+            .strip_prefix(SPOTIFY_PREFIX)
+            .or_else(|| id.strip_prefix("spotify:album:"))
+            .or_else(|| id.strip_prefix("spotify:"))
+            .unwrap_or(&id)
+            .trim();
+        let album_id = AlbumId::from_id(stripped).map_err(|e| e.to_string())?;
+        let album = self
+            .api_client
+            .album(album_id, None)
+            .await
+            .map_err(|e| format!("Failed to fetch album: {e}"))?;
+        Ok(mapper::parse_album(mapper::simplify_full_album(album)))
+    }
+
+    pub async fn artist_from_id(&self, id: String) -> OfficialApiResult<Artist> {
+        let stripped = id
+            .strip_prefix(SPOTIFY_PREFIX)
+            .or_else(|| id.strip_prefix("spotify:artist:"))
+            .or_else(|| id.strip_prefix("spotify:"))
+            .unwrap_or(&id)
+            .trim();
+        let artist_id = ArtistId::from_id(stripped).map_err(|e| e.to_string())?;
+        let artist = self
+            .api_client
+            .artist(artist_id)
+            .await
+            .map_err(|e| format!("Failed to fetch artist: {e}"))?;
+        Ok(mapper::parse_full_artist(artist))
+    }
+
+    pub async fn playlist_from_id(&self, id: String) -> OfficialApiResult<Playlist> {
+        let stripped = id
+            .strip_prefix(SPOTIFY_PREFIX)
+            .or_else(|| id.strip_prefix("spotify:playlist:"))
+            .or_else(|| id.strip_prefix("spotify:"))
+            .unwrap_or(&id)
+            .trim();
+        let playlist_id = PlaylistId::from_id(stripped).map_err(|e| e.to_string())?;
+        let playlist = self
+            .api_client
+            .playlist(playlist_id, None, None)
+            .await
+            .map_err(|e| format!("Failed to fetch playlist: {e}"))?;
+        Ok(mapper::parse_full_playlist(playlist))
+    }
+
     async fn resolve_entity_id(
         &self,
         raw_id: Option<String>,

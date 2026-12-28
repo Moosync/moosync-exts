@@ -1,7 +1,9 @@
 # pylint: disable=no-member,unused-import
+import json
 import os
 import sys
 import time
+from urllib.parse import quote
 import pytest
 import core.types.protos.extensions_pb2 as pb
 import core.types.protos.preferences_pb2 as pref_pb
@@ -564,3 +566,207 @@ def test_go_plus_playlists_and_playback(authed_entry: Moounit):
     assert details.duration.seconds > 30
     if "/cenc/" in details.url:
         assert len(details.decryption_key) == 32
+
+
+def test_search_ignores_foreign_urls(entry: Moounit):
+    for query in [
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://music.apple.com/us/album/thriller/269572838",
+    ]:
+        ret = entry.send_command(
+            pb.ExtensionCommand(
+                requested_search_result=pb.RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert ret.HasField("requested_search_result")
+        assert len(ret.requested_search_result.songs) == 0
+        assert len(ret.requested_search_result.albums) == 0
+        assert len(ret.requested_search_result.artists) == 0
+        assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_search_soundcloud_url_cache_hit(entry: Moounit):
+    track_url = "https://soundcloud.com/daft-punk/aerodynamic"
+    cached_search = SearchResult(
+        songs=[Song(song=InnerSong(id="12345", title="Resolved Track"))]
+    )
+    entry.expect_command(
+        command=pb.MainCommand(get_cache=pb.GetCacheRequest(key=f"search:{track_url}")),
+        response=pb.MainCommandResponse(
+            get_cache=pb.GetCacheResponse(data=cached_search.SerializeToString())
+        ),
+    )
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            requested_search_result=pb.RequestedSearchResultRequest(query=track_url)
+        )
+    )
+    assert len(ret.requested_search_result.songs) == 1
+    assert (
+        ret.requested_search_result.songs[0].song.id == "app.moosync.soundcloud:12345"
+    )
+
+
+def test_search_soundcloud_url_resolve(entry: Moounit):
+    client_id = "0123456789abcdef0123456789abcdef"
+    entry.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_cache=pb.GetCacheRequest(
+                key="search:https://soundcloud.com/daft-punk/aerodynamic"
+            )
+        ),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[pb.HttpRequest(url="https://soundcloud.com", method="GET")]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=(
+                                b'<script src="https://a-v2.sndcdn.com/assets/'
+                                b'app.js"></script>'
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url="https://a-v2.sndcdn.com/assets/app.js", method="GET"
+                    )
+                ]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=f'client_id:"{client_id}"'.encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    cases = [
+        (
+            "https://soundcloud.com/daft-punk/aerodynamic",
+            {
+                "kind": "track",
+                "id": 101,
+                "title": "Aerodynamic",
+                "duration": 212000,
+                "policy": "ALLOW",
+                "user": {"id": 1, "username": "Daft Punk"},
+            },
+            lambda r: len(r.songs) == 1
+            and r.songs[0].song.id == "app.moosync.soundcloud:101",
+        ),
+        (
+            "https://soundcloud.com/daft-punk/sets/discovery",
+            {
+                "kind": "playlist",
+                "is_album": True,
+                "id": 202,
+                "title": "Discovery",
+                "track_count": 14,
+                "user": {"id": 1, "username": "Daft Punk"},
+            },
+            lambda r: len(r.albums) == 1
+            and r.albums[0].album_id == "app.moosync.soundcloud:202",
+        ),
+        (
+            "https://soundcloud.com/daft-punk/sets/favorites",
+            {
+                "kind": "playlist",
+                "is_album": False,
+                "id": 303,
+                "title": "Favorites",
+                "track_count": 5,
+            },
+            lambda r: len(r.playlists) == 1
+            and r.playlists[0].playlist_id == "app.moosync.soundcloud:303",
+        ),
+        (
+            "https://soundcloud.com/daft-punk",
+            {
+                "kind": "user",
+                "id": 404,
+                "username": "Daft Punk",
+                "track_count": 42,
+            },
+            lambda r: len(r.artists) == 1
+            and r.artists[0].artist_id == "app.moosync.soundcloud:404",
+        ),
+    ]
+    for idx, (sc_url, payload, check) in enumerate(cases):
+        if idx > 0:
+            entry.expect_command(
+                pb.MainCommand(get_cache=pb.GetCacheRequest(key=f"search:{sc_url}")),
+                pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+                times=1,
+            )
+        resolve_url = (
+            f"https://api-v2.soundcloud.com/resolve"
+            f"?url={quote(sc_url, safe='')}&client_id={client_id}"
+        )
+        entry.expect_command(
+            pb.MainCommand(
+                batch_http_request=pb.BatchHttpRequest(
+                    requests=[pb.HttpRequest(url=resolve_url, method="GET")]
+                )
+            ),
+            pb.MainCommandResponse(
+                batch_http_request=pb.BatchHttpResponse(
+                    responses=[
+                        pb.HttpResult(
+                            response=pb.HttpResponse(
+                                status_code=200,
+                                body=json.dumps(payload).encode("utf-8"),
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+        entry.expect_command(
+            pb.MainCommand(set_cache=pb.SetCacheRequest(key=f"search:{sc_url}")),
+            pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+            times=1,
+        )
+        entry.expect_command(
+            pb.MainCommand(system_time=pb.SystemTimeRequest()),
+            pb.MainCommandResponse(
+                system_time=pb.SystemTimeResponse(timestamp=1700000000)
+            ),
+            times=1,
+        )
+        ret = entry.send_command(
+            pb.ExtensionCommand(
+                requested_search_result=pb.RequestedSearchResultRequest(query=sc_url)
+            )
+        )
+        assert check(ret.requested_search_result), f"Failed for {sc_url}: {ret}"

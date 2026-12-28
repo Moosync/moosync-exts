@@ -329,3 +329,19 @@ rust_test(
     edition = "2024",
     deps = [":guidance_helper"],
 )
+
+rust_library(
+    name = "url_parser",
+    srcs = ["src/url_parser.rs"],
+    edition = "2024",
+    deps = [
+        "@spotify_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "url_parser_test",
+    srcs = ["tests/url_parser_test.rs"],
+    edition = "2024",
+    deps = [":url_parser"],
+)

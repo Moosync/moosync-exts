@@ -248,6 +248,67 @@ impl SpotApi {
         parse_pathfinder_track(&data["data"]["trackUnion"]).ok_or(SpotApiError::NotFound("track"))
     }
 
+    pub async fn album_from_id(&self, id: String) -> Result<Album, SpotApiError> {
+        let raw_id = extract_spotify_raw_id(&id);
+        let uri = format!("spotify:album:{raw_id}");
+        let data = self
+            .pathfinder_query(
+                "getAlbum",
+                &GetAlbumVariables {
+                    uri: &uri,
+                    locale: "",
+                    offset: 0,
+                    limit: 1,
+                },
+            )
+            .await?;
+        parse_pathfinder_album(&data["data"]["albumUnion"]).ok_or(SpotApiError::NotFound("album"))
+    }
+
+    pub async fn artist_from_id(&self, id: String) -> Result<Artist, SpotApiError> {
+        let raw_id = extract_spotify_raw_id(&id);
+        let uri = format!("spotify:artist:{raw_id}");
+        let data = self
+            .pathfinder_query(
+                "queryArtistOverview",
+                &ArtistOverviewVariables {
+                    uri: &uri,
+                    locale: "",
+                },
+            )
+            .await?;
+        parse_pathfinder_artist(&data["data"]["artistUnion"]).ok_or(SpotApiError::NotFound("artist"))
+    }
+
+    pub async fn playlist_from_id(&self, id: String) -> Result<Playlist, SpotApiError> {
+        let raw_id = extract_spotify_raw_id(&id);
+        let uri = format!("spotify:playlist:{raw_id}");
+        let data = self
+            .pathfinder_query(
+                "fetchPlaylistContents",
+                &FetchPlaylistVariables {
+                    uri: &uri,
+                    offset: 0,
+                    limit: 1,
+                    enable_watch_feed_entrypoint: false,
+                    include_episode_content_ratings_v2: true,
+                },
+            )
+            .await?;
+        parse_pathfinder_playlist(&data["data"]["playlistV2"])
+            .ok_or(SpotApiError::NotFound("playlist"))
+    }
+
+    pub async fn resolve_short_link(&self, url: &str) -> Result<String, SpotApiError> {
+        let resp = self
+            .http
+            .get(url)
+            .header("User-Agent", CHROME_USER_AGENT)
+            .send()
+            .await?;
+        Ok(resp.url().to_string())
+    }
+
     pub async fn get_album_content(
         &self,
         album: Album,

@@ -30,6 +30,7 @@ mod provider;
 mod recommendations;
 mod soloist;
 mod spotapi;
+mod url_parser;
 
 use config::{load_soloist_api_key, register_prefs};
 use official_api::ApiClient;

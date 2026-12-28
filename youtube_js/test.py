@@ -1553,3 +1553,101 @@ def test_playback_details_custer(entry: Moounit):
         _assert_live_stream_playable_and_seekable(
             playback.url, playback.duration.seconds
         )
+
+
+def test_search_ignores_foreign_and_unsupported_urls(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    moounit.call_entry()
+    for query in [
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "https://soundcloud.com/artist/track",
+        "https://music.apple.com/us/album/foo/123",
+        "https://www.youtube.com/feed/subscriptions",
+    ]:
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert ret.HasField("requested_search_result")
+        assert len(ret.requested_search_result.songs) == 0
+        assert len(ret.requested_search_result.albums) == 0
+        assert len(ret.requested_search_result.artists) == 0
+        assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_search_youtube_urls_cache_hit(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    moounit.call_entry()
+    url_cases = [
+        (
+            "https://youtu.be/dQw4w9WgXcQ",
+            RequestedSearchResultResponse(
+                songs=[
+                    Song(
+                        song=InnerSong(
+                            id="youtube:dQw4w9WgXcQ",
+                            title="Never Gonna Give You Up",
+                        )
+                    )
+                ]
+            ),
+            lambda r: (
+                r.songs[0].song.id == "app.moosync.youtube.js:youtube:dQw4w9WgXcQ"
+            ),
+        ),
+        (
+            "https://music.youtube.com/browse/MPREb_GOUuLzrL1Wd",
+            RequestedSearchResultResponse(
+                albums=[
+                    Album(
+                        album_id="youtube-album:MPREb_GOUuLzrL1Wd",
+                        album_name="Sample Album",
+                    )
+                ]
+            ),
+            lambda r: r.albums[0].album_id
+            == "app.moosync.youtube.js:youtube-album:MPREb_GOUuLzrL1Wd",
+        ),
+        (
+            "https://music.youtube.com/channel/UCedvOgsKFzcK3hA5taf3KoQ",
+            RequestedSearchResultResponse(
+                artists=[
+                    Artist(
+                        artist_id="youtube-artist:UCedvOgsKFzcK3hA5taf3KoQ",
+                        artist_name="Eminem",
+                    )
+                ]
+            ),
+            lambda r: r.artists[0].artist_id
+            == "app.moosync.youtube.js:youtube-artist:UCedvOgsKFzcK3hA5taf3KoQ",
+        ),
+        (
+            "https://www.youtube.com/playlist?list=PLDIoUOhQQPlU2DoseElwLlKXmV9YSEnKI",
+            RequestedSearchResultResponse(
+                playlists=[
+                    Playlist(
+                        playlist_id="youtube-playlist:PLDIoUOhQQPlU2DoseElwLlKXmV9YSEnKI",
+                        playlist_name="Top Songs",
+                    )
+                ]
+            ),
+            lambda r: r.playlists[0].playlist_id
+            == "app.moosync.youtube.js:youtube-playlist:PLDIoUOhQQPlU2DoseElwLlKXmV9YSEnKI",
+        ),
+    ]
+    for query, cached_resp, check in url_cases:
+        moounit.expect_command(
+            MainCommand(get_cache=GetCacheRequest(key=f"search:{query.lower()}")),
+            MainCommandResponse(
+                get_cache=GetCacheResponse(data=cached_resp.SerializeToString())
+            ),
+            times=1,
+        )
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert check(ret.requested_search_result)

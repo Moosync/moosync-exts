@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use moosync_edk::{
     MoosyncError, MoosyncResult,
@@ -9,7 +9,9 @@ use moosync_edk::{
     types::{PreferenceData, SetSecureRequest},
     warn,
 };
+use regex::Regex;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::auth::{
     OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, build_auth_header, build_refresh_token_body,
@@ -27,6 +29,12 @@ use crate::models::{
     is_ctr_drm_transcoding, is_playable_in_search, is_snipped_track, ranked_playable_transcodings,
     select_unencrypted_transcoding,
 };
+use crate::url_parser::{is_short_link, normalize_soundcloud_url};
+
+static CANONICAL_URL_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']"#).unwrap());
+static OG_URL_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']"#).unwrap());
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -392,6 +400,106 @@ impl SoundcloudClient {
             albums,
             playlists,
         })
+    }
+
+    fn expand_short_link(&self, raw_url: &str) -> String {
+        let Ok(resp) = self.api_get_raw(raw_url) else {
+            return raw_url.to_string();
+        };
+        if let Some((_, location)) = resp
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("location"))
+            && let Some(normalized) = normalize_soundcloud_url(location)
+        {
+            return normalized;
+        }
+        if let Ok(html) = resp.text() {
+            for regex in [&*CANONICAL_URL_REGEX, &*OG_URL_REGEX] {
+                if let Some(candidate) = regex
+                    .captures(&html)
+                    .and_then(|caps| caps.get(1).map(|m| m.as_str()))
+                    && let Some(normalized) = normalize_soundcloud_url(candidate)
+                {
+                    return normalized;
+                }
+            }
+        }
+        raw_url.to_string()
+    }
+
+    pub fn resolve_url(&self, raw_url: &str) -> MoosyncResult<SearchResults> {
+        let target = if is_short_link(raw_url) {
+            self.expand_short_link(raw_url)
+        } else {
+            raw_url.to_string()
+        };
+
+        let mut client_id = self.get_client_id()?;
+        let url = build_api_url(&format!("{API_BASE}/resolve"), &[("url", &target)], &client_id)?;
+        let mut resp = self.api_get_raw(&url)?;
+
+        if resp.status_code == 401 || resp.status_code == 403 {
+            self.clear_client_id();
+            client_id = self.get_client_id()?;
+            let retry_url =
+                build_api_url(&format!("{API_BASE}/resolve"), &[("url", &target)], &client_id)?;
+            resp = self.api_get_raw(&retry_url)?;
+        }
+
+        if resp.status_code == 404 {
+            return Ok(SearchResults {
+                tracks: Vec::new(),
+                artists: Vec::new(),
+                albums: Vec::new(),
+                playlists: Vec::new(),
+            });
+        }
+        if !resp.is_success() {
+            return Err(MoosyncError::String(format!(
+                "SoundCloud resolve failed: HTTP {} for {}",
+                resp.status_code, target
+            )));
+        }
+
+        let value: Value = serde_json::from_slice(&resp.body).map_err(|err| {
+            MoosyncError::String(format!("Failed to parse SoundCloud resolve response: {err}"))
+        })?;
+
+        let mut results = SearchResults {
+            tracks: Vec::new(),
+            artists: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+        };
+        match value["kind"].as_str() {
+            Some("track") => {
+                let track: ScTrack = serde_json::from_value(value).map_err(|err| {
+                    MoosyncError::String(format!("Failed to parse resolved track: {err}"))
+                })?;
+                if !is_blocked_track(&track) {
+                    results.tracks.push(track);
+                }
+            }
+            Some("playlist") => {
+                let playlist: ScPlaylist = serde_json::from_value(value).map_err(|err| {
+                    MoosyncError::String(format!("Failed to parse resolved playlist: {err}"))
+                })?;
+                if playlist.is_album {
+                    results.albums.push(playlist);
+                } else {
+                    results.playlists.push(playlist);
+                }
+            }
+            Some("user") => {
+                let user: ScUser = serde_json::from_value(value).map_err(|err| {
+                    MoosyncError::String(format!("Failed to parse resolved user: {err}"))
+                })?;
+                results.artists.push(user);
+            }
+            _ => {}
+        }
+        Ok(results)
     }
 
     fn exec_search_batch(&self, query: &str, client_id: &str) -> MoosyncResult<Vec<HttpResponse>> {

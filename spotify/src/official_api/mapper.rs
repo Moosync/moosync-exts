@@ -6,8 +6,8 @@ use moosync_edk::{
     types::{Album, Artist, InnerSong, PlaybackUrl, Playlist, Song, SongType},
 };
 use rspotify::model::{
-    FullAlbum, FullTrack, Image, SimplifiedAlbum, SimplifiedArtist, SimplifiedPlaylist,
-    SimplifiedTrack, Type,
+    FullAlbum, FullArtist, FullPlaylist, FullTrack, Image, SimplifiedAlbum, SimplifiedArtist,
+    SimplifiedPlaylist, SimplifiedTrack, Type,
 };
 
 pub(crate) fn parse_playlist(playlist: SimplifiedPlaylist) -> Playlist {
@@ -17,6 +17,27 @@ pub(crate) fn parse_playlist(playlist: SimplifiedPlaylist) -> Playlist {
         playlist_coverpath: playlist.images.first().map(|i| i.url.clone()),
         playlist_song_count: playlist.tracks.total as f64,
         extension: Some("spotify".to_string()),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn parse_full_playlist(playlist: FullPlaylist) -> Playlist {
+    Playlist {
+        playlist_id: Some(playlist.id.to_string()),
+        playlist_name: playlist.name,
+        playlist_coverpath: playlist.images.first().map(|i| i.url.clone()),
+        playlist_song_count: playlist.tracks.total as f64,
+        playlist_desc: playlist.description,
+        extension: Some("spotify".to_string()),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn parse_full_artist(artist: FullArtist) -> Artist {
+    Artist {
+        artist_id: Some(artist.id.to_string()),
+        artist_name: Some(artist.name),
+        artist_coverpath: artist.images.first().map(|im| im.url.clone()),
         ..Default::default()
     }
 }

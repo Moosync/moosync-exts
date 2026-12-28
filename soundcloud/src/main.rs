@@ -35,6 +35,7 @@ mod client;
 mod convert;
 mod drm;
 mod models;
+mod url_parser;
 
 use auth::{
     OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, WIDEVINE_WVD_KEY, extract_token_from_text,
@@ -49,6 +50,7 @@ use models::{
     LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN, parse_sc_id,
     resolve_artist_name,
 };
+use url_parser::{SoundcloudQuery, classify_query};
 
 const SEARCH_CACHE_TTL_SECS: u64 = 7200;
 const LIST_CACHE_TTL_SECS: u64 = 3600;
@@ -295,12 +297,26 @@ impl Provider for SoundcloudExtension {
         &self,
         req: RequestedSearchResultRequest,
     ) -> MoosyncResult<RequestedSearchResultResponse> {
-        let cache_key = cache_keys::search(&req.query, self.client.has_auth());
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let query_kind = classify_query(query);
+        if matches!(query_kind, SoundcloudQuery::ForeignUrl) {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let cache_key = cache_keys::search(query, self.client.has_auth());
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let results = self.client.search(&req.query)?;
+        let results = match query_kind {
+            SoundcloudQuery::Url(url) => self.client.resolve_url(&url)?,
+            SoundcloudQuery::SearchTerm => self.client.search(query)?,
+            SoundcloudQuery::ForeignUrl => return Ok(RequestedSearchResultResponse::default()),
+        };
         let date_added = Self::current_unix_secs().unwrap_or(0);
 
         let songs = results

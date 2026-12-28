@@ -1,5 +1,6 @@
 load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "rust_extension")
 load("@extensions_sdk//moounit:defs.bzl", "moounit_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -30,4 +31,17 @@ moounit_test(
     srcs = ["test.py"],
     debug = True,
     extension = ":radio",
+)
+
+rust_library(
+    name = "url_parser",
+    srcs = ["src/url_parser.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "url_parser_test",
+    srcs = ["tests/url_parser_test.rs"],
+    edition = "2024",
+    deps = [":url_parser"],
 )

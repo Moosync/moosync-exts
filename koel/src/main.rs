@@ -22,6 +22,7 @@ use moosync_edk::{
 mod cache_keys;
 mod error;
 mod koel;
+mod url_parser;
 mod utils;
 
 pub struct KoelExtension {
@@ -49,20 +50,59 @@ impl Provider for KoelExtension {
         &self,
         req: RequestedSearchResultRequest,
     ) -> MoosyncResult<RequestedSearchResultResponse> {
-        let cache_key = cache_keys::search(&req.query);
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        let query_kind = url_parser::classify_query(query, inner.koel_url());
+        if matches!(
+            query_kind,
+            url_parser::KoelQuery::ForeignUrl | url_parser::KoelQuery::UnsupportedKoelUrl
+        ) {
+            return Ok(RequestedSearchResultResponse::default());
+        }
+
+        let cache_key = cache_keys::search(query);
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let mut inner = self.inner.lock().unwrap();
-        let res = inner.search(req.query)?;
-        let resp = RequestedSearchResultResponse {
-            songs: res.songs,
-            playlists: res.playlists,
-            artists: res.artists,
-            albums: res.albums,
+        let resp = match query_kind {
+            url_parser::KoelQuery::Song(id) => RequestedSearchResultResponse {
+                songs: inner.get_song_by_id(&id)?.into_iter().collect(),
+                ..Default::default()
+            },
+            url_parser::KoelQuery::Album(id) => RequestedSearchResultResponse {
+                albums: inner.get_album_by_id(&id)?.into_iter().collect(),
+                ..Default::default()
+            },
+            url_parser::KoelQuery::Artist(id) => RequestedSearchResultResponse {
+                artists: inner.get_artist_by_id(&id)?.into_iter().collect(),
+                ..Default::default()
+            },
+            url_parser::KoelQuery::Playlist(id) => RequestedSearchResultResponse {
+                playlists: inner.get_playlist_by_id(&id)?.into_iter().collect(),
+                ..Default::default()
+            },
+            _ => {
+                let res = inner.search(query.to_string())?;
+                RequestedSearchResultResponse {
+                    songs: res.songs,
+                    playlists: res.playlists,
+                    artists: res.artists,
+                    albums: res.albums,
+                }
+            }
         };
-        let _ = set_cache_with_ttl(&cache_key, &resp, Some(7200));
+        if !resp.songs.is_empty()
+            || !resp.albums.is_empty()
+            || !resp.artists.is_empty()
+            || !resp.playlists.is_empty()
+        {
+            let _ = set_cache_with_ttl(&cache_key, &resp, Some(7200));
+        }
         Ok(resp)
     }
 
@@ -111,14 +151,26 @@ impl Provider for KoelExtension {
         req: RequestedArtistSongsRequest,
     ) -> MoosyncResult<RequestedArtistSongsResponse> {
         let artist = req.artist.ok_or("No artist provided")?;
-        let artist_name = artist.artist_name.ok_or("Artist not found")?;
-        let cache_key = cache_keys::artist_songs(&artist_name, req.page_token.as_deref());
+        let artist_id = artist
+            .artist_id
+            .as_deref()
+            .map(|id| id.strip_prefix("app.moosync.koel:").unwrap_or(id).trim())
+            .filter(|id| !id.is_empty());
+        let cache_id = artist_id
+            .or(artist.artist_name.as_deref())
+            .ok_or("Artist not found")?;
+        let cache_key = cache_keys::artist_songs(cache_id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
         let mut inner = self.inner.lock().unwrap();
-        let res = inner.get_songs_by_artist_name(&artist_name, req.page_token)?;
+        let res = if let Some(id) = artist_id {
+            inner.get_songs_by_artist_id(id, req.page_token)?
+        } else {
+            let artist_name = artist.artist_name.ok_or("Artist not found")?;
+            inner.get_songs_by_artist_name(&artist_name, req.page_token)?
+        };
         let resp = RequestedArtistSongsResponse {
             songs: res.songs,
             next_page_token: res.next_page_token,
@@ -132,14 +184,26 @@ impl Provider for KoelExtension {
         req: RequestedAlbumSongsRequest,
     ) -> MoosyncResult<RequestedAlbumSongsResponse> {
         let album = req.album.ok_or("No album provided")?;
-        let album_name = album.album_name.ok_or("Album not found")?;
-        let cache_key = cache_keys::album_songs(&album_name, req.page_token.as_deref());
+        let album_id = album
+            .album_id
+            .as_deref()
+            .map(|id| id.strip_prefix("app.moosync.koel:").unwrap_or(id).trim())
+            .filter(|id| !id.is_empty());
+        let cache_id = album_id
+            .or(album.album_name.as_deref())
+            .ok_or("Album not found")?;
+        let cache_key = cache_keys::album_songs(cache_id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedAlbumSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
         let mut inner = self.inner.lock().unwrap();
-        let res = inner.get_songs_by_album_name(&album_name, req.page_token)?;
+        let res = if let Some(id) = album_id {
+            inner.get_songs_by_album_id(id, req.page_token)?
+        } else {
+            let album_name = album.album_name.ok_or("Album not found")?;
+            inner.get_songs_by_album_name(&album_name, req.page_token)?
+        };
         let resp = RequestedAlbumSongsResponse {
             songs: res.songs,
             next_page_token: res.next_page_token,
@@ -214,6 +278,7 @@ impl Accounts for KoelExtension {
             url: resp?,
             device_code: None,
             extra_content: None,
+            ..Default::default()
         })
     }
 }

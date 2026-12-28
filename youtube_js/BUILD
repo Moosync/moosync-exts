@@ -15,6 +15,7 @@ js_extension(
         "src/index.ts",
         "src/model.ts",
         "src/po_token.ts",
+        "src/url_parser.ts",
     ],
     allowed_hosts = ["*"],
     allowed_paths = {},

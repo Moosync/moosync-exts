@@ -339,3 +339,188 @@ def test_search_cache_hit(entry: Moounit):
     assert ret.HasField("requested_search_result")
     assert len(ret.requested_search_result.songs) == 1
     assert ret.requested_search_result.songs[0].song.title == "Cached Koel Song"
+
+
+def _setup_koel_entry(moounit: Moounit, logged_in: bool):
+    instance_val = Value(string_value="http://localhost") if logged_in else None
+    user_val = Value(string_value="admin@koel.dev") if logged_in else None
+    pass_val = Value(string_value="KoelIsCool") if logged_in else None
+
+    moounit.replay_ignore(
+        request=MainCommand(),
+        ignore_fields=[
+            "register_user_preference.prefs",
+            "batch_http_request.requests.headers",
+            "batch_http_request.requests.body",
+        ],
+    )
+    moounit.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=["headers", "body"],
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=pb.GetPreferenceRequest(
+                data=pb.PreferenceData(key="koel_instance_url")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=pb.GetPreferenceResponse(
+                data=pb.PreferenceData(key="koel_instance_url", value=instance_val)
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_preference=pb.GetPreferenceRequest(
+                data=pb.PreferenceData(key="koel_username")
+            )
+        ),
+        MainCommandResponse(
+            get_preference=pb.GetPreferenceResponse(
+                data=pb.PreferenceData(key="koel_username", value=user_val)
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=pb.GetSecureRequest(data=pb.PreferenceData(key="koel_password"))
+        ),
+        MainCommandResponse(
+            get_secure=pb.GetSecureResponse(
+                data=pb.PreferenceData(key="koel_password", value=pass_val)
+            )
+        ),
+        times=-1,
+    )
+    if not logged_in:
+        moounit.expect_command(
+            MainCommand(
+                get_preference=pb.GetPreferenceRequest(
+                    data=pb.PreferenceData(key="koel_password")
+                )
+            ),
+            MainCommandResponse(
+                get_preference=pb.GetPreferenceResponse(
+                    data=pb.PreferenceData(key="koel_password")
+                )
+            ),
+            times=-1,
+        )
+    else:
+        moounit.expect_command(
+            MainCommand(
+                batch_http_request=BatchHttpRequest(
+                    requests=[
+                        pb.HttpRequest(url="http://localhost/api/me", method="POST")
+                    ]
+                )
+            ),
+            MainCommandResponse(
+                batch_http_request=pb.BatchHttpResponse(
+                    responses=[
+                        pb.HttpResult(
+                            response=pb.HttpResponse(
+                                status_code=200,
+                                body=b'{"token":"dummy_koel_token"}',
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+    moounit.expect_command(
+        MainCommand(
+            set_account=pb.SetAccountRequest(
+                account=pb.ExtensionAccountDetail(id="koel")
+            )
+        ),
+        MainCommandResponse(set_account=pb.SetAccountResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(register_user_preference=pb.RegisterUserPreferenceRequest()),
+        MainCommandResponse(
+            register_user_preference=pb.RegisterUserPreferenceResponse()
+        ),
+        times=1,
+    )
+    moounit.call_entry()
+
+
+def test_search_ignores_foreign_and_unsupported_urls(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=False)
+    for query in [
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "http://other.example.com/#/songs/123",
+    ]:
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert ret.HasField("requested_search_result")
+        assert len(ret.requested_search_result.songs) == 0
+        assert len(ret.requested_search_result.albums) == 0
+        assert len(ret.requested_search_result.artists) == 0
+        assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_search_koel_song_url_cache_miss(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    song_id = "01a1fced-ebca-719a-b304-867b76bf0b3f"
+    url = f"http://localhost/#/songs/{song_id}"
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=f"search:{url.lower()}")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url=f"http://localhost/api/songs/{song_id}",
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=(
+                                b'{"id":"01a1fced-ebca-719a-b304-867b76bf0b3f",'
+                                b'"title":"Resolved Koel Song","length":180.0}'
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    moounit.expect_command(
+        MainCommand(set_cache=pb.SetCacheRequest(key=f"search:{url.lower()}")),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=url)
+        )
+    )
+    assert len(ret.requested_search_result.songs) == 1
+    assert ret.requested_search_result.songs[0].song.title == "Resolved Koel Song"
+    assert ret.requested_search_result.songs[0].song.id == f"app.moosync.koel:{song_id}"

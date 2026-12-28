@@ -13,15 +13,16 @@ use ramdl::{AMP_API_URL, AppleMusicDownloader};
 use serde_json::Value as JsonValue;
 use url::Url;
 
-use crate::matching::CatalogTrackCandidate;
+use crate::matching::{CatalogTrackCandidate, EXTENSION_PACKAGE_NAME};
 use crate::pagination::{
     ARTIST_SONGS_PAGE_LIMIT, PLAYLISTS_PAGE_LIMIT, TRACKS_PAGE_LIMIT, extract_next_page_token,
     resolve_page_path,
 };
+use crate::url_parser::AppleMusicUrl;
 use crate::utils::{
     album_from_search, artist_from_search, candidate_from_search_json, catalog_song_from_json,
-    library_playlist_from_json, library_song_from_json, playlist_from_search, resolve_m3u8_stream,
-    song_from_ramdl, song_from_search,
+    format_artwork_url, library_playlist_from_json, library_song_from_json, playlist_from_search,
+    resolve_m3u8_stream, song_from_ramdl, song_from_search,
 };
 
 const MUSIC_USER_TOKEN_HEADER: &str = "Music-User-Token";
@@ -249,6 +250,170 @@ impl AppleMusicClient {
                 Ok(None)
             }
         }
+    }
+
+    pub fn get_album(&self, id: &str) -> MoosyncResult<Option<Album>> {
+        let downloader = self.downloader.lock().unwrap();
+        let store_front = downloader.store_front();
+        let url = format!("{AMP_API_URL}/v1/catalog/{store_front}/albums/{id}");
+        let res = match block_on(downloader.client().get(&url).send()) {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("Failed to fetch album {}: {:?}", id, e);
+                return Ok(None);
+            }
+        };
+        if !res.status().is_success() {
+            warn!("Apple Music album lookup {} returned {}", id, res.status());
+            return Ok(None);
+        }
+        let body: JsonValue = match block_on(res.json()) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("Failed to parse album {} response: {:?}", id, e);
+                return Ok(None);
+            }
+        };
+        let Some(item) = body["data"].get(0) else {
+            return Ok(None);
+        };
+        let album_id = item["id"].as_str().unwrap_or(id);
+        let attrs = &item["attributes"];
+        let Some(name) = attrs["name"].as_str().map(ToString::to_string) else {
+            return Ok(None);
+        };
+        let cover = attrs["artwork"]["url"]
+            .as_str()
+            .map(|tpl| format_artwork_url(tpl, 600));
+        Ok(Some(Album {
+            album_id: Some(format!("applemusic:album:{album_id}")),
+            album_name: Some(name),
+            album_artist: attrs["artistName"].as_str().map(ToString::to_string),
+            album_coverpath_high: cover,
+            album_song_count: attrs["trackCount"].as_f64().unwrap_or(0.0),
+            year: attrs["releaseDate"].as_str().map(ToString::to_string),
+            extension: Some(EXTENSION_PACKAGE_NAME.into()),
+            ..Default::default()
+        }))
+    }
+
+    pub fn get_playlist(&self, id: &str) -> MoosyncResult<Option<Playlist>> {
+        let downloader = self.downloader.lock().unwrap();
+        let (url, needs_auth) = if id.starts_with("p.") {
+            (format!("{AMP_API_URL}/v1/me/library/playlists/{id}"), true)
+        } else {
+            (
+                format!(
+                    "{AMP_API_URL}/v1/catalog/{}/playlists/{id}",
+                    downloader.store_front()
+                ),
+                false,
+            )
+        };
+        let mut request = downloader.client().get(&url);
+        if needs_auth {
+            let token = downloader.media_user_token();
+            if token.trim().is_empty() {
+                warn!("Cannot fetch library playlist {id}: not logged in");
+                return Ok(None);
+            }
+            request = request.header(MUSIC_USER_TOKEN_HEADER, token);
+        }
+        let res = match block_on(request.send()) {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("Failed to fetch playlist {}: {:?}", id, e);
+                return Ok(None);
+            }
+        };
+        if !res.status().is_success() {
+            warn!(
+                "Apple Music playlist lookup {} returned {}",
+                id,
+                res.status()
+            );
+            return Ok(None);
+        }
+        let body: JsonValue = match block_on(res.json()) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("Failed to parse playlist {} response: {:?}", id, e);
+                return Ok(None);
+            }
+        };
+        Ok(body["data"].get(0).and_then(library_playlist_from_json))
+    }
+
+    pub fn get_artist(&self, id: &str) -> MoosyncResult<Option<Artist>> {
+        let downloader = self.downloader.lock().unwrap();
+        let store_front = downloader.store_front();
+        let url = format!("{AMP_API_URL}/v1/catalog/{store_front}/artists/{id}");
+        let res = match block_on(downloader.client().get(&url).send()) {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("Failed to fetch artist {}: {:?}", id, e);
+                return Ok(None);
+            }
+        };
+        if !res.status().is_success() {
+            warn!("Apple Music artist lookup {} returned {}", id, res.status());
+            return Ok(None);
+        }
+        let body: JsonValue = match block_on(res.json()) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("Failed to parse artist {} response: {:?}", id, e);
+                return Ok(None);
+            }
+        };
+        let Some(item) = body["data"].get(0) else {
+            return Ok(None);
+        };
+        let artist_id = item["id"].as_str().unwrap_or(id);
+        let name = item["attributes"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let cover = item["attributes"]["artwork"]["url"]
+            .as_str()
+            .map(|tpl| format_artwork_url(tpl, 600));
+        Ok(Some(Artist {
+            artist_id: Some(format!("applemusic:artist:{artist_id}")),
+            artist_name: Some(name),
+            artist_coverpath: cover,
+            extension: Some(EXTENSION_PACKAGE_NAME.into()),
+            ..Default::default()
+        }))
+    }
+
+    pub fn resolve_url(&self, target: AppleMusicUrl) -> MoosyncResult<SearchResult> {
+        let mut res = SearchResult::default();
+        match target {
+            AppleMusicUrl::Song(id) => {
+                if let Some(song) = self.get_song(&id)? {
+                    res.songs.push(song);
+                }
+            }
+            AppleMusicUrl::Album(id) => {
+                if let Some(album) = self.get_album(&id)? {
+                    res.albums.push(album);
+                }
+            }
+            AppleMusicUrl::Playlist(id) => {
+                if let Some(playlist) = self.get_playlist(&id)? {
+                    res.playlists.push(playlist);
+                }
+            }
+            AppleMusicUrl::Artist(id) => {
+                if let Some(artist) = self.get_artist(&id)? {
+                    res.artists.push(artist);
+                }
+            }
+        }
+        Ok(res)
     }
 
     pub fn get_album_songs(

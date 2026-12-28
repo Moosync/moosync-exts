@@ -43,6 +43,7 @@ from core.types.protos.extensions_pb2 import (
     SetAccountRequest,
     SetAccountResponse,
     SetCacheRequest,
+    SetCacheResponse,
     WebviewKeySelector,
     WebviewStorageKind,
 )
@@ -1216,3 +1217,225 @@ def test_playback_details_fallback_no_match_errors(authed_entry: Moounit):
         )
 
     assert "no matching apple music" in str(exc_info.value).lower()
+
+
+def _setup_self_contained_apple_music_entry(moounit: Moounit) -> None:
+    _register_common_mocks(moounit)
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="media_user_token"))
+        ),
+        MainCommandResponse(get_secure=GetSecureResponse(data=PreferenceData())),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(url="https://beta.music.apple.com/", method="GET")
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=b'<script src="/assets/index~test.js"></script>',
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    fake_jwt = f'const t="eyJ{"a" * 40}.{"b" * 40}.{"c" * 40}";'.encode("utf-8")
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://beta.music.apple.com/assets/index~test.js",
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=fake_jwt,
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(id="apple_music")
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+    moounit.call_entry()
+
+
+def test_search_ignores_foreign_and_unsupported_urls(moounit: Moounit):
+    _setup_self_contained_apple_music_entry(moounit)
+    for query in [
+        "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+        "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://music.apple.com/us/browse",
+    ]:
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert ret.HasField("requested_search_result")
+        assert len(ret.requested_search_result.songs) == 0
+        assert len(ret.requested_search_result.albums) == 0
+        assert len(ret.requested_search_result.artists) == 0
+        assert len(ret.requested_search_result.playlists) == 0
+
+
+def test_search_apple_music_urls_resolved_and_cached(moounit: Moounit):
+    _setup_self_contained_apple_music_entry(moounit)
+    song_url = "https://music.apple.com/us/album/thriller/269572838?i=269573364"
+    cached = SearchResult(
+        songs=[
+            Song(song=InnerSong(id="applemusic:269573364", title="Cached Billie Jean"))
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=f"app.moosync.apple.music.search:{song_url.lower()}"
+            )
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+        times=1,
+    )
+    cached_ret = moounit.send_command(
+        ExtensionCommand(
+            requested_search_result=RequestedSearchResultRequest(query=song_url)
+        )
+    )
+    assert len(cached_ret.requested_search_result.songs) == 1
+    assert cached_ret.requested_search_result.songs[0].song.title == (
+        "Cached Billie Jean"
+    )
+
+    cases = [
+        (
+            "https://music.apple.com/us/album/thriller/269572838",
+            "https://amp-api.music.apple.com/v1/catalog/us/albums/269572838",
+            {
+                "data": [
+                    {
+                        "id": "269572838",
+                        "attributes": {
+                            "name": "Thriller",
+                            "artistName": "Michael Jackson",
+                            "trackCount": 9,
+                            "releaseDate": "1982-11-30",
+                            "artwork": {
+                                "url": "https://is1-ssl.mzstatic.com/{w}x{h}bb.{f}"
+                            },
+                        },
+                    }
+                ]
+            },
+            lambda r: len(r.albums) == 1 and r.albums[0].album_name == "Thriller",
+        ),
+        (
+            "https://music.apple.com/us/artist/michael-jackson/32940",
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/32940",
+            {
+                "data": [
+                    {
+                        "id": "32940",
+                        "attributes": {
+                            "name": "Michael Jackson",
+                            "artwork": {
+                                "url": "https://is1-ssl.mzstatic.com/{w}x{h}bb.{f}"
+                            },
+                        },
+                    }
+                ]
+            },
+            lambda r: len(r.artists) == 1
+            and r.artists[0].artist_name == "Michael Jackson",
+        ),
+        (
+            "https://music.apple.com/us/playlist/essentials/pl.12345",
+            "https://amp-api.music.apple.com/v1/catalog/us/playlists/pl.12345",
+            {
+                "data": [
+                    {
+                        "id": "pl.12345",
+                        "attributes": {
+                            "name": "Essentials",
+                            "artwork": {
+                                "url": "https://is1-ssl.mzstatic.com/{w}x{h}bb.{f}"
+                            },
+                        },
+                    }
+                ]
+            },
+            lambda r: len(r.playlists) == 1
+            and r.playlists[0].playlist_name == "Essentials",
+        ),
+    ]
+    for query, api_url, payload, check in cases:
+        cache_key = f"app.moosync.apple.music.search:{query.lower()}"
+        moounit.expect_command(
+            MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+            MainCommandResponse(get_cache=GetCacheResponse()),
+            times=1,
+        )
+        moounit.expect_command(
+            MainCommand(
+                batch_http_request=BatchHttpRequest(
+                    requests=[HttpRequest(url=api_url, method="GET")]
+                )
+            ),
+            MainCommandResponse(
+                batch_http_request=BatchHttpResponse(
+                    responses=[
+                        HttpResult(
+                            response=HttpResponse(
+                                status_code=200,
+                                status_text="OK",
+                                body=json.dumps(payload).encode("utf-8"),
+                            )
+                        )
+                    ]
+                )
+            ),
+            times=1,
+        )
+        moounit.expect_command(
+            MainCommand(set_cache=SetCacheRequest(key=cache_key)),
+            MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+            times=1,
+        )
+        ret = moounit.send_command(
+            ExtensionCommand(
+                requested_search_result=RequestedSearchResultRequest(query=query)
+            )
+        )
+        assert check(ret.requested_search_result), f"Failed for {query}: {ret}"
