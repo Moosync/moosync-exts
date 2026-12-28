@@ -7,32 +7,58 @@ use moosync_edk::{
         PreferenceEvents, Provider, duration_to_proto,
     },
     cache::{get_cache, set_cache_with_ttl},
-    extensions_proto::timestamp_proto::google::protobuf::Timestamp,
+    error,
+    extensions_proto::{
+        struct_proto::google::protobuf::{Struct as ProtoStruct, Value as ProtoValue, value::Kind},
+        timestamp_proto::google::protobuf::Timestamp,
+    },
     handler::register_extension,
     info,
     types::{
-        PlaybackDetailsRequestedRequest, PlaybackDetailsRequestedResponse,
+        ExtensionAccountDetail, GetSecureRequest, OauthCallbackRequest, OauthCallbackResponse,
+        PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
+        PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest, PreferenceData,
+        PreferenceItem, PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
-        RequestedPlaylistSongsResponse, RequestedSearchResultRequest,
-        RequestedSearchResultResponse, SystemTimeRequest,
+        RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
+        RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest,
+        SetSecureRequest, SystemTimeRequest, WebviewKeySelector, WebviewLoginConfig,
+        WebviewStorageKind,
     },
+    warn,
 };
 
+mod auth;
 mod cache_keys;
 mod client;
 mod convert;
+mod drm;
 mod models;
 
-use client::SoundcloudClient;
+use auth::{
+    OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, WIDEVINE_WVD_KEY, extract_token_from_text,
+    extract_tokens_from_cookies,
+};
+use client::{SoundcloudClient, webview_user_agent};
 use convert::{
     sc_playlist_to_album, sc_playlist_to_playlist, sc_track_to_song, sc_user_to_artist,
 };
-use models::{PACKAGE_PREFIX, parse_sc_id};
+use drm::load_widevine_device;
+use models::{
+    LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN, parse_sc_id,
+    resolve_artist_name,
+};
 
 const SEARCH_CACHE_TTL_SECS: u64 = 7200;
 const LIST_CACHE_TTL_SECS: u64 = 3600;
 const PLAYBACK_EXPIRY_SECS: i64 = 20 * 60;
+const ACCOUNT_ID: &str = "soundcloud";
+const ACCOUNT_PACKAGE_NAME: &str = "app.moosync.soundcloud";
+const ACCOUNT_NAME: &str = "SoundCloud";
+const ACCOUNT_BG_COLOR: &str = "#FF5500";
+const DEFAULT_USERNAME: &str = "SoundCloud User";
+const OAUTH_ROUTE: &str = "soundcloud";
 
 struct SoundcloudExtension {
     client: SoundcloudClient,
@@ -40,14 +66,110 @@ struct SoundcloudExtension {
 
 impl SoundcloudExtension {
     fn new() -> Self {
+        let oauth_token = Self::get_secure_string(OAUTH_TOKEN_KEY);
+        let refresh_token = Self::get_secure_string(OAUTH_REFRESH_TOKEN_KEY);
+        let widevine_wvd = Self::get_secure_string(WIDEVINE_WVD_KEY);
         Self {
-            client: SoundcloudClient::new(),
+            client: SoundcloudClient::new(oauth_token, refresh_token, widevine_wvd),
         }
+    }
+
+    fn get_secure_string(key: &str) -> Option<String> {
+        let resp = api::get_secure(GetSecureRequest {
+            data: Some(PreferenceData {
+                key: key.to_string(),
+                ..Default::default()
+            }),
+        })
+        .ok()?;
+        let value = resp.data?.value?;
+        match value.kind {
+            Some(Kind::StringValue(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn set_secure_string(key: &str, value: Option<&str>) -> MoosyncResult<()> {
+        let proto_value = value.map(|v| ProtoValue {
+            kind: Some(Kind::StringValue(v.to_string())),
+        });
+        api::set_secure(SetSecureRequest {
+            data: Some(PreferenceData {
+                key: key.to_string(),
+                value: proto_value,
+                ..Default::default()
+            }),
+        })?;
+        Ok(())
     }
 
     fn current_unix_secs() -> Option<i64> {
         let resp = api::system_time(SystemTimeRequest {}).ok()?;
         Some(resp.timestamp as i64)
+    }
+
+    fn sync_account(&self, resolve_username: bool) {
+        let logged_in = self.client.has_auth();
+        let username = if logged_in {
+            if resolve_username {
+                match self.client.get_me() {
+                    Ok(user) => {
+                        resolve_artist_name(&user).or_else(|| Some(DEFAULT_USERNAME.to_string()))
+                    }
+                    Err(err) => {
+                        warn!("Failed to fetch SoundCloud profile: {err:?}");
+                        Some(DEFAULT_USERNAME.to_string())
+                    }
+                }
+            } else {
+                Some(DEFAULT_USERNAME.to_string())
+            }
+        } else {
+            None
+        };
+
+        if let Err(err) = api::set_account(SetAccountRequest {
+            account: Some(ExtensionAccountDetail {
+                id: ACCOUNT_ID.to_string(),
+                package_name: ACCOUNT_PACKAGE_NAME.to_string(),
+                name: ACCOUNT_NAME.to_string(),
+                bg_color: ACCOUNT_BG_COLOR.to_string(),
+                logged_in,
+                icon: String::new(),
+                username,
+            }),
+        }) {
+            error!("Failed to set SoundCloud account state: {err:?}");
+        }
+    }
+
+    fn apply_tokens(
+        &self,
+        oauth_token: String,
+        refresh_token: Option<String>,
+    ) -> MoosyncResult<()> {
+        Self::set_secure_string(OAUTH_TOKEN_KEY, Some(&oauth_token))?;
+        if let Some(ref refresh) = refresh_token {
+            Self::set_secure_string(OAUTH_REFRESH_TOKEN_KEY, Some(refresh))?;
+        }
+        self.client.set_tokens(Some(oauth_token), refresh_token);
+        self.sync_account(true);
+        Ok(())
+    }
+
+    fn extract_pref_string(st: ProtoStruct, key: &str) -> Option<String> {
+        let val = st.fields.get("value").or_else(|| st.fields.get(key))?;
+        match &val.kind {
+            Some(Kind::StringValue(s)) => Some(s.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -56,15 +178,124 @@ impl DatabaseEvents for SoundcloudExtension {}
 impl PlayerEvents for SoundcloudExtension {}
 impl PlayerProvider for SoundcloudExtension {}
 impl ContextMenu for SoundcloudExtension {}
-impl PreferenceEvents for SoundcloudExtension {}
-impl Accounts for SoundcloudExtension {}
+
+impl PreferenceEvents for SoundcloudExtension {
+    fn preference_changed(&self, req: PreferenceChangedRequest) -> MoosyncResult<()> {
+        let Some(pref_args) = req.preference else {
+            return Ok(());
+        };
+        let Some(st) = pref_args.value else {
+            return Ok(());
+        };
+
+        if pref_args.key == OAUTH_TOKEN_KEY {
+            if let Some(raw) = Self::extract_pref_string(st, OAUTH_TOKEN_KEY) {
+                let token = extract_token_from_text(&raw, &[OAUTH_TOKEN_KEY]).ok_or_else(|| {
+                    MoosyncError::String("No valid oauth_token found in input".to_string())
+                })?;
+                let (_, existing_refresh) = self.client.current_tokens();
+                self.apply_tokens(token, existing_refresh)?;
+            }
+            return Ok(());
+        }
+
+        if pref_args.key == WIDEVINE_WVD_KEY {
+            if let Some(raw) = Self::extract_pref_string(st, WIDEVINE_WVD_KEY) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Self::set_secure_string(WIDEVINE_WVD_KEY, None)?;
+                    self.client.set_widevine_wvd(None);
+                } else {
+                    load_widevine_device(Some(trimmed)).map_err(MoosyncError::String)?;
+                    Self::set_secure_string(WIDEVINE_WVD_KEY, Some(trimmed))?;
+                    self.client.set_widevine_wvd(Some(trimmed.to_string()));
+                }
+            }
+            return Ok(());
+        }
+
+        Ok(())
+    }
+}
+
+impl Accounts for SoundcloudExtension {
+    fn perform_account_login(
+        &self,
+        args: PerformAccountLoginRequest,
+    ) -> MoosyncResult<PerformAccountLoginResponse> {
+        if args.login_status {
+            return Ok(PerformAccountLoginResponse {
+                url: SOUNDCLOUD_LOGIN_URL.to_string(),
+                device_code: None,
+                extra_content: None,
+                webview: Some(WebviewLoginConfig {
+                    completion_url_prefix: None,
+                    keys: vec![
+                        WebviewKeySelector {
+                            storage: WebviewStorageKind::WebviewStorageCookie as i32,
+                            origin: SOUNDCLOUD_ORIGIN.to_string(),
+                            key: OAUTH_TOKEN_KEY.to_string(),
+                            database: None,
+                            store: None,
+                        },
+                        WebviewKeySelector {
+                            storage: WebviewStorageKind::WebviewStorageCookie as i32,
+                            origin: SOUNDCLOUD_ORIGIN.to_string(),
+                            key: OAUTH_REFRESH_TOKEN_KEY.to_string(),
+                            database: None,
+                            store: None,
+                        },
+                    ],
+                    auto_complete_on_keys: Some(true),
+                    user_agent: Some(webview_user_agent().to_string()),
+                }),
+            });
+        }
+
+        if let Err(err) = Self::set_secure_string(OAUTH_TOKEN_KEY, None) {
+            error!("Failed to clear SoundCloud oauth_token: {err:?}");
+        }
+        if let Err(err) = Self::set_secure_string(OAUTH_REFRESH_TOKEN_KEY, None) {
+            error!("Failed to clear SoundCloud oauth_refresh_token: {err:?}");
+        }
+        self.client.set_tokens(None, None);
+        self.sync_account(false);
+        Ok(PerformAccountLoginResponse {
+            url: String::new(),
+            device_code: None,
+            extra_content: None,
+            webview: None,
+        })
+    }
+
+    fn oauth_callback(&self, req: OauthCallbackRequest) -> MoosyncResult<OauthCallbackResponse> {
+        let cookie_entries: Vec<(String, String)> = req
+            .captured_keys
+            .iter()
+            .filter(|entry| entry.storage == WebviewStorageKind::WebviewStorageCookie as i32)
+            .map(|entry| (entry.key.clone(), entry.value.clone()))
+            .collect();
+
+        let tokens =
+            extract_tokens_from_cookies(&cookie_entries, &req.callback_uri).ok_or_else(|| {
+                MoosyncError::String(
+                    "SoundCloud login did not capture the oauth_token cookie".to_string(),
+                )
+            })?;
+
+        self.apply_tokens(tokens.oauth_token, tokens.refresh_token)?;
+        Ok(OauthCallbackResponse {
+            extra_content: None,
+        })
+    }
+}
 
 impl Provider for SoundcloudExtension {
     fn requested_search_result(
         &self,
         req: RequestedSearchResultRequest,
     ) -> MoosyncResult<RequestedSearchResultResponse> {
-        let cache_key = cache_keys::search(&req.query);
+        let cache_key = cache_keys::search(&req.query, self.client.has_auth());
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
@@ -115,7 +346,7 @@ impl Provider for SoundcloudExtension {
             .and_then(|inner| inner.id)
             .ok_or_else(|| MoosyncError::String("Missing song id".to_string()))?;
         let track_id = parse_sc_id(&raw_id).map_err(MoosyncError::String)?;
-        let (url, duration_ms) = self.client.resolve_playback(track_id)?;
+        let resolved = self.client.resolve_playback(track_id)?;
 
         let expires_at = Self::current_unix_secs().map(|now| Timestamp {
             seconds: now + PLAYBACK_EXPIRY_SECS,
@@ -123,12 +354,46 @@ impl Provider for SoundcloudExtension {
         });
 
         Ok(PlaybackDetailsRequestedResponse {
-            duration: Some(duration_to_proto(Duration::from_millis(duration_ms))),
-            url,
-            decryption_key: None,
+            duration: Some(duration_to_proto(Duration::from_millis(
+                resolved.duration_ms,
+            ))),
+            url: resolved.url,
+            decryption_key: resolved.decryption_key,
             expires_at,
             cache_key: Some(format!("soundcloud:{track_id}")),
         })
+    }
+
+    fn requested_playlists(
+        &self,
+        req: RequestedPlaylistsRequest,
+    ) -> MoosyncResult<RequestedPlaylistsResponse> {
+        if !self.client.has_auth() {
+            return Err(MoosyncError::String("Not logged in".to_string()));
+        }
+
+        let cache_key = cache_keys::user_playlists();
+        if !req.refresh
+            && let Ok(Some(cached)) = get_cache::<RequestedPlaylistsResponse>(&cache_key)
+        {
+            return Ok(cached);
+        }
+
+        let user_playlists = self.client.get_user_playlists()?;
+        let mut playlists = Vec::with_capacity(user_playlists.len() + 1);
+        playlists.push(Playlist {
+            playlist_id: Some(LIKES_PLAYLIST_ID.to_string()),
+            playlist_name: "SoundCloud Likes".to_string(),
+            playlist_desc: Some("Tracks you liked on SoundCloud".to_string()),
+            ..Default::default()
+        });
+        for playlist in &user_playlists {
+            playlists.push(sc_playlist_to_playlist(playlist));
+        }
+
+        let response = RequestedPlaylistsResponse { playlists };
+        let _ = set_cache_with_ttl(&cache_key, &response, Some(LIST_CACHE_TTL_SECS));
+        Ok(response)
     }
 
     fn requested_playlist_songs(
@@ -140,8 +405,34 @@ impl Provider for SoundcloudExtension {
                 "Not a playlist reported by this extension".to_string(),
             ));
         }
+
+        let raw_id = req.id.trim_start_matches(PACKAGE_PREFIX);
+        if raw_id == LIKES_PLAYLIST_ID {
+            let cache_key = cache_keys::liked_tracks(req.page_token.as_deref());
+            if !req.refresh
+                && let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key)
+            {
+                return Ok(cached);
+            }
+            let (tracks, next_page_token) =
+                self.client.get_liked_tracks(req.page_token.as_deref())?;
+            let date_added = Self::current_unix_secs().unwrap_or(0);
+            let songs = tracks
+                .iter()
+                .map(|t| sc_track_to_song(t, true, date_added))
+                .collect();
+            let response = RequestedPlaylistSongsResponse {
+                songs,
+                next_page_token,
+            };
+            let _ = set_cache_with_ttl(&cache_key, &response, Some(LIST_CACHE_TTL_SECS));
+            return Ok(response);
+        }
+
         let cache_key = cache_keys::playlist_songs(&req.id);
-        if let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key) {
+        if !req.refresh
+            && let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key)
+        {
             return Ok(cached);
         }
 
@@ -223,7 +514,36 @@ impl Provider for SoundcloudExtension {
 pub extern "C" fn init() {
     info!("Initializing SoundCloud extension");
     let extension = SoundcloudExtension::new();
+    extension.sync_account(false);
     register_extension(Box::new(extension)).unwrap();
+
+    if let Err(err) = api::register_oauth(RegisterOauthRequest {
+        url: OAUTH_ROUTE.to_string(),
+    }) {
+        error!("Failed to register SoundCloud oauth route: {err:?}");
+    }
+
+    if let Err(err) = api::register_user_preference(RegisterUserPreferenceRequest {
+        prefs: vec![
+            PreferenceItem {
+                pref_type: PreferenceType::TextInputGroup as i32,
+                title: "OAuth Token".to_string(),
+                id: OAUTH_TOKEN_KEY.to_string(),
+                subtitle: "SoundCloud oauth_token cookie for Go+ and library access".to_string(),
+                ..Default::default()
+            },
+            PreferenceItem {
+                pref_type: PreferenceType::TextInputGroup as i32,
+                title: "Widevine Device (WVD base64)".to_string(),
+                id: WIDEVINE_WVD_KEY.to_string(),
+                subtitle: "Optional base64-encoded Widevine L3 .wvd override (leave empty for bundled device)".to_string(),
+                ..Default::default()
+            },
+        ],
+    }) {
+        error!("Failed to register SoundCloud preferences: {err:?}");
+    }
+
     info!("Initialized SoundCloud extension");
 }
 

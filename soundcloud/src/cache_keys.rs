@@ -1,10 +1,29 @@
 const SEARCH_PREFIX: &str = "search:";
+const SEARCH_AUTH_PREFIX: &str = "search:auth:";
+const USER_PLAYLISTS_KEY: &str = "user_playlists";
+const LIKED_TRACKS_PREFIX: &str = "liked_tracks:";
 const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 
-pub fn search(query: &str) -> String {
-    format!("{SEARCH_PREFIX}{}", query.trim().to_lowercase())
+pub fn search(query: &str, authenticated: bool) -> String {
+    let prefix = if authenticated {
+        SEARCH_AUTH_PREFIX
+    } else {
+        SEARCH_PREFIX
+    };
+    format!("{prefix}{}", query.trim().to_lowercase())
+}
+
+pub fn user_playlists() -> String {
+    USER_PLAYLISTS_KEY.to_string()
+}
+
+pub fn liked_tracks(page_token: Option<&str>) -> String {
+    match page_token.filter(|t| !t.is_empty()) {
+        Some(token) => format!("{LIKED_TRACKS_PREFIX}{token}"),
+        None => format!("{LIKED_TRACKS_PREFIX}first"),
+    }
 }
 
 pub fn playlist_songs(id: &str) -> String {

@@ -7,6 +7,13 @@ use url::Url;
 pub const PACKAGE_PREFIX: &str = "app.moosync.soundcloud:";
 pub const API_BASE: &str = "https://api-v2.soundcloud.com";
 pub const SOUNDCLOUD_HOME: &str = "https://soundcloud.com";
+pub const SOUNDCLOUD_ORIGIN: &str = "https://soundcloud.com";
+pub const SOUNDCLOUD_LOGIN_URL: &str = "https://soundcloud.com/signin";
+pub const SOUNDCLOUD_REFRESH_URL: &str = "https://secure.soundcloud.com/oauth/token";
+pub const WIDEVINE_LICENSE_URL: &str =
+    "https://license.media-streaming.soundcloud.cloud/playback/widevine";
+pub const SC_APPLICATION_ID: &str = "46941";
+pub const LIKES_PLAYLIST_ID: &str = "likes";
 
 static ASSET_URL_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#).unwrap());
@@ -38,6 +45,7 @@ pub struct ScTranscodingFormat {
 pub struct ScTranscoding {
     pub url: String,
     pub preset: String,
+    pub quality: String,
     pub snipped: bool,
     pub format: ScTranscodingFormat,
 }
@@ -131,6 +139,29 @@ pub struct ScPaginatedResponse<T> {
 #[serde(default)]
 pub struct ScMediaUrlResponse {
     pub url: String,
+    #[serde(rename = "licenseAuthToken")]
+    pub license_auth_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ScLibraryItem {
+    #[serde(rename = "type")]
+    pub kind_type: String,
+    pub playlist: Option<ScPlaylist>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ScTrackLike {
+    pub track: Option<ScTrack>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ScTokenRefreshResponse {
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
 }
 
 pub fn parse_sc_id(raw: &str) -> Result<i64, String> {
@@ -168,12 +199,33 @@ pub fn is_blocked_track(track: &ScTrack) -> bool {
     track.policy.eq_ignore_ascii_case("BLOCK")
 }
 
-fn is_candidate_transcoding(transcoding: &ScTranscoding) -> bool {
+pub fn is_ctr_drm_transcoding(transcoding: &ScTranscoding) -> bool {
+    transcoding
+        .format
+        .protocol
+        .eq_ignore_ascii_case("ctr-encrypted-hls")
+}
+
+pub fn is_unencrypted_transcoding(transcoding: &ScTranscoding) -> bool {
     let protocol = transcoding.format.protocol.to_ascii_lowercase();
-    let mime_type = transcoding.format.mime_type.to_ascii_lowercase();
-    !protocol.contains("encrypted")
-        && mime_type != "audio/mpegurl"
-        && (protocol == "progressive" || protocol == "hls")
+    !protocol.contains("encrypted") && (protocol == "progressive" || protocol == "hls")
+}
+
+fn is_candidate_transcoding(transcoding: &ScTranscoding) -> bool {
+    is_unencrypted_transcoding(transcoding) || is_ctr_drm_transcoding(transcoding)
+}
+
+fn is_hq_transcoding(transcoding: &ScTranscoding) -> bool {
+    let quality = transcoding.quality.to_ascii_lowercase();
+    let preset = transcoding.preset.to_ascii_lowercase();
+    quality == "hq" || preset == "aac_256k"
+}
+
+fn is_abr_transcoding(transcoding: &ScTranscoding) -> bool {
+    transcoding
+        .format
+        .mime_type
+        .eq_ignore_ascii_case("audio/mpegurl")
 }
 
 pub fn is_snipped_track(track: &ScTrack) -> bool {
@@ -198,28 +250,65 @@ fn transcoding_rank(transcoding: &ScTranscoding) -> u8 {
     let protocol = transcoding.format.protocol.to_ascii_lowercase();
     let mime_type = transcoding.format.mime_type.to_ascii_lowercase();
     let preset = transcoding.preset.to_ascii_lowercase();
-    if protocol == "progressive" {
-        return 0;
+    let is_abr = is_abr_transcoding(transcoding);
+    let is_hq = is_hq_transcoding(transcoding);
+
+    if is_unencrypted_transcoding(transcoding) {
+        if is_abr {
+            return 10;
+        }
+        if is_hq {
+            return 0;
+        }
+        if protocol == "progressive" {
+            return 2;
+        }
+        if preset == "aac_160k" {
+            return 3;
+        }
+        if mime_type.starts_with("audio/mpeg") {
+            return 4;
+        }
+        if preset == "aac_96k" {
+            return 5;
+        }
+        return 6;
     }
-    if preset == "aac_160k" {
+
+    if is_abr {
+        return 11;
+    }
+    if is_hq {
         return 1;
     }
-    if mime_type.starts_with("audio/mpeg") {
-        return 2;
+    if preset == "aac_160k" {
+        return 7;
     }
     if preset == "aac_96k" {
-        return 3;
+        return 8;
     }
-    4
+    9
 }
 
-pub fn select_playable_transcoding(track: &ScTrack) -> Option<&ScTranscoding> {
-    track
+pub fn ranked_playable_transcodings(track: &ScTrack) -> Vec<&ScTranscoding> {
+    let mut candidates: Vec<&ScTranscoding> = track
         .media
         .transcodings
         .iter()
         .filter(|t| is_candidate_transcoding(t) && !t.snipped)
-        .min_by_key(|t| transcoding_rank(t))
+        .collect();
+    candidates.sort_by_key(|t| transcoding_rank(t));
+    candidates
+}
+
+pub fn select_playable_transcoding(track: &ScTrack) -> Option<&ScTranscoding> {
+    ranked_playable_transcodings(track).into_iter().next()
+}
+
+pub fn select_unencrypted_transcoding(track: &ScTrack) -> Option<&ScTranscoding> {
+    ranked_playable_transcodings(track)
+        .into_iter()
+        .find(|t| is_unencrypted_transcoding(t))
 }
 
 pub fn is_playable_in_search(track: &ScTrack) -> bool {

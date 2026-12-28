@@ -15,17 +15,34 @@ rust_extension(
         "*.sndcdn.com",
         "*.soundcloud.cloud",
     ],
+    compile_data = ["device/device.wvd"],
     display_name = "Soundcloud",
     edition = "2024",
     icon = "assets/icon.png",
     scopes = [
         PROVIDER_SCOPES.SEARCH,
         PROVIDER_SCOPES.PLAYBACK_DETAILS,
+        PROVIDER_SCOPES.PLAYLISTS,
         PROVIDER_SCOPES.PLAYLIST_SONGS,
         PROVIDER_SCOPES.ARTIST_SONGS,
         PROVIDER_SCOPES.ALBUM_SONGS,
+        PROVIDER_SCOPES.ACCOUNTS,
     ],
-    version = "2.2.0",
+    version = "2.3.0",
+    webview_keys = [
+        {
+            "storage": "cookie",
+            "origin": "https://soundcloud.com",
+            "key": "oauth_token",
+            "justification": "Authenticate with SoundCloud to access your library playlists and stream Go+ tracks",
+        },
+        {
+            "storage": "cookie",
+            "origin": "https://soundcloud.com",
+            "key": "oauth_refresh_token",
+            "justification": "Refresh expired SoundCloud sessions without requiring repeated sign-ins",
+        },
+    ],
     deps = all_crate_deps(),
 )
 
@@ -43,9 +60,51 @@ rust_test(
     deps = [":soundcloud_models"] + all_crate_deps(),
 )
 
+rust_library(
+    name = "soundcloud_auth",
+    srcs = ["src/auth.rs"],
+    edition = "2024",
+    deps = all_crate_deps(),
+)
+
+rust_test(
+    name = "auth_test",
+    srcs = ["tests/auth_test.rs"],
+    edition = "2024",
+    deps = [":soundcloud_auth"] + all_crate_deps(),
+)
+
+rust_library(
+    name = "soundcloud_drm",
+    srcs = ["src/drm.rs"],
+    compile_data = ["device/device.wvd"],
+    edition = "2024",
+    deps = all_crate_deps(),
+)
+
+rust_test(
+    name = "drm_test",
+    srcs = ["tests/drm_test.rs"],
+    edition = "2024",
+    deps = [":soundcloud_drm"] + all_crate_deps(),
+)
+
+test_suite(
+    name = "unit_tests",
+    tests = [
+        ":auth_test",
+        ":drm_test",
+        ":models_test",
+    ],
+)
+
 moounit_test(
     name = "test",
     srcs = ["test.py"],
+    data = glob(
+        [".env"],
+        allow_empty = True,
+    ),
     debug = True,
     extension = ":soundcloud",
 )

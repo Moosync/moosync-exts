@@ -1,20 +1,38 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use moosync_edk::{
     MoosyncError, MoosyncResult,
+    api::{self},
+    extensions_proto::struct_proto::google::protobuf::{Value as ProtoValue, value::Kind},
     http::{self, HttpRequest, HttpResponse},
+    types::{PreferenceData, SetSecureRequest},
     warn,
 };
 use serde::de::DeserializeOwned;
 
+use crate::auth::{
+    OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, build_auth_header, build_refresh_token_body,
+    extract_jwt_client_id,
+};
+use crate::drm::{
+    WidevineChallengeSession, build_widevine_license_url, extract_widevine_pssh_uri,
+    load_widevine_device, parse_pssh_from_uri, resolve_master_playlist_variant,
+};
 use crate::models::{
-    API_BASE, SOUNDCLOUD_HOME, ScMediaUrlResponse, ScPaginatedResponse, ScPlaylist, ScTrack,
-    ScUser, append_query_params, effective_duration_ms, extract_asset_urls, extract_client_id,
-    is_blocked_track, is_playable_in_search, is_snipped_track, select_playable_transcoding,
+    API_BASE, SC_APPLICATION_ID, SOUNDCLOUD_HOME, SOUNDCLOUD_ORIGIN, SOUNDCLOUD_REFRESH_URL,
+    ScLibraryItem, ScMediaUrlResponse, ScPaginatedResponse, ScPlaylist, ScTokenRefreshResponse,
+    ScTrack, ScTrackLike, ScTranscoding, ScUser, WIDEVINE_LICENSE_URL, append_query_params,
+    effective_duration_ms, extract_asset_urls, extract_client_id, is_blocked_track,
+    is_ctr_drm_transcoding, is_playable_in_search, is_snipped_track, ranked_playable_transcodings,
+    select_unencrypted_transcoding,
 };
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+pub fn webview_user_agent() -> &'static str {
+    USER_AGENT
+}
 
 pub struct SearchResults {
     pub tracks: Vec<ScTrack>,
@@ -23,20 +41,65 @@ pub struct SearchResults {
     pub playlists: Vec<ScPlaylist>,
 }
 
+pub struct ResolvedPlayback {
+    pub url: String,
+    pub duration_ms: u64,
+    pub decryption_key: Option<String>,
+}
+
 pub struct SoundcloudClient {
     client_id: Mutex<Option<String>>,
+    oauth_token: Mutex<Option<String>>,
+    refresh_token: Mutex<Option<String>>,
+    widevine_wvd_b64: Mutex<Option<String>>,
+    cached_user_id: Mutex<Option<i64>>,
 }
 
 impl SoundcloudClient {
-    pub fn new() -> Self {
+    pub fn new(
+        oauth_token: Option<String>,
+        refresh_token: Option<String>,
+        widevine_wvd_b64: Option<String>,
+    ) -> Self {
         Self {
             client_id: Mutex::new(None),
+            oauth_token: Mutex::new(clean_opt(oauth_token)),
+            refresh_token: Mutex::new(clean_opt(refresh_token)),
+            widevine_wvd_b64: Mutex::new(clean_opt(widevine_wvd_b64)),
+            cached_user_id: Mutex::new(None),
         }
     }
 
-    fn build_headers(&self) -> HashMap<String, String> {
-        let mut headers = HashMap::new();
-        headers.insert("User-Agent".to_string(), USER_AGENT.to_string());
+    pub fn set_tokens(&self, oauth_token: Option<String>, refresh_token: Option<String>) {
+        *self.oauth_token.lock().unwrap() = clean_opt(oauth_token);
+        *self.refresh_token.lock().unwrap() = clean_opt(refresh_token);
+        *self.cached_user_id.lock().unwrap() = None;
+    }
+
+    pub fn set_widevine_wvd(&self, wvd_b64: Option<String>) {
+        *self.widevine_wvd_b64.lock().unwrap() = clean_opt(wvd_b64);
+    }
+
+    pub fn has_auth(&self) -> bool {
+        self.oauth_token.lock().unwrap().is_some()
+    }
+
+    pub fn current_tokens(&self) -> (Option<String>, Option<String>) {
+        (
+            self.oauth_token.lock().unwrap().clone(),
+            self.refresh_token.lock().unwrap().clone(),
+        )
+    }
+
+    fn build_public_headers(&self) -> HashMap<String, String> {
+        HashMap::from([("User-Agent".to_string(), USER_AGENT.to_string())])
+    }
+
+    fn build_api_headers(&self) -> HashMap<String, String> {
+        let mut headers = self.build_public_headers();
+        if let Some(ref token) = *self.oauth_token.lock().unwrap() {
+            headers.insert("Authorization".to_string(), build_auth_header(token));
+        }
         headers
     }
 
@@ -49,7 +112,7 @@ impl SoundcloudClient {
             return Ok(cached.clone());
         }
 
-        let headers = HashMap::from([("User-Agent".to_string(), USER_AGENT.to_string())]);
+        let headers = self.build_public_headers();
         let home_resp = http::get(SOUNDCLOUD_HOME, Some(&headers))?;
         if !home_resp.is_success() {
             return Err(MoosyncError::String(format!(
@@ -87,8 +150,60 @@ impl SoundcloudClient {
     }
 
     fn api_get_raw(&self, url: &str) -> MoosyncResult<HttpResponse> {
-        let headers = self.build_headers();
+        let headers = self.build_api_headers();
         http::get(url, Some(&headers))
+    }
+
+    fn try_refresh_session(&self) -> bool {
+        let (oauth_token, refresh_token) = self.current_tokens();
+        let (Some(current_oauth), Some(current_refresh)) = (oauth_token, refresh_token) else {
+            return false;
+        };
+
+        let Some(client_id) =
+            extract_jwt_client_id(&current_oauth).or_else(|| self.get_client_id().ok())
+        else {
+            warn!("SoundCloud token refresh skipped: unable to determine client_id");
+            return false;
+        };
+
+        let body = build_refresh_token_body(&client_id, &current_refresh);
+        let req = HttpRequest::post(SOUNDCLOUD_REFRESH_URL)
+            .header("User-Agent", USER_AGENT)
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .header("Accept", "application/json")
+            .body(body.into_bytes());
+
+        let resp = match http::request(&req) {
+            Ok(r) if r.is_success() => r,
+            Ok(r) => {
+                warn!("SoundCloud token refresh returned HTTP {}", r.status_code);
+                return false;
+            }
+            Err(err) => {
+                warn!("SoundCloud token refresh request failed: {err:?}");
+                return false;
+            }
+        };
+
+        let parsed = match serde_json::from_slice::<ScTokenRefreshResponse>(&resp.body) {
+            Ok(data) => data,
+            Err(err) => {
+                warn!("Failed to parse SoundCloud token refresh response: {err}");
+                return false;
+            }
+        };
+
+        let Some(refreshed_oauth) = clean_opt(parsed.access_token) else {
+            warn!("SoundCloud token refresh response did not contain a new access_token");
+            return false;
+        };
+        let persisted_refresh = clean_opt(parsed.refresh_token).unwrap_or(current_refresh);
+
+        persist_secure_string(OAUTH_TOKEN_KEY, Some(&refreshed_oauth));
+        persist_secure_string(OAUTH_REFRESH_TOKEN_KEY, Some(&persisted_refresh));
+        self.set_tokens(Some(refreshed_oauth), Some(persisted_refresh));
+        true
     }
 
     fn api_get_with_retry<T: DeserializeOwned>(
@@ -100,7 +215,18 @@ impl SoundcloudClient {
         let url = build_api_url(base_url, params, &client_id)?;
         let mut resp = self.api_get_raw(&url)?;
 
-        if resp.status_code == 401 || resp.status_code == 403 {
+        if resp.status_code == 401 {
+            if self.has_auth() && self.try_refresh_session() {
+                let retry_id = self.get_client_id()?;
+                let retry_url = build_api_url(base_url, params, &retry_id)?;
+                resp = self.api_get_raw(&retry_url)?;
+            } else {
+                self.clear_client_id();
+                let refreshed_id = self.get_client_id()?;
+                let retry_url = build_api_url(base_url, params, &refreshed_id)?;
+                resp = self.api_get_raw(&retry_url)?;
+            }
+        } else if resp.status_code == 403 {
             self.clear_client_id();
             let refreshed_id = self.get_client_id()?;
             let retry_url = build_api_url(base_url, params, &refreshed_id)?;
@@ -121,6 +247,102 @@ impl SoundcloudClient {
         })
     }
 
+    pub fn get_me(&self) -> MoosyncResult<ScUser> {
+        if !self.has_auth() {
+            return Err(MoosyncError::String("Not logged in".to_string()));
+        }
+        let user: ScUser = self.api_get_with_retry(&format!("{API_BASE}/me"), &[])?;
+        if user.id > 0 {
+            *self.cached_user_id.lock().unwrap() = Some(user.id);
+        }
+        Ok(user)
+    }
+
+    fn require_user_id(&self) -> MoosyncResult<i64> {
+        if let Some(id) = *self.cached_user_id.lock().unwrap() {
+            return Ok(id);
+        }
+        let me = self.get_me()?;
+        if me.id <= 0 {
+            return Err(MoosyncError::String(
+                "SoundCloud account response missing user id".to_string(),
+            ));
+        }
+        Ok(me.id)
+    }
+
+    pub fn get_user_playlists(&self) -> MoosyncResult<Vec<ScPlaylist>> {
+        if !self.has_auth() {
+            return Err(MoosyncError::String("Not logged in".to_string()));
+        }
+
+        let mut playlists = Vec::new();
+        let mut seen = HashSet::new();
+
+        if let Ok(page) = self.api_get_with_retry::<ScPaginatedResponse<ScLibraryItem>>(
+            &format!("{API_BASE}/me/library/all"),
+            &[("limit", "50")],
+        ) {
+            for item in page.collection {
+                if let Some(playlist) = item.playlist
+                    && playlist.id > 0
+                    && seen.insert(playlist.id)
+                {
+                    playlists.push(playlist);
+                }
+            }
+        }
+
+        if !playlists.is_empty() {
+            return Ok(playlists);
+        }
+
+        let user_id = self.require_user_id()?;
+        let page: ScPaginatedResponse<ScPlaylist> = self.api_get_with_retry(
+            &format!("{API_BASE}/users/{user_id}/playlists_without_albums"),
+            &[("limit", "50")],
+        )?;
+        for playlist in page.collection {
+            if playlist.id > 0 && seen.insert(playlist.id) {
+                playlists.push(playlist);
+            }
+        }
+        Ok(playlists)
+    }
+
+    pub fn get_liked_tracks(
+        &self,
+        page_token: Option<&str>,
+    ) -> MoosyncResult<(Vec<ScTrack>, Option<String>)> {
+        if !self.has_auth() {
+            return Err(MoosyncError::String("Not logged in".to_string()));
+        }
+
+        let page: ScPaginatedResponse<ScTrackLike> =
+            if let Some(next_href) = page_token.filter(|t| !t.is_empty()) {
+                if !next_href.starts_with(&format!("{API_BASE}/")) {
+                    return Err(MoosyncError::String(
+                        "Invalid SoundCloud pagination URL".to_string(),
+                    ));
+                }
+                self.api_get_with_retry(next_href, &[])?
+            } else {
+                let user_id = self.require_user_id()?;
+                self.api_get_with_retry(
+                    &format!("{API_BASE}/users/{user_id}/track_likes"),
+                    &[("limit", "50")],
+                )?
+            };
+
+        let tracks = page
+            .collection
+            .into_iter()
+            .filter_map(|like| like.track)
+            .filter(|track| !is_blocked_track(track))
+            .collect();
+        Ok((tracks, page.next_href.filter(|h| !h.is_empty())))
+    }
+
     pub fn search(&self, query: &str) -> MoosyncResult<SearchResults> {
         let mut client_id = self.get_client_id()?;
         let mut responses = self.exec_search_batch(query, &client_id)?;
@@ -129,9 +351,16 @@ impl SoundcloudClient {
             .iter()
             .all(|r| r.status_code == 401 || r.status_code == 403);
         if all_auth_failed {
-            self.clear_client_id();
-            client_id = self.get_client_id()?;
-            responses = self.exec_search_batch(query, &client_id)?;
+            if responses.iter().all(|r| r.status_code == 401)
+                && self.has_auth()
+                && self.try_refresh_session()
+            {
+                responses = self.exec_search_batch(query, &client_id)?;
+            } else {
+                self.clear_client_id();
+                client_id = self.get_client_id()?;
+                responses = self.exec_search_batch(query, &client_id)?;
+            }
         }
 
         if responses.iter().all(|r| !r.is_success()) {
@@ -166,7 +395,7 @@ impl SoundcloudClient {
     }
 
     fn exec_search_batch(&self, query: &str, client_id: &str) -> MoosyncResult<Vec<HttpResponse>> {
-        let headers = self.build_headers();
+        let headers = self.build_api_headers();
         let endpoints = [
             ("/search/tracks", "50"),
             ("/search/users", "25"),
@@ -200,7 +429,121 @@ impl SoundcloudClient {
             .ok_or_else(|| MoosyncError::String(format!("SoundCloud track {track_id} not found")))
     }
 
-    pub fn resolve_playback(&self, track_id: i64) -> MoosyncResult<(String, u64)> {
+    fn resolve_media_url(
+        &self,
+        track: &ScTrack,
+        transcoding: &ScTranscoding,
+    ) -> MoosyncResult<ScMediaUrlResponse> {
+        let mut params = Vec::new();
+        if let Some(ref auth) = track.track_authorization
+            && !auth.is_empty()
+        {
+            params.push(("track_authorization", auth.as_str()));
+        }
+        let media_resp: ScMediaUrlResponse = self.api_get_with_retry(&transcoding.url, &params)?;
+        if media_resp.url.is_empty() {
+            return Err(MoosyncError::String(format!(
+                "SoundCloud returned empty stream URL for track {}",
+                track.id
+            )));
+        }
+        Ok(media_resp)
+    }
+
+    fn fetch_manifest_text(&self, url: &str) -> MoosyncResult<String> {
+        let mut headers = self.build_public_headers();
+        headers.insert(
+            "X-SC-Application-Id".to_string(),
+            SC_APPLICATION_ID.to_string(),
+        );
+        let resp = http::get(url, Some(&headers))?;
+        if !resp.is_success() {
+            return Err(MoosyncError::String(format!(
+                "Failed to fetch SoundCloud HLS manifest: HTTP {}",
+                resp.status_code
+            )));
+        }
+        resp.text()
+            .map_err(|err| MoosyncError::String(format!("Invalid UTF-8 HLS manifest: {err}")))
+    }
+
+    fn fetch_widevine_license(
+        &self,
+        license_auth_token: &str,
+        challenge: Vec<u8>,
+    ) -> MoosyncResult<Vec<u8>> {
+        let license_url = build_widevine_license_url(WIDEVINE_LICENSE_URL, license_auth_token)
+            .map_err(MoosyncError::String)?;
+        let req = HttpRequest::post(license_url)
+            .header("User-Agent", USER_AGENT)
+            .header("Content-Type", "application/octet-stream")
+            .header("X-SC-Application-Id", SC_APPLICATION_ID)
+            .header("Origin", SOUNDCLOUD_ORIGIN)
+            .header("Referer", format!("{SOUNDCLOUD_ORIGIN}/"))
+            .body(challenge);
+        let resp = http::request(&req)?;
+        if !resp.is_success() {
+            return Err(MoosyncError::String(format!(
+                "SoundCloud Widevine license request failed: HTTP {}",
+                resp.status_code
+            )));
+        }
+        Ok(resp.body)
+    }
+
+    fn resolve_ctr_drm_playback(
+        &self,
+        track: &ScTrack,
+        transcoding: &ScTranscoding,
+    ) -> MoosyncResult<ResolvedPlayback> {
+        let media_resp = self.resolve_media_url(track, transcoding)?;
+        let license_auth_token = media_resp
+            .license_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                MoosyncError::String(format!(
+                    "SoundCloud DRM track {} missing licenseAuthToken",
+                    track.id
+                ))
+            })?;
+
+        let mut stream_url = media_resp.url;
+        let mut manifest_text = self.fetch_manifest_text(&stream_url)?;
+        if let Some(variant_url) = resolve_master_playlist_variant(&stream_url, &manifest_text) {
+            manifest_text = self.fetch_manifest_text(&variant_url)?;
+            stream_url = variant_url;
+        }
+
+        let pssh_uri = extract_widevine_pssh_uri(&manifest_text).ok_or_else(|| {
+            MoosyncError::String(format!(
+                "SoundCloud DRM manifest for track {} missing Widevine PSSH key",
+                track.id
+            ))
+        })?;
+        let pssh = parse_pssh_from_uri(&pssh_uri).map_err(MoosyncError::String)?;
+
+        let override_wvd = self.widevine_wvd_b64.lock().unwrap().clone();
+        let device =
+            load_widevine_device(override_wvd.as_deref()).map_err(MoosyncError::String)?;
+        let (challenge, session) =
+            WidevineChallengeSession::begin_license_request(device, pssh)
+                .map_err(MoosyncError::String)?;
+
+        let license_bytes = self.fetch_widevine_license(license_auth_token, challenge)?;
+        let key_hex = session
+            .extract_content_key_hex(&license_bytes)
+            .map_err(MoosyncError::String)?;
+
+        Ok(ResolvedPlayback {
+            url: stream_url,
+            duration_ms: effective_duration_ms(track, false),
+            decryption_key: Some(key_hex),
+        })
+    }
+
+    pub fn resolve_playback(&self, track_id: i64) -> MoosyncResult<ResolvedPlayback> {
         let track = self.get_track(track_id)?;
         if is_blocked_track(&track) {
             return Err(MoosyncError::String(format!(
@@ -212,26 +555,39 @@ impl SoundcloudClient {
                 "SoundCloud Go+ preview track (SNIP) {track_id} cannot be streamed in full"
             )));
         }
-        let transcoding = select_playable_transcoding(&track).ok_or_else(|| {
+        let candidates = ranked_playable_transcodings(&track);
+        let best = candidates.first().copied().ok_or_else(|| {
             MoosyncError::String(format!(
-                "SoundCloud track {track_id} has no unencrypted playable stream"
+                "SoundCloud track {track_id} has no playable stream"
             ))
         })?;
 
-        let mut params = Vec::new();
-        if let Some(ref auth) = track.track_authorization
-            && !auth.is_empty()
-        {
-            params.push(("track_authorization", auth.as_str()));
+        if !is_ctr_drm_transcoding(best) {
+            let media_resp = self.resolve_media_url(&track, best)?;
+            return Ok(ResolvedPlayback {
+                url: media_resp.url,
+                duration_ms: effective_duration_ms(&track, false),
+                decryption_key: None,
+            });
         }
 
-        let media_resp: ScMediaUrlResponse = self.api_get_with_retry(&transcoding.url, &params)?;
-        if media_resp.url.is_empty() {
-            return Err(MoosyncError::String(format!(
-                "SoundCloud returned empty stream URL for track {track_id}"
-            )));
+        match self.resolve_ctr_drm_playback(&track, best) {
+            Ok(resolved) => Ok(resolved),
+            Err(drm_err) => {
+                if let Some(fallback) = select_unencrypted_transcoding(&track) {
+                    warn!(
+                        "SoundCloud DRM resolution failed for track {track_id} ({drm_err:?}); falling back to unencrypted stream"
+                    );
+                    let media_resp = self.resolve_media_url(&track, fallback)?;
+                    return Ok(ResolvedPlayback {
+                        url: media_resp.url,
+                        duration_ms: effective_duration_ms(&track, false),
+                        decryption_key: None,
+                    });
+                }
+                Err(drm_err)
+            }
         }
-        Ok((media_resp.url, effective_duration_ms(&track, false)))
     }
 
     pub fn get_playlist_tracks(&self, playlist_id: i64) -> MoosyncResult<Vec<ScTrack>> {
@@ -253,7 +609,7 @@ impl SoundcloudClient {
 
         if !missing_ids.is_empty() {
             let client_id = self.get_client_id()?;
-            let headers = self.build_headers();
+            let headers = self.build_api_headers();
             let mut requests = Vec::new();
             for chunk in missing_ids.chunks(50) {
                 let ids_param = chunk
@@ -332,6 +688,27 @@ impl SoundcloudClient {
             .filter(|track| !is_blocked_track(track))
             .collect();
         Ok((tracks, page.next_href.filter(|h| !h.is_empty())))
+    }
+}
+
+fn clean_opt(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn persist_secure_string(key: &str, value: Option<&str>) {
+    let proto_value = value.map(|v| ProtoValue {
+        kind: Some(Kind::StringValue(v.to_string())),
+    });
+    if let Err(err) = api::set_secure(SetSecureRequest {
+        data: Some(PreferenceData {
+            key: key.to_string(),
+            value: proto_value,
+            ..Default::default()
+        }),
+    }) {
+        warn!("Failed to persist secure SoundCloud key '{key}': {err:?}");
     }
 }
 

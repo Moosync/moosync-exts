@@ -1,18 +1,197 @@
 # pylint: disable=no-member,unused-import
+import os
+import sys
+import time
 import pytest
 import core.types.protos.extensions_pb2 as pb
+import core.types.protos.preferences_pb2 as pref_pb
 from core.types.protos.songs_pb2 import Album, Artist, InnerSong, SearchResult, Song
+from google.protobuf.struct_pb2 import Value
 from moounit import Moounit
+
+
+def load_env() -> dict[str, str]:
+    env_vars: dict[str, str] = {}
+    candidates = [
+        os.path.join(os.path.dirname(__file__), ".env"),
+        os.path.join(
+            os.environ.get("BUILD_WORKSPACE_DIRECTORY", ""), "soundcloud", ".env"
+        ),
+        ".env",
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            with open(candidate, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        k, v = line.split("=", 1)
+                        env_vars[k.strip()] = v.strip().strip("'\"")
+            break
+    return env_vars
+
+
+_ENV = load_env()
+IS_RECORD_MODE = "--record" in sys.argv
+DUMMY_OAUTH_TOKEN = "dummy_soundcloud_oauth_token"
+DUMMY_REFRESH_TOKEN = "dummy_soundcloud_refresh_token"
+
+if IS_RECORD_MODE:
+    OAUTH_TOKEN = _ENV.get(
+        "SOUNDCLOUD_OAUTH_TOKEN",
+        os.environ.get("SOUNDCLOUD_OAUTH_TOKEN", ""),
+    )
+    REFRESH_TOKEN = _ENV.get(
+        "SOUNDCLOUD_REFRESH_TOKEN",
+        os.environ.get("SOUNDCLOUD_REFRESH_TOKEN", ""),
+    )
+else:
+    OAUTH_TOKEN = DUMMY_OAUTH_TOKEN
+    REFRESH_TOKEN = DUMMY_REFRESH_TOKEN
+
+
+def _register_common_mocks(moounit: Moounit) -> None:
+    moounit.replay_ignore(
+        request=pb.BatchHttpRequest(),
+        ignore_fields=[
+            "requests.headers",
+            "requests.body",
+            "headers.user-agent",
+            "headers.User-Agent",
+            "headers.authorization",
+            "headers.Authorization",
+            "headers.cookie",
+            "headers.Cookie",
+            "headers.x-sc-application-id",
+            "headers.X-SC-Application-Id",
+        ],
+    )
+    moounit.replay_ignore(
+        request=pb.MainCommand(),
+        ignore_fields=[
+            "set_secure.data.value.string_value",
+            "set_cache.data",
+        ],
+    )
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(),
+        ignore_fields=["data"],
+    )
+    moounit.expect_command(
+        pb.MainCommand(register_oauth=pb.RegisterOauthRequest(url="soundcloud")),
+        pb.MainCommandResponse(register_oauth=pb.RegisterOauthResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        pb.MainCommand(
+            register_user_preference=pb.RegisterUserPreferenceRequest(
+                prefs=[
+                    pref_pb.PreferenceItem(
+                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="OAuth Token",
+                        id="oauth_token",
+                        subtitle="SoundCloud oauth_token cookie for Go+ and library access",
+                    ),
+                    pref_pb.PreferenceItem(
+                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
+                        title="Widevine Device (WVD base64)",
+                        id="widevine_wvd",
+                        subtitle=(
+                            "Optional base64-encoded Widevine L3 .wvd override"
+                            " (leave empty for bundled device)"
+                        ),
+                    ),
+                ]
+            )
+        ),
+        pb.MainCommandResponse(
+            register_user_preference=pb.RegisterUserPreferenceResponse()
+        ),
+        times=-1,
+    )
+
+
+def _mock_empty_secure(moounit: Moounit, key: str) -> None:
+    moounit.expect_command(
+        pb.MainCommand(get_secure=pb.GetSecureRequest(data=pb.PreferenceData(key=key))),
+        pb.MainCommandResponse(
+            get_secure=pb.GetSecureResponse(data=pb.PreferenceData())
+        ),
+    )
 
 
 @pytest.fixture
 def entry(moounit: Moounit):
-    moounit.replay_ignore(
-        request=pb.BatchHttpRequest(),
-        ignore_fields=[
-            "headers.user-agent",
-            "headers.User-Agent",
-        ],
+    _register_common_mocks(moounit)
+    _mock_empty_secure(moounit, "oauth_token")
+    _mock_empty_secure(moounit, "oauth_refresh_token")
+    _mock_empty_secure(moounit, "widevine_wvd")
+    moounit.expect_command(
+        pb.MainCommand(
+            set_account=pb.SetAccountRequest(
+                account=pb.ExtensionAccountDetail(
+                    id="soundcloud",
+                    package_name="app.moosync.soundcloud",
+                    name="SoundCloud",
+                    bg_color="#FF5500",
+                    logged_in=False,
+                    icon="",
+                )
+            )
+        ),
+        pb.MainCommandResponse(set_account=pb.SetAccountResponse(success=True)),
+    )
+    moounit.call_entry()
+    return moounit
+
+
+@pytest.fixture
+def authed_entry(moounit: Moounit):
+    _register_common_mocks(moounit)
+    moounit.expect_command(
+        pb.MainCommand(
+            get_secure=pb.GetSecureRequest(data=pb.PreferenceData(key="oauth_token"))
+        ),
+        pb.MainCommandResponse(
+            get_secure=pb.GetSecureResponse(
+                data=pb.PreferenceData(
+                    key="oauth_token",
+                    value=Value(string_value=OAUTH_TOKEN),
+                )
+            )
+        ),
+    )
+    moounit.expect_command(
+        pb.MainCommand(
+            get_secure=pb.GetSecureRequest(
+                data=pb.PreferenceData(key="oauth_refresh_token")
+            )
+        ),
+        pb.MainCommandResponse(
+            get_secure=pb.GetSecureResponse(
+                data=pb.PreferenceData(
+                    key="oauth_refresh_token",
+                    value=Value(string_value=REFRESH_TOKEN),
+                )
+            )
+        ),
+    )
+    _mock_empty_secure(moounit, "widevine_wvd")
+    moounit.expect_command(
+        pb.MainCommand(
+            set_account=pb.SetAccountRequest(
+                account=pb.ExtensionAccountDetail(
+                    id="soundcloud",
+                    package_name="app.moosync.soundcloud",
+                    name="SoundCloud",
+                    bg_color="#FF5500",
+                    logged_in=True,
+                    icon="",
+                    username="SoundCloud User",
+                )
+            )
+        ),
+        pb.MainCommandResponse(set_account=pb.SetAccountResponse(success=True)),
     )
     moounit.call_entry()
     return moounit
@@ -25,12 +204,174 @@ def test_get_provider_scopes(entry: Moounit):
         [
             pb.ExtensionProviderScope.SEARCH,
             pb.ExtensionProviderScope.PLAYBACK_DETAILS,
+            pb.ExtensionProviderScope.PLAYLISTS,
             pb.ExtensionProviderScope.PLAYLIST_SONGS,
             pb.ExtensionProviderScope.ARTIST_SONGS,
             pb.ExtensionProviderScope.ALBUM_SONGS,
+            pb.ExtensionProviderScope.ACCOUNTS,
         ]
     )
     assert scopes == expected
+
+
+def test_manifest_webview_permissions(entry: Moounit):
+    webview_keys = list(entry.manifest.permissions.webview_keys)
+    assert len(webview_keys) == 2
+    by_key = {perm.key: perm for perm in webview_keys}
+    assert set(by_key.keys()) == {"oauth_token", "oauth_refresh_token"}
+    for perm in webview_keys:
+        assert perm.storage == pb.WebviewStorageKind.WEBVIEW_STORAGE_COOKIE
+        assert perm.origin == "https://soundcloud.com"
+        assert perm.justification
+
+
+def test_login_and_logout_flow(entry: Moounit):
+    pre_account = entry.accounts.get("soundcloud")
+    assert pre_account is not None
+    assert pre_account.logged_in is False
+
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            perform_account_login=pb.PerformAccountLoginRequest(login_status=True)
+        )
+    )
+    assert ret.HasField("perform_account_login")
+    assert ret.perform_account_login.url == "https://soundcloud.com/signin"
+    assert ret.perform_account_login.HasField("webview")
+    webview = ret.perform_account_login.webview
+    assert webview.auto_complete_on_keys is True
+    assert list(webview.keys) == [
+        pb.WebviewKeySelector(
+            storage=pb.WebviewStorageKind.WEBVIEW_STORAGE_COOKIE,
+            origin="https://soundcloud.com",
+            key="oauth_token",
+        ),
+        pb.WebviewKeySelector(
+            storage=pb.WebviewStorageKind.WEBVIEW_STORAGE_COOKIE,
+            origin="https://soundcloud.com",
+            key="oauth_refresh_token",
+        ),
+    ]
+
+    token = OAUTH_TOKEN or DUMMY_OAUTH_TOKEN
+    refresh = REFRESH_TOKEN or DUMMY_REFRESH_TOKEN
+    entry.expect_command(
+        pb.MainCommand(
+            set_secure=pb.SetSecureRequest(
+                data=pb.PreferenceData(
+                    key="oauth_token",
+                    value=Value(string_value=token),
+                )
+            )
+        ),
+        pb.MainCommandResponse(set_secure=pb.SetSecureResponse()),
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_secure=pb.SetSecureRequest(
+                data=pb.PreferenceData(
+                    key="oauth_refresh_token",
+                    value=Value(string_value=refresh),
+                )
+            )
+        ),
+        pb.MainCommandResponse(set_secure=pb.SetSecureResponse()),
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_account=pb.SetAccountRequest(
+                account=pb.ExtensionAccountDetail(
+                    id="soundcloud",
+                    package_name="app.moosync.soundcloud",
+                    name="SoundCloud",
+                    bg_color="#FF5500",
+                    logged_in=True,
+                    icon="",
+                    username="SoundCloud User",
+                )
+            )
+        ),
+        pb.MainCommandResponse(set_account=pb.SetAccountResponse(success=True)),
+    )
+
+    cb_ret = entry.send_command(
+        pb.ExtensionCommand(
+            oauth_callback=pb.OauthCallbackRequest(
+                callback_uri="https://soundcloud.com/discover",
+                captured_keys=[
+                    pb.CapturedWebviewKey(
+                        storage=pb.WebviewStorageKind.WEBVIEW_STORAGE_COOKIE,
+                        origin="https://soundcloud.com",
+                        key="oauth_token",
+                        value=token,
+                    ),
+                    pb.CapturedWebviewKey(
+                        storage=pb.WebviewStorageKind.WEBVIEW_STORAGE_COOKIE,
+                        origin="https://soundcloud.com",
+                        key="oauth_refresh_token",
+                        value=refresh,
+                    ),
+                ],
+            )
+        )
+    )
+    assert cb_ret.HasField("oauth_callback")
+    account = entry.accounts.get("soundcloud")
+    assert account is not None
+    assert account.logged_in is True
+    assert account.username == "SoundCloud User"
+
+    entry.expect_command(
+        pb.MainCommand(
+            set_secure=pb.SetSecureRequest(data=pb.PreferenceData(key="oauth_token"))
+        ),
+        pb.MainCommandResponse(set_secure=pb.SetSecureResponse()),
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_secure=pb.SetSecureRequest(
+                data=pb.PreferenceData(key="oauth_refresh_token")
+            )
+        ),
+        pb.MainCommandResponse(set_secure=pb.SetSecureResponse()),
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_account=pb.SetAccountRequest(
+                account=pb.ExtensionAccountDetail(
+                    id="soundcloud",
+                    package_name="app.moosync.soundcloud",
+                    name="SoundCloud",
+                    bg_color="#FF5500",
+                    logged_in=False,
+                    icon="",
+                )
+            )
+        ),
+        pb.MainCommandResponse(set_account=pb.SetAccountResponse(success=True)),
+    )
+
+    logout_ret = entry.send_command(
+        pb.ExtensionCommand(
+            perform_account_login=pb.PerformAccountLoginRequest(login_status=False)
+        )
+    )
+    assert logout_ret.HasField("perform_account_login")
+    assert logout_ret.perform_account_login.url == ""
+    assert not logout_ret.perform_account_login.HasField("webview")
+    logged_out = entry.accounts.get("soundcloud")
+    assert logged_out is not None
+    assert logged_out.logged_in is False
+
+
+def test_playlists_requires_login(entry: Moounit):
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            pb.ExtensionCommand(
+                requested_playlists=pb.RequestedPlaylistsRequest(refresh=False)
+            )
+        )
+    assert "Not logged in" in str(exc_info.value)
 
 
 def test_search(entry: Moounit):
@@ -181,3 +522,45 @@ def test_search_cache_hit(entry: Moounit):
     assert ret.HasField("requested_search_result")
     assert len(ret.requested_search_result.songs) == 1
     assert ret.requested_search_result.songs[0].song.title == "Cached SoundCloud Track"
+
+
+@pytest.mark.skipif(
+    not (IS_RECORD_MODE and OAUTH_TOKEN),
+    reason="Requires SOUNDCLOUD_OAUTH_TOKEN in soundcloud/.env during --record",
+)
+def test_go_plus_playlists_and_playback(authed_entry: Moounit):
+    playlists_ret = authed_entry.send_command(
+        pb.ExtensionCommand(
+            requested_playlists=pb.RequestedPlaylistsRequest(refresh=True)
+        )
+    )
+    playlists = playlists_ret.requested_playlists.playlists
+    assert len(playlists) >= 1
+    assert playlists[0].playlist_id == "app.moosync.soundcloud:likes"
+
+    likes_ret = authed_entry.send_command(
+        pb.ExtensionCommand(
+            requested_playlist_songs=pb.RequestedPlaylistSongsRequest(
+                id="app.moosync.soundcloud:likes",
+                refresh=True,
+            )
+        )
+    )
+    assert likes_ret.HasField("requested_playlist_songs")
+
+    go_plus_track_id = _ENV.get("SOUNDCLOUD_GO_PLUS_TRACK_ID", "2428757886")
+    pb_ret = authed_entry.send_command(
+        pb.ExtensionCommand(
+            playback_details_requested=pb.PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(id=f"app.moosync.soundcloud:{go_plus_track_id}")
+                )
+            )
+        )
+    )
+    assert pb_ret.HasField("playback_details_requested")
+    details = pb_ret.playback_details_requested
+    assert details.url.startswith("https://")
+    assert details.duration.seconds > 30
+    if "/cenc/" in details.url:
+        assert len(details.decryption_key) == 32
