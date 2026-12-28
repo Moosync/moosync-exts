@@ -4,16 +4,13 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use moosync_edk::{
-    api::{
-        DatabaseEvents, Extension, PlayerEvents, PlayerProvider, get_network_status, register_oauth,
-    },
+    api::{is_online, register_oauth},
     error,
     handler::register_extension,
-    info,
-    types::{GetNetworkStatusRequest, RegisterOauthRequest},
+    impl_default_traits, info,
+    types::RegisterOauthRequest,
     warn,
 };
-use reqwest::Client;
 
 mod accounts;
 mod cache_keys;
@@ -25,7 +22,9 @@ mod lyrics;
 mod lyrics_parser;
 mod mapper;
 mod matching;
+mod metadata;
 mod pagination;
+mod playback;
 mod provider;
 mod recommendations;
 mod url_parser;
@@ -33,35 +32,28 @@ mod url_parser;
 use config::{BANDCAMP_OAUTH_ROUTE, load_identity_cookie, register_prefs};
 use fan_api::{FanIdentity, verify_identity};
 
+#[derive(Default)]
+pub(crate) struct BandcampState {
+    pub(crate) cookie: Option<String>,
+    pub(crate) identity: Option<FanIdentity>,
+    pub(crate) wishlist_ids: HashSet<u64>,
+    pub(crate) attempted_covers: HashSet<String>,
+}
+
 pub(crate) struct BandcampExtension {
-    pub(crate) client: Client,
-    pub(crate) cookie: Mutex<Option<String>>,
-    pub(crate) identity: Mutex<Option<FanIdentity>>,
-    pub(crate) wishlist_ids: Mutex<HashSet<u64>>,
-    pub(crate) attempted_covers: Mutex<HashSet<String>>,
+    pub(crate) state: Mutex<BandcampState>,
     pub(crate) offline_with_cookie: bool,
 }
 
 impl BandcampExtension {
-    pub(crate) fn is_online() -> bool {
-        match get_network_status(GetNetworkStatusRequest {}) {
-            Ok(resp) => resp.is_online,
-            Err(err) => {
-                error!("Failed to query network status: {err:?}");
-                true
-            }
-        }
-    }
-
     pub(crate) fn new() -> Self {
-        let client = Client::new();
         let saved_cookie = load_identity_cookie();
-        let online = Self::is_online();
+        let online = is_online();
         let offline_with_cookie = saved_cookie.is_some() && !online;
         let verified_fan = if online {
             saved_cookie
                 .as_deref()
-                .and_then(|cookie| match verify_identity(&client, cookie) {
+                .and_then(|cookie| match verify_identity(cookie) {
                     Ok(fan) => Some(fan),
                     Err(err) => {
                         warn!("Stored Bandcamp identity cookie failed verification: {err}");
@@ -73,20 +65,18 @@ impl BandcampExtension {
         };
         let keep_cookie = verified_fan.is_some() || offline_with_cookie;
         Self {
-            client,
-            cookie: Mutex::new(if keep_cookie { saved_cookie } else { None }),
-            identity: Mutex::new(verified_fan),
-            wishlist_ids: Mutex::new(HashSet::new()),
-            attempted_covers: Mutex::new(HashSet::new()),
+            state: Mutex::new(BandcampState {
+                cookie: if keep_cookie { saved_cookie } else { None },
+                identity: verified_fan,
+                wishlist_ids: HashSet::new(),
+                attempted_covers: HashSet::new(),
+            }),
             offline_with_cookie,
         }
     }
 }
 
-impl Extension for BandcampExtension {}
-impl DatabaseEvents for BandcampExtension {}
-impl PlayerEvents for BandcampExtension {}
-impl PlayerProvider for BandcampExtension {}
+impl_default_traits!(BandcampExtension: DatabaseEvents, PlayerEvents, PlayerProvider);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn init() {

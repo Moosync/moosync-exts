@@ -46,7 +46,6 @@ dependencies = [
  "hex",
  "m3u8-rs",
  "ramdl",
- "regex",
  "reqwest",
  "serde",
  "serde_json",

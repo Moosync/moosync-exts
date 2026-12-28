@@ -97,6 +97,7 @@ rust_library(
     edition = "2024",
     deps = [
         "@tidal_crates//:base64",
+        "@tidal_crates//:serde",
     ],
 )
 

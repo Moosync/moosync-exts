@@ -1,11 +1,9 @@
 use std::sync::Mutex;
 
-use client::{Builder, Client};
+use client::Client;
 use moosync_edk::{
-    api::{
-        self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
-        PreferenceEvents, Provider,
-    },
+    MoosyncResult,
+    api::{self, Accounts, PlayerEvents, Provider},
     error,
     handler::register_extension,
     info,
@@ -14,7 +12,7 @@ use moosync_edk::{
         OauthCallbackResponse, PerformAccountLoginRequest, PerformAccountLoginResponse,
         RegisterOauthRequest, ScrobbleRequest, SetAccountRequest, SongChangedRequest,
     },
-    warn, MoosyncResult,
+    warn,
 };
 
 mod client;
@@ -24,9 +22,17 @@ struct LastFMExtension {
 }
 
 impl LastFMExtension {
+    pub fn new() -> Self {
+        Self {
+            client: Mutex::new(Client::new(
+                "85ac9a982f718673f1cdbb9d8d6fba19",
+                "f075c733fe5c8bb55fbb338f2ac739b0",
+            )),
+        }
+    }
+
     fn sync_account(&self) {
-        let client = self.client.lock().unwrap();
-        let username = client.get_username();
+        let username = self.client.lock().unwrap().get_username();
         let _ = api::set_account(SetAccountRequest {
             account: Some(ExtensionAccountDetail {
                 id: "lastfm".into(),
@@ -43,10 +49,7 @@ impl LastFMExtension {
     fn fetch_session(&self) -> MoosyncResult<()> {
         match api::get_secure::<client::Session>("session") {
             Ok(Some(parsed_session)) => {
-                {
-                    let mut client = self.client.lock().unwrap();
-                    client.set_session(parsed_session);
-                }
+                self.client.lock().unwrap().set_session(parsed_session);
                 self.sync_account();
             }
             Ok(None) => warn!("Session could not be retrieved"),
@@ -57,31 +60,23 @@ impl LastFMExtension {
     }
 }
 
-impl LastFMExtension {
-    pub fn new() -> Self {
-        Self {
-            client: Mutex::new(
-                Builder::new()
-                    .with_api_key("85ac9a982f718673f1cdbb9d8d6fba19")
-                    .with_secret("f075c733fe5c8bb55fbb338f2ac739b0")
-                    .build(),
-            ),
-        }
-    }
-}
+moosync_edk::impl_default_traits!(
+    LastFMExtension: PlayerProvider, DatabaseEvents, PreferenceEvents, ContextMenu
+);
 
 impl PlayerEvents for LastFMExtension {
     fn song_changed(&self, _: SongChangedRequest) -> MoosyncResult<()> {
         let client = self.client.lock().unwrap();
-        if let Ok(resp) = api::get_current_song(GetCurrentSongRequest {}) {
-            if let Some(current_song) = resp.song {
-                client.set_now_playing(current_song);
-            }
+        if let Ok(resp) = api::get_current_song(GetCurrentSongRequest {})
+            && let Some(current_song) = resp.song
+        {
+            client.set_now_playing(current_song);
         }
 
         Ok(())
     }
 }
+
 impl Provider for LastFMExtension {
     fn scrobble(&self, req: ScrobbleRequest) -> MoosyncResult<()> {
         let client = self.client.lock().unwrap();
@@ -91,11 +86,7 @@ impl Provider for LastFMExtension {
         Ok(())
     }
 }
-impl PlayerProvider for LastFMExtension {}
-impl DatabaseEvents for LastFMExtension {}
-impl PreferenceEvents for LastFMExtension {}
-impl ContextMenu for LastFMExtension {}
-impl Extension for LastFMExtension {}
+
 impl Accounts for LastFMExtension {
     fn perform_account_login(
         &self,
@@ -103,30 +94,24 @@ impl Accounts for LastFMExtension {
     ) -> MoosyncResult<PerformAccountLoginResponse> {
         info!("Performing account login {}", args.login_status);
         if args.login_status {
-            let res = {
-                let client = self.client.lock().unwrap();
-                client.login()
-            };
-            Ok(PerformAccountLoginResponse {
+            let res = self.client.lock().unwrap().login();
+            return Ok(PerformAccountLoginResponse {
                 url: res,
                 device_code: None,
                 extra_content: None,
                 webview: None,
-            })
-        } else {
-            {
-                let mut client = self.client.lock().unwrap();
-                client.logout();
-            }
-            api::delete_secure("session")?;
-            self.sync_account();
-            Ok(PerformAccountLoginResponse {
-                url: String::new(),
-                device_code: None,
-                extra_content: None,
-                webview: None,
-            })
+            });
         }
+
+        self.client.lock().unwrap().logout();
+        api::delete_secure("session")?;
+        self.sync_account();
+        Ok(PerformAccountLoginResponse {
+            url: String::new(),
+            device_code: None,
+            extra_content: None,
+            webview: None,
+        })
     }
 
     fn oauth_callback(&self, req: OauthCallbackRequest) -> MoosyncResult<OauthCallbackResponse> {
@@ -163,19 +148,15 @@ pub extern "C" fn init() {
 
     register_extension(Box::new(extension)).unwrap();
 
-    if let Err(e) = api::register_oauth(RegisterOauthRequest {
-        url: "lastfmcallback".to_string(),
-    }) {
-        error!("Failed to register oauth callback {:?}", e);
+    for route in ["lastfmcallback", "lastfm"] {
+        if let Err(e) = api::register_oauth(RegisterOauthRequest {
+            url: route.to_string(),
+        }) {
+            error!("Failed to register oauth callback {:?}: {:?}", route, e);
+        }
     }
 
-    if let Err(e) = api::register_oauth(RegisterOauthRequest {
-        url: "lastfm".to_string(),
-    }) {
-        error!("Failed to register oauth callback {:?}", e);
-    }
-
-    info!("Initialized SampleExtension");
+    info!("Initialized LastFMExtension");
 }
 
 fn main() {}

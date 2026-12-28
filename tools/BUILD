@@ -25,8 +25,7 @@ py_test(
     ],
 )
 
-py_binary(
+alias(
     name = "check_git_override",
-    srcs = ["check_git_override.py"],
-    main = "check_git_override.py",
+    actual = "@extensions_sdk//tools:check_git_override",
 )

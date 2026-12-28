@@ -2,7 +2,7 @@
 
 use moosync_edk::{
     MoosyncResult,
-    api::{ContextMenu, set_cache_with_ttl},
+    api::{ContextMenu, Provider},
     types::{
         ContextMenuActionRequest, ContextMenuActionResponse, ContextMenuReturnType,
         RequestedPlaylistContextMenuRequest, RequestedPlaylistContextMenuResponse,
@@ -12,11 +12,9 @@ use moosync_edk::{
 };
 
 use crate::BandcampExtension;
-use crate::cache_keys::{self, LIST_CACHE_TTL_SECS};
 use crate::fan_api::set_wishlist_item;
 use crate::mapper::{VIRTUAL_COLLECTION_ID, VIRTUAL_FOLLOWING_ID, VIRTUAL_WISHLIST_ID};
-use crate::matching::{PACKAGE_NAME, parse_track_id, strip_package_prefix};
-use moosync_edk::api::Provider;
+use crate::matching::{PACKAGE_NAME, PACKAGE_PREFIX, parse_track_id, strip_package_prefix};
 
 const ACTION_WISHLIST_ADD_PREFIX: &str = "wishlist_add:";
 const ACTION_WISHLIST_REMOVE_PREFIX: &str = "wishlist_remove:";
@@ -36,23 +34,19 @@ impl ContextMenu for BandcampExtension {
         let Some(raw_id) = inner.id.as_deref() else {
             return Ok(RequestedSongContextMenuResponse { menu: None });
         };
-        if inner.extension.as_deref() != Some(PACKAGE_NAME)
-            && !raw_id.starts_with(crate::matching::PACKAGE_PREFIX)
-        {
+        if inner.extension.as_deref() != Some(PACKAGE_NAME) && !raw_id.starts_with(PACKAGE_PREFIX) {
             return Ok(RequestedSongContextMenuResponse { menu: None });
         }
         let Some(track_ref) = parse_track_id(raw_id) else {
             return Ok(RequestedSongContextMenuResponse { menu: None });
         };
-        if self.identity.lock().unwrap().is_none() {
+
+        let state = self.state.lock().unwrap();
+        if state.identity.is_none() {
             return Ok(RequestedSongContextMenuResponse { menu: None });
         }
 
-        let in_wishlist = self
-            .wishlist_ids
-            .lock()
-            .unwrap()
-            .contains(&track_ref.tralbum_id);
+        let in_wishlist = state.wishlist_ids.contains(&track_ref.tralbum_id);
         let (name, prefix) = if in_wishlist {
             ("Remove from Bandcamp Wishlist", ACTION_WISHLIST_REMOVE_PREFIX)
         } else {
@@ -83,7 +77,7 @@ impl ContextMenu for BandcampExtension {
             clean_id,
             VIRTUAL_COLLECTION_ID | VIRTUAL_WISHLIST_ID | VIRTUAL_FOLLOWING_ID
         );
-        if !is_bc_playlist || self.identity.lock().unwrap().is_none() {
+        if !is_bc_playlist || self.state.lock().unwrap().identity.is_none() {
             return Ok(RequestedPlaylistContextMenuResponse { menu: None });
         }
         Ok(RequestedPlaylistContextMenuResponse {
@@ -107,15 +101,11 @@ impl ContextMenu for BandcampExtension {
             return self.toggle_wishlist(rest, false);
         }
         if let Some(playlist_id) = action.strip_prefix(ACTION_REFRESH_PLAYLIST_PREFIX) {
-            let resp = self.requested_playlist_songs(RequestedPlaylistSongsRequest {
+            self.requested_playlist_songs(RequestedPlaylistSongsRequest {
                 id: playlist_id.to_string(),
                 refresh: true,
                 page_token: None,
             })?;
-            if let Some(fan) = self.identity.lock().unwrap().clone() {
-                let key = cache_keys::playlist_songs(fan.fan_id, playlist_id, None);
-                let _ = set_cache_with_ttl(&key, &resp, Some(LIST_CACHE_TTL_SECS));
-            }
             return Ok(ContextMenuActionResponse {});
         }
         Err(format!("Unknown Bandcamp context menu action: {action}").into())
@@ -131,24 +121,18 @@ impl BandcampExtension {
             .parse::<u64>()
             .map_err(|e| format!("Invalid item id: {e}"))?;
         let item_type = if item_type_raw == "t" { "track" } else { "album" };
-        let cookie = self
-            .cookie
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("Not logged in to Bandcamp")?;
-        let fan = self
-            .identity
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or("Not logged in to Bandcamp")?;
-        set_wishlist_item(&self.client, &cookie, &fan.url, fan.fan_id, item_id, item_type, add)?;
-        let mut wishlist = self.wishlist_ids.lock().unwrap();
+        let (cookie, fan) = {
+            let state = self.state.lock().unwrap();
+            let cookie = state.cookie.clone().ok_or("Not logged in to Bandcamp")?;
+            let fan = state.identity.clone().ok_or("Not logged in to Bandcamp")?;
+            (cookie, fan)
+        };
+        set_wishlist_item(&cookie, &fan.url, fan.fan_id, item_id, item_type, add)?;
+        let mut state = self.state.lock().unwrap();
         if add {
-            wishlist.insert(item_id);
+            state.wishlist_ids.insert(item_id);
         } else {
-            wishlist.remove(&item_id);
+            state.wishlist_ids.remove(&item_id);
         }
         Ok(ContextMenuActionResponse {})
     }

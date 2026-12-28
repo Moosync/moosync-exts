@@ -60,7 +60,7 @@ impl ApiClient {
             Ok(user) => user,
             Err(err) => {
                 error!("Failed to fetch current_user: {:?}", err);
-                return Err(OfficialApiError::Client(err.to_string()));
+                return Err(OfficialApiError(err.to_string()));
             }
         };
         info!("Got user {:?}", user);

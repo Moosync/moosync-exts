@@ -1,5 +1,9 @@
 //! Pure string normalization, exact track matching, hashing, and pagination helpers.
 
+use std::hash::Hasher;
+
+use fnv::FnvHasher;
+
 pub const VIRTUAL_PREFIX: &str = "__virtual__:";
 pub const VIRTUAL_ALL_SONGS: &str = "__virtual__:all_songs";
 pub const VIRTUAL_STARRED: &str = "__virtual__:starred";
@@ -15,9 +19,6 @@ pub const EXT_ACTION_PREFIX: &str = "extension:app.moosync.subsonic:";
 pub const EXT_URL_PREFIX: &str = "extension://app.moosync.subsonic/";
 pub const EXT_COVER_URL_PREFIX: &str = "extension://app.moosync.subsonic/cover/";
 pub const DURATION_TOLERANCE_SECS: i64 = 5;
-
-const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-const FNV_PRIME: u64 = 0x100000001b3;
 
 /// Strips any Moosync Subsonic package, URL, or action prefix from `id`.
 pub fn strip_package_prefix(id: &str) -> &str {
@@ -218,27 +219,19 @@ pub fn build_stream_cache_key(
 
 /// Computes a 64-bit FNV-1a hex digest for non-cryptographic cache namespacing.
 pub fn fnv1a_hex(input: &str) -> String {
-    format!("{:016x}", fnv1a_update(FNV_OFFSET_BASIS, input))
+    let mut hasher = FnvHasher::default();
+    hasher.write(input.as_bytes());
+    format!("{:016x}", hasher.finish())
 }
 
 /// Computes a stable FNV-1a hex fingerprint across ordered seed identifiers.
 pub fn history_fingerprint_from_pieces<'a>(pieces: impl Iterator<Item = &'a str>) -> String {
-    let mut hash = FNV_OFFSET_BASIS;
+    let mut hasher = FnvHasher::default();
     for piece in pieces {
-        hash = fnv1a_update(hash, piece);
-        hash ^= u64::from(b'|');
-        hash = hash.wrapping_mul(FNV_PRIME);
+        hasher.write(piece.as_bytes());
+        hasher.write(b"|");
     }
-    format!("{hash:016x}")
-}
-
-/// Feeds the bytes of `input` into a running FNV-1a hash state.
-fn fnv1a_update(mut hash: u64, input: &str) -> u64 {
-    for byte in input.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    format!("{:016x}", hasher.finish())
 }
 
 #[cfg(test)]

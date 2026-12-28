@@ -16,17 +16,14 @@ rust_extension(
         PROVIDER_SCOPES.PLAYER_DATA_EVENTS,
     ],
     display_name = "LastFM",
-    edition = "2021",
+    edition = "2024",
     icon = "assets/icon.png",
     version = "0.0.3",
     deps = [
-        "@lastfm_crates//:lazy_static",
         "@lastfm_crates//:md-5",
-        "@lastfm_crates//:regex",
         "@lastfm_crates//:serde",
         "@lastfm_crates//:serde_json",
         "@lastfm_crates//:url",
-        "@lastfm_crates//:urlencoding",
     ],
 )
 

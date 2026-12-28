@@ -1,5 +1,5 @@
 {
-  "checksum": "7c5a35c510233ef8c5f0906bd227bae764db44e49b5d6b0fb4f947aa6800cddd",
+  "checksum": "ec3a3d732df26e3ef3a25efbfd6765d49b29198bf5ef895ad9ee95ddbc6c526d",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -375,10 +375,6 @@
           {
             "id": "ramdl 1.0.3",
             "target": "ramdl"
-          },
-          {
-            "id": "regex 1.13.1",
-            "target": "regex"
           },
           {
             "id": "reqwest 0.12.23",
@@ -8977,18 +8973,36 @@
     },
     "regex-syntax 0.8.11": {
       "common_attrs": {
-        "crate_features": [
-          "default",
-          "std",
-          "unicode",
-          "unicode-age",
-          "unicode-bool",
-          "unicode-case",
-          "unicode-gencat",
-          "unicode-perl",
-          "unicode-script",
-          "unicode-segment"
-        ],
+        "crate_features": {
+          "common": [
+            "std",
+            "unicode",
+            "unicode-age",
+            "unicode-bool",
+            "unicode-case",
+            "unicode-gencat",
+            "unicode-perl",
+            "unicode-script",
+            "unicode-segment"
+          ],
+          "selects": {
+            "aarch64-apple-darwin": [
+              "default"
+            ],
+            "aarch64-unknown-linux-gnu": [
+              "default"
+            ],
+            "x86_64-pc-windows-msvc": [
+              "default"
+            ],
+            "x86_64-unknown-linux-gnu": [
+              "default"
+            ],
+            "x86_64-unknown-nixos-gnu": [
+              "default"
+            ]
+          }
+        },
         "edition": "2021"
       },
       "library_target_name": "regex_syntax",
@@ -14942,7 +14956,6 @@
     "hex 0.4.3",
     "m3u8-rs 6.0.1",
     "ramdl 1.0.3",
-    "regex 1.13.1",
     "reqwest 0.12.23",
     "serde 1.0.229",
     "serde_json 1.0.151",

@@ -26,19 +26,21 @@ use jellyfin_openapi::{
     },
     models::{
         AuthenticateUserByName, BaseItemDto, BaseItemKind, CollectionType, ItemFields, ItemFilter,
-        ItemSortBy, MediaType, PlayMethod, PlaybackProgressInfo, PlaybackStartInfo,
-        PlaybackStopInfo, PublicSystemInfo, QuickConnectDto, SortOrder,
+        ItemSortBy, MediaStreamType, MediaType, PlayMethod, PlaybackProgressInfo,
+        PlaybackStartInfo, PlaybackStopInfo, PublicSystemInfo, QuickConnectDto, SortOrder,
     },
 };
 use moosync_edk::{
     MoosyncError, MoosyncResult,
+    api::parse_lrc,
+    http::{HttpRequest, request as http_request},
     types::{Album, Artist, Lyrics, Playlist, SearchResult, Song},
 };
 use reqwest::{Request, Response};
 use reqwest_middleware::{Error as MiddlewareError, Middleware, Next, Result as MiddlewareResult};
 use serde::{Deserialize, Serialize};
 
-use crate::emby_client::EmbyMiddleware;
+use crate::emby::{collapse_emby_query_params, rewrite_emby_path};
 use crate::mapper::{
     AudioQuality, VIRTUAL_ALL_SONGS, VIRTUAL_FAVORITES, VIRTUAL_MOST_PLAYED,
     VIRTUAL_RECENTLY_ADDED, build_auth_header, build_quick_connect_url, build_remote_url,
@@ -73,8 +75,10 @@ pub struct PendingQuickConnect {
 }
 
 struct AuthMiddleware {
+    user_id: Option<String>,
     token: Option<String>,
     auth_header: String,
+    is_emby: bool,
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -97,6 +101,15 @@ impl Middleware for AuthMiddleware {
             if let Ok(value) = HeaderValue::from_str(tok) {
                 headers.insert(HeaderName::from_static("x-emby-token"), value);
             }
+        }
+        if self.is_emby
+            && let Some(uid) = self.user_id.as_deref().filter(|u| !u.is_empty())
+        {
+            let url = req.url_mut();
+            if let Some(rewritten) = rewrite_emby_path(url.path(), uid) {
+                url.set_path(&rewritten);
+            }
+            collapse_emby_query_params(url);
         }
         next.run(req, extensions).await.map_err(MiddlewareError::from)
     }
@@ -151,11 +164,8 @@ pub struct JellyfinClient {
 
 impl JellyfinClient {
     pub fn new(session: Option<SavedSession>) -> Self {
-        Self { session, pending_qc: None, libraries: Vec::new(), is_emby: false }
-    }
-
-    pub fn new_emby(session: Option<SavedSession>) -> Self {
-        Self { session, pending_qc: None, libraries: Vec::new(), is_emby: true }
+        let is_emby = session.as_ref().is_some_and(|s| s.is_emby);
+        Self { session, pending_qc: None, libraries: Vec::new(), is_emby }
     }
 
     pub fn require_session(&self) -> MoosyncResult<&SavedSession> {
@@ -165,12 +175,14 @@ impl JellyfinClient {
     pub fn config_for(&self, base_url: &str, token: Option<&str>, device_id: &str, user_id: Option<&str>) -> Configuration {
         let auth_header = build_auth_header(device_id, token);
         let tok = token.filter(|t| !t.is_empty()).map(str::to_string);
-        let builder = reqwest_middleware::ClientBuilder::new(reqwest::Client::new());
-        let client = if self.is_emby {
-            builder.with(EmbyMiddleware { user_id: user_id.map(str::to_string), token: tok, auth_header }).build()
-        } else {
-            builder.with(AuthMiddleware { token: tok, auth_header }).build()
-        };
+        let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
+            .with(AuthMiddleware {
+                user_id: user_id.map(str::to_string),
+                token: tok,
+                auth_header,
+                is_emby: self.is_emby,
+            })
+            .build();
         Configuration {
             base_path: base_url.trim_end_matches('/').to_string(),
             user_agent: None,
@@ -636,12 +648,50 @@ impl JellyfinClient {
     pub fn get_lyrics(&self, raw_id: &str) -> MoosyncResult<Option<Lyrics>> {
         let session = self.require_session()?;
         let id = strip_item_id(raw_id);
-        if id.is_empty() { return Ok(None); }
-        match block_on(lyric_api::get_lyrics(&self.session_config(session), GetLyricsParams { item_id: id })) {
-            Ok(resp) => Ok(map_lyrics(&resp)),
-            Err(e) if is_api_404(&e) => Ok(None),
-            Err(e) => Err(api_err(e)),
+        if id.is_empty() {
+            return Ok(None);
         }
+        let primary = match block_on(lyric_api::get_lyrics(
+            &self.session_config(session),
+            GetLyricsParams { item_id: id.clone() },
+        )) {
+            Ok(resp) => map_lyrics(&resp),
+            Err(e) if is_api_404(&e) => None,
+            Err(e) => return Err(api_err(e)),
+        };
+        if primary.is_some() || !self.is_emby {
+            return Ok(primary);
+        }
+
+        let item = self.get_item(&id)?;
+        for source in opt_slice(&item.media_sources) {
+            for stream in opt_slice(&source.media_streams) {
+                let codec = opt_str(&stream.codec).unwrap_or("").to_ascii_lowercase();
+                if stream.r#type != Some(MediaStreamType::Lyric)
+                    && !matches!(codec.as_str(), "lrc" | "txt" | "srt")
+                {
+                    continue;
+                }
+                let Some(url) = opt_str(&stream.delivery_url) else {
+                    continue;
+                };
+                let full = if url.starts_with("http") {
+                    url.to_string()
+                } else {
+                    format!("{}{url}", session.server_url.trim_end_matches('/'))
+                };
+                let req = HttpRequest::get(full).header("X-Emby-Token", &session.access_token);
+                if let Ok(resp) = http_request(&req)
+                    && resp.is_success()
+                    && let Ok(text) = resp.text()
+                    && let Ok(parsed) = parse_lrc(&text)
+                    && !parsed.lines.is_empty()
+                {
+                    return Ok(Some(parsed));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn cover_art_urls(&self, item: &BaseItemDto) -> Vec<String> {

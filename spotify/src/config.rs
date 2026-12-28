@@ -1,11 +1,11 @@
 use moosync_edk::{
     MoosyncResult,
-    api::{delete_secure, get_preference, get_secure, register_user_preference, set_secure},
-    error,
-    types::{
-        PreferenceItem, PreferenceOption, PreferenceType, PreferenceValue,
-        RegisterUserPreferenceRequest, preference_value,
+    api::{
+        delete_secure, dropdown_pref, get_secure, get_secure_or_pref, get_trimmed_pref,
+        register_user_preference, set_secure, text_input_pref,
     },
+    error,
+    types::{PreferenceItem, RegisterUserPreferenceRequest},
 };
 
 use crate::official_api::{SpotifyConfig, TokenHolder};
@@ -29,91 +29,48 @@ const SPOTIFY_SCOPES: &[&str] = &[
 
 pub fn register_prefs(status_item: PreferenceItem) -> MoosyncResult<()> {
     let default_port = DEFAULT_SOLOIST_PORT.to_string();
+    let quality_options: Vec<(&str, &str)> = SoloistAudioQuality::ALL
+        .iter()
+        .map(|quality| (quality.as_str(), quality.label()))
+        .collect();
+
     register_user_preference(RegisterUserPreferenceRequest {
         prefs: vec![
             status_item,
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Client ID".into(),
-                id: PREF_CLIENT_ID.into(),
-                subtitle: "Client ID for Spotify".into(),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Client Secret".into(),
-                id: PREF_CLIENT_SECRET.into(),
-                subtitle: "Client Secret for Spotify".into(),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Soloist API Key".into(),
-                id: PREF_SOLOIST_API_KEY.into(),
-                subtitle: "Spotify Soloist API Key for playback".into(),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Soloist WebSocket Port".into(),
-                id: PREF_SOLOIST_WS_PORT.into(),
-                subtitle: format!("WebSocket port for Spotify Soloist (default: {DEFAULT_SOLOIST_PORT})"),
-                value: Some(PreferenceValue {
-                    value: Some(preference_value::Value::StringValue(default_port.clone())),
-                }),
-                default: Some(PreferenceValue {
-                    value: Some(preference_value::Value::StringValue(default_port)),
-                }),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::DropdownGroup as i32,
-                title: "Soloist Audio Quality".into(),
-                id: PREF_SOLOIST_AUDIO_QUALITY.into(),
-                subtitle: "Audio streaming quality for Spotify Soloist (applied on next restart or track)".into(),
-                options: SoloistAudioQuality::ALL
-                    .iter()
-                    .map(|quality| PreferenceOption {
-                        id: quality.as_str().into(),
-                        label: quality.label().into(),
-                    })
-                    .collect(),
-                value: Some(PreferenceValue {
-                    value: Some(preference_value::Value::StringValue(
-                        SoloistAudioQuality::Default.as_str().into(),
-                    )),
-                }),
-                default: Some(PreferenceValue {
-                    value: Some(preference_value::Value::StringValue(
-                        SoloistAudioQuality::Default.as_str().into(),
-                    )),
-                }),
-                ..Default::default()
-            },
+            text_input_pref(PREF_CLIENT_ID, "Client ID", "Client ID for Spotify", None),
+            text_input_pref(
+                PREF_CLIENT_SECRET,
+                "Client Secret",
+                "Client Secret for Spotify",
+                None,
+            ),
+            text_input_pref(
+                PREF_SOLOIST_API_KEY,
+                "Soloist API Key",
+                "Spotify Soloist API Key for playback",
+                None,
+            ),
+            text_input_pref(
+                PREF_SOLOIST_WS_PORT,
+                "Soloist WebSocket Port",
+                &format!("WebSocket port for Spotify Soloist (default: {DEFAULT_SOLOIST_PORT})"),
+                Some(&default_port),
+            ),
+            dropdown_pref(
+                PREF_SOLOIST_AUDIO_QUALITY,
+                "Soloist Audio Quality",
+                "Audio streaming quality for Spotify Soloist (applied on next restart or track)",
+                SoloistAudioQuality::Default.as_str(),
+                &quality_options,
+            ),
         ],
     })?;
     Ok(())
 }
 
-pub fn is_pref_key(key: &str, name: &str) -> bool {
-    key == name
-        || key
-            .strip_suffix(name)
-            .is_some_and(|prefix| prefix.ends_with(':'))
-}
-
-fn get_secure_or_pref(key: &str) -> MoosyncResult<Option<String>> {
-    if let Some(val) = get_secure::<String>(key)?
-        && !val.is_empty()
-    {
-        return Ok(Some(val));
-    }
-    get_preference::<String>(key)
-}
-
 pub fn load_spotify_config() -> MoosyncResult<SpotifyConfig> {
-    let client_secret = get_secure_or_pref(PREF_CLIENT_SECRET)?;
-    let client_id = get_secure_or_pref(PREF_CLIENT_ID)?;
+    let client_secret = get_secure_or_pref(PREF_CLIENT_SECRET);
+    let client_id = get_secure_or_pref(PREF_CLIENT_ID);
 
     if let (Some(client_secret), Some(client_id)) = (client_secret, client_id) {
         return Ok(SpotifyConfig {
@@ -148,30 +105,17 @@ pub fn clear_tokens() {
 }
 
 pub fn load_soloist_api_key() -> String {
-    if let Ok(Some(key)) = get_secure::<String>(PREF_SOLOIST_API_KEY)
-        && !key.is_empty()
-    {
-        return key;
-    }
-
-    get_preference::<String>(PREF_SOLOIST_API_KEY)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    get_secure_or_pref(PREF_SOLOIST_API_KEY).unwrap_or_default()
 }
 
 pub fn load_soloist_port() -> u16 {
-    get_preference::<String>(PREF_SOLOIST_WS_PORT)
-        .ok()
-        .flatten()
+    get_trimmed_pref(PREF_SOLOIST_WS_PORT)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(DEFAULT_SOLOIST_PORT)
 }
 
 pub fn load_soloist_audio_quality() -> SoloistAudioQuality {
-    get_preference::<String>(PREF_SOLOIST_AUDIO_QUALITY)
-        .ok()
-        .flatten()
+    get_trimmed_pref(PREF_SOLOIST_AUDIO_QUALITY)
         .map(|value| SoloistAudioQuality::from_str_or_default(&value))
         .unwrap_or_default()
 }

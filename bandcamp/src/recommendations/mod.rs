@@ -64,15 +64,6 @@ impl RecommendationCollector {
         }
     }
 
-    pub fn extend_unique(&mut self, songs: impl IntoIterator<Item = Song>) {
-        for song in songs {
-            if self.is_full() {
-                break;
-            }
-            self.push_unique(song);
-        }
-    }
-
     pub fn into_songs(self) -> Vec<Song> {
         self.results
     }

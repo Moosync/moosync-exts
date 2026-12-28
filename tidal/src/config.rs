@@ -1,15 +1,15 @@
 //! TIDAL v1 Device Code configuration, secure session storage, and user preferences.
 
-use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
-    api::{delete_secure, get_preference, get_secure, register_user_preference, set_secure},
+    api::{
+        delete_secure, dropdown_pref, get_bool_pref, get_preference, get_secure,
+        register_user_preference, set_secure, toggle_pref,
+    },
     cache::{get_cache, set_cache_with_ttl},
     error,
-    types::{
-        PreferenceItem, PreferenceOption, PreferenceType, PreferenceValue,
-        RegisterUserPreferenceRequest, preference_value,
-    },
+    http::get,
+    types::RegisterUserPreferenceRequest,
     warn,
 };
 use serde::{Deserialize, Serialize};
@@ -82,40 +82,22 @@ impl StoredSession {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CachedCredentials {
-    client_id: String,
-    client_secret: String,
-}
-
-pub fn load_or_fetch_credentials(
-    http_client: &reqwest::Client,
-    force_refresh: bool,
-) -> OAuthClientCredentials {
+pub fn load_or_fetch_credentials(force_refresh: bool) -> OAuthClientCredentials {
     let cache_key = cache_keys::oauth_client_credentials();
     if !force_refresh
-        && let Ok(Some(cached)) = get_cache::<CachedCredentials>(&cache_key)
+        && let Ok(Some(cached)) = get_cache::<OAuthClientCredentials>(&cache_key)
+        && cached.is_valid()
     {
-        let creds = OAuthClientCredentials {
-            client_id: cached.client_id,
-            client_secret: cached.client_secret,
-        };
-        if creds.is_valid() {
-            return creds;
-        }
+        return cached;
     }
 
-    match block_on(http_client.get(PYTHON_TIDAL_SESSION_URL).send()) {
-        Ok(resp) => match block_on(resp.text()) {
+    match get(PYTHON_TIDAL_SESSION_URL, None) {
+        Ok(resp) => match resp.text() {
             Ok(body) => {
                 if let Some(parsed) = parse_python_tidal_session(&body) {
-                    let cached = CachedCredentials {
-                        client_id: parsed.client_id.clone(),
-                        client_secret: parsed.client_secret.clone(),
-                    };
                     let _ = set_cache_with_ttl(
                         &cache_key,
-                        &cached,
+                        &parsed,
                         Some(CREDENTIALS_CACHE_TTL_SECS),
                     );
                     return parsed;
@@ -189,17 +171,11 @@ pub fn audio_quality_label(quality: AudioQuality) -> &'static str {
 }
 
 pub fn cross_provider_metadata_enabled() -> bool {
-    get_preference::<bool>(PREF_CROSS_PROVIDER_METADATA)
-        .ok()
-        .flatten()
-        .unwrap_or(true)
+    get_bool_pref(PREF_CROSS_PROVIDER_METADATA, true)
 }
 
 pub fn fallback_playback_enabled() -> bool {
-    get_preference::<bool>(PREF_FALLBACK_PLAYBACK)
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+    get_bool_pref(PREF_FALLBACK_PLAYBACK, false)
 }
 
 pub fn load_session() -> Option<StoredSession> {
@@ -232,48 +208,5 @@ pub fn save_pending_device_code(device_code: Option<&str>) {
     };
     if let Err(err) = res {
         error!("Failed to persist pending TIDAL device code: {err}");
-    }
-}
-
-fn toggle_pref(id: &str, title: &str, subtitle: &str, default: bool) -> PreferenceItem {
-    let val = PreferenceValue {
-        value: Some(preference_value::Value::BoolValue(default)),
-    };
-    PreferenceItem {
-        pref_type: PreferenceType::ToggleGroup as i32,
-        id: id.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        default: Some(val.clone()),
-        value: Some(val),
-        ..Default::default()
-    }
-}
-
-fn dropdown_pref(
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    default: &str,
-    options: &[(&str, &str)],
-) -> PreferenceItem {
-    let val = PreferenceValue {
-        value: Some(preference_value::Value::StringValue(default.into())),
-    };
-    PreferenceItem {
-        pref_type: PreferenceType::DropdownGroup as i32,
-        id: id.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        default: Some(val.clone()),
-        value: Some(val),
-        options: options
-            .iter()
-            .map(|(opt_id, label)| PreferenceOption {
-                id: (*opt_id).into(),
-                label: (*label).into(),
-            })
-            .collect(),
-        ..Default::default()
     }
 }

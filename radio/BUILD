@@ -22,7 +22,6 @@ rust_extension(
     deps = [
         "@radio_crates//:futures",
         "@radio_crates//:radiobrowser",
-        "@radio_crates//:regex",
     ],
 )
 

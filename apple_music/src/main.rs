@@ -3,27 +3,26 @@
 use moosync_edk::{
     MoosyncResult,
     api::{
-        self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
-        PreferenceEvents, Provider, duration_to_proto,
+        self, Accounts, PreferenceEvents, Provider, duration_to_proto, extract_pref_value,
+        from_proto_struct, is_online, is_pref_key, text_input_pref,
     },
     cache::{get_cache, set_cache, set_cache_with_ttl},
     error,
     handler::register_extension,
     info,
+    serde_json::Value as JsonValue,
     types::{
         CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
-        GetNetworkStatusRequest, OauthCallbackRequest, OauthCallbackResponse,
-        PerformAccountLoginRequest,
+        OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceItem,
-        PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
-        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
-        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
+        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, RegisterOauthRequest,
+        RegisterUserPreferenceRequest, RequestedAlbumSongsRequest, RequestedAlbumSongsResponse,
+        RequestedArtistSongsRequest, RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
         RequestedRecommendationsRequest, RequestedRecommendationsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
-        RequestedSongFromIdResponse, SearchResult, SetAccountRequest, Song,
-        WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
+        RequestedSongFromIdResponse, SearchResult, SetAccountRequest, Song, WebviewKeySelector,
+        WebviewLoginConfig, WebviewStorageKind,
     },
 };
 
@@ -37,7 +36,6 @@ mod utils;
 use client::AppleMusicClient;
 use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
 use url_parser::{AppleMusicQuery, classify_query};
-use moosync_edk::{api::from_proto_struct, serde_json::Value as JsonValue};
 use utils::{extract_media_user_token, strip_id_prefix};
 
 const MEDIA_USER_TOKEN_KEY: &str = "media_user_token";
@@ -71,16 +69,6 @@ impl AppleMusic {
             },
             token,
         )
-    }
-
-    fn is_online() -> bool {
-        match api::get_network_status(GetNetworkStatusRequest {}) {
-            Ok(resp) => resp.is_online,
-            Err(err) => {
-                error!("Failed to query network status: {:?}", err);
-                true
-            }
-        }
     }
 
     fn get_secure_string(key: &str) -> Option<String> {
@@ -211,34 +199,23 @@ impl AppleMusic {
     }
 }
 
-impl Extension for AppleMusic {}
-impl DatabaseEvents for AppleMusic {}
-impl PlayerEvents for AppleMusic {}
-impl ContextMenu for AppleMusic {}
-impl PlayerProvider for AppleMusic {}
+moosync_edk::impl_default_traits!(
+    AppleMusic: DatabaseEvents, PlayerEvents, ContextMenu, PlayerProvider
+);
 
 impl PreferenceEvents for AppleMusic {
     fn preference_changed(&self, req: PreferenceChangedRequest) -> MoosyncResult<()> {
         let Some(pref_args) = req.preference else {
             return Ok(());
         };
-        if pref_args.key != MEDIA_USER_TOKEN_KEY {
+        if !is_pref_key(&pref_args.key, MEDIA_USER_TOKEN_KEY) {
             return Ok(());
         }
         let Some(st) = pref_args.value else {
             return Ok(());
         };
-        let Ok(val) = from_proto_struct::<JsonValue>(st) else {
-            return Ok(());
-        };
-        let token = val
-            .get("value")
-            .or_else(|| val.get(MEDIA_USER_TOKEN_KEY))
-            .and_then(|v| v.as_str())
-            .or_else(|| val.as_str());
-
-        if let Some(token) = token {
-            self.apply_user_token(token)?;
+        if let Ok(Some(token)) = extract_pref_value::<String>(st, MEDIA_USER_TOKEN_KEY) {
+            self.apply_user_token(&token)?;
         }
         Ok(())
     }
@@ -505,7 +482,7 @@ impl Provider for AppleMusic {
             None
         };
 
-        if !Self::is_online() {
+        if !is_online() {
             return Self::load_offline_playback(own_id.as_deref(), fallback_query.as_deref())
                 .ok_or_else(|| "Offline and no cached Apple Music playback details found".into());
         }
@@ -605,13 +582,12 @@ pub extern "C" fn init() {
     }
 
     if let Err(e) = api::register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![PreferenceItem {
-            pref_type: PreferenceType::TextInputGroup as i32,
-            title: "Media User Token".into(),
-            id: MEDIA_USER_TOKEN_KEY.into(),
-            subtitle: "Apple Music account media-user-token cookie".into(),
-            ..Default::default()
-        }],
+        prefs: vec![text_input_pref(
+            MEDIA_USER_TOKEN_KEY,
+            "Media User Token",
+            "Apple Music account media-user-token cookie",
+            None,
+        )],
     }) {
         error!("Failed to register Apple Music preferences: {:?}", e);
     }

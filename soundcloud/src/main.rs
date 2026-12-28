@@ -3,28 +3,22 @@ use std::time::Duration;
 use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::{
-        self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
-        PreferenceEvents, Provider, duration_to_proto,
+        self, Accounts, PreferenceEvents, Provider, duration_to_proto, extract_pref_value,
+        is_online, is_pref_key, text_input_pref, unix_timestamp,
     },
     cache::{get_cache, set_cache_with_ttl},
     error,
-    extensions_proto::{
-        struct_proto::google::protobuf::{Struct as ProtoStruct, value::Kind},
-        timestamp_proto::google::protobuf::Timestamp,
-    },
     handler::register_extension,
     info,
     types::{
-        ExtensionAccountDetail, GetNetworkStatusRequest, OauthCallbackRequest,
-        OauthCallbackResponse,
+        ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
         PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest, PreferenceData,
-        PreferenceItem, PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
-        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
-        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
+        PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest, RegisterOauthRequest,
+        RegisterUserPreferenceRequest, RequestedAlbumSongsRequest, RequestedAlbumSongsResponse,
+        RequestedArtistSongsRequest, RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
-        RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest,
-        SystemTimeRequest, WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
+        RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest, Timestamp,
+        WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
     },
     warn,
 };
@@ -73,16 +67,6 @@ impl SoundcloudExtension {
         let widevine_wvd = Self::get_secure_string(WIDEVINE_WVD_KEY);
         Self {
             client: SoundcloudClient::new(oauth_token, refresh_token, widevine_wvd),
-        }
-    }
-
-    fn is_online() -> bool {
-        match api::get_network_status(GetNetworkStatusRequest {}) {
-            Ok(resp) => resp.is_online,
-            Err(err) => {
-                error!("Failed to query network status: {:?}", err);
-                true
-            }
         }
     }
 
@@ -159,8 +143,7 @@ impl SoundcloudExtension {
     }
 
     fn current_unix_secs() -> Option<i64> {
-        let resp = api::system_time(SystemTimeRequest {}).ok()?;
-        Some(resp.timestamp as i64)
+        unix_timestamp().ok().map(|ts| ts as i64)
     }
 
     fn sync_account(&self, resolve_username: bool) {
@@ -211,21 +194,11 @@ impl SoundcloudExtension {
         self.sync_account(true);
         Ok(())
     }
-
-    fn extract_pref_string(st: ProtoStruct, key: &str) -> Option<String> {
-        let val = st.fields.get("value").or_else(|| st.fields.get(key))?;
-        match &val.kind {
-            Some(Kind::StringValue(s)) => Some(s.clone()),
-            _ => None,
-        }
-    }
 }
 
-impl Extension for SoundcloudExtension {}
-impl DatabaseEvents for SoundcloudExtension {}
-impl PlayerEvents for SoundcloudExtension {}
-impl PlayerProvider for SoundcloudExtension {}
-impl ContextMenu for SoundcloudExtension {}
+moosync_edk::impl_default_traits!(
+    SoundcloudExtension: DatabaseEvents, PlayerEvents, PlayerProvider, ContextMenu
+);
 
 impl PreferenceEvents for SoundcloudExtension {
     fn preference_changed(&self, req: PreferenceChangedRequest) -> MoosyncResult<()> {
@@ -236,8 +209,8 @@ impl PreferenceEvents for SoundcloudExtension {
             return Ok(());
         };
 
-        if pref_args.key == OAUTH_TOKEN_KEY {
-            if let Some(raw) = Self::extract_pref_string(st, OAUTH_TOKEN_KEY) {
+        if is_pref_key(&pref_args.key, OAUTH_TOKEN_KEY) {
+            if let Ok(Some(raw)) = extract_pref_value::<String>(st, OAUTH_TOKEN_KEY) {
                 let token = extract_token_from_text(&raw, &[OAUTH_TOKEN_KEY]).ok_or_else(|| {
                     MoosyncError::String("No valid oauth_token found in input".to_string())
                 })?;
@@ -247,8 +220,8 @@ impl PreferenceEvents for SoundcloudExtension {
             return Ok(());
         }
 
-        if pref_args.key == WIDEVINE_WVD_KEY {
-            if let Some(raw) = Self::extract_pref_string(st, WIDEVINE_WVD_KEY) {
+        if is_pref_key(&pref_args.key, WIDEVINE_WVD_KEY) {
+            if let Ok(Some(raw)) = extract_pref_value::<String>(st, WIDEVINE_WVD_KEY) {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     Self::set_secure_string(WIDEVINE_WVD_KEY, None)?;
@@ -409,7 +382,7 @@ impl Provider for SoundcloudExtension {
             .ok_or_else(|| MoosyncError::String("Missing song id".to_string()))?;
         let track_id = parse_sc_id(&raw_id).map_err(MoosyncError::String)?;
 
-        if !Self::is_online() {
+        if !is_online() {
             return Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
                 .ok_or_else(|| {
                     MoosyncError::String(
@@ -615,20 +588,18 @@ pub extern "C" fn init() {
 
     if let Err(err) = api::register_user_preference(RegisterUserPreferenceRequest {
         prefs: vec![
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "OAuth Token".to_string(),
-                id: OAUTH_TOKEN_KEY.to_string(),
-                subtitle: "SoundCloud oauth_token cookie for Go+ and library access".to_string(),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Widevine Device (WVD base64)".to_string(),
-                id: WIDEVINE_WVD_KEY.to_string(),
-                subtitle: "Optional base64-encoded Widevine L3 .wvd override (leave empty for bundled device)".to_string(),
-                ..Default::default()
-            },
+            text_input_pref(
+                OAUTH_TOKEN_KEY,
+                "OAuth Token",
+                "SoundCloud oauth_token cookie for Go+ and library access",
+                None,
+            ),
+            text_input_pref(
+                WIDEVINE_WVD_KEY,
+                "Widevine Device (WVD base64)",
+                "Optional base64-encoded Widevine L3 .wvd override (leave empty for bundled device)",
+                None,
+            ),
         ],
     }) {
         error!("Failed to register SoundCloud preferences: {err:?}");

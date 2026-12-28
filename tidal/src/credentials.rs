@@ -1,6 +1,7 @@
 //! Dynamic TIDAL v1 OAuth 2.0 Device Code client credentials resolution.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 
 pub const PYTHON_TIDAL_SESSION_URL: &str =
     "https://raw.githubusercontent.com/EbbLabs/python-tidal/master/tidalapi/session.py";
@@ -10,7 +11,7 @@ const CLIENT_ID_PART_B: &str = "V2xkTE1HbDRWQT09";
 const CLIENT_SECRET_PART_A: &str = "TVU1dU9VRm1SRUZxZUhKblNrWktZa3RPVjB4bFFY";
 const CLIENT_SECRET_PART_B: &str = "bExSMVpIYlVsT2RWaFFVRXhJVmxoQmRuaEJaejA9";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthClientCredentials {
     pub client_id: String,
     pub client_secret: String,

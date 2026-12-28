@@ -2,7 +2,7 @@
 
 use moosync_edk::{
     MoosyncResult,
-    api::{Accounts, PreferenceEvents, set_account},
+    api::{Accounts, PreferenceEvents, extract_pref_value, is_pref_key, set_account},
     error,
     types::{
         CapturedWebviewKey, ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
@@ -12,11 +12,9 @@ use moosync_edk::{
 };
 
 use crate::BandcampExtension;
-use moosync_edk::{api::from_proto_struct, serde_json::Value as JsonValue};
 use crate::config::{
     ACCOUNT_COLOR, ACCOUNT_ID, ACCOUNT_NAME, BANDCAMP_LOGIN_URL, BANDCAMP_ORIGIN,
-    IDENTITY_COOKIE_NAME, PREF_IDENTITY_COOKIE, clear_identity_cookie, is_pref_key,
-    save_identity_cookie,
+    IDENTITY_COOKIE_NAME, PREF_IDENTITY_COOKIE, clear_identity_cookie, save_identity_cookie,
 };
 use crate::fan_api::verify_identity;
 use crate::matching::PACKAGE_NAME;
@@ -36,7 +34,7 @@ fn extract_captured_identity_cookie(captured: &[CapturedWebviewKey]) -> Option<S
 
 impl BandcampExtension {
     pub(crate) fn sync_account(&self) {
-        let identity = self.identity.lock().unwrap().clone();
+        let identity = self.state.lock().unwrap().identity.clone();
         let (logged_in, username) = match identity {
             Some(ref info) => (true, Some(info.username.clone())),
             None => (false, None),
@@ -59,12 +57,25 @@ impl BandcampExtension {
     pub(crate) fn apply_identity_cookie(&self, raw: &str) -> MoosyncResult<()> {
         let cookie = extract_identity_cookie(raw)
             .ok_or("No valid Bandcamp identity cookie found")?;
-        let fan = verify_identity(&self.client, &cookie)?;
+        let fan = verify_identity(&cookie)?;
         save_identity_cookie(Some(&cookie))?;
-        *self.cookie.lock().unwrap() = Some(cookie);
-        *self.identity.lock().unwrap() = Some(fan);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.cookie = Some(cookie);
+            state.identity = Some(fan);
+        }
         self.sync_account();
         Ok(())
+    }
+
+    fn clear_session_state(&self, clear_wishlist: bool) {
+        clear_identity_cookie();
+        let mut state = self.state.lock().unwrap();
+        state.cookie = None;
+        state.identity = None;
+        if clear_wishlist {
+            state.wishlist_ids.clear();
+        }
     }
 }
 
@@ -79,22 +90,12 @@ impl PreferenceEvents for BandcampExtension {
         let Some(st) = pref.value else {
             return Ok(());
         };
-        let Ok(value) = from_proto_struct::<JsonValue>(st) else {
-            return Ok(());
-        };
-        let raw_cookie = value
-            .get("value")
-            .or_else(|| value.get(PREF_IDENTITY_COOKIE))
-            .and_then(|v| v.as_str())
-            .or_else(|| value.as_str());
-        if let Some(raw) = raw_cookie {
+        if let Ok(Some(raw)) = extract_pref_value::<String>(st, PREF_IDENTITY_COOKIE) {
             if raw.trim().is_empty() {
-                clear_identity_cookie();
-                *self.cookie.lock().unwrap() = None;
-                *self.identity.lock().unwrap() = None;
+                self.clear_session_state(false);
                 self.sync_account();
             } else {
-                self.apply_identity_cookie(raw)?;
+                self.apply_identity_cookie(&raw)?;
             }
         }
         Ok(())
@@ -126,10 +127,7 @@ impl Accounts for BandcampExtension {
             });
         }
 
-        clear_identity_cookie();
-        *self.cookie.lock().unwrap() = None;
-        *self.identity.lock().unwrap() = None;
-        self.wishlist_ids.lock().unwrap().clear();
+        self.clear_session_state(true);
         self.sync_account();
         Ok(PerformAccountLoginResponse::default())
     }

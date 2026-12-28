@@ -5,13 +5,11 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "pack_glibc_lib",
     srcs = ["pack_glibc.py"],
-    deps = ["@extensions_sdk//tools:elf_align_lib"],
 )
 
 py_binary(
     name = "pack_glibc",
     srcs = ["pack_glibc.py"],
-    deps = ["@extensions_sdk//tools:elf_align_lib"],
 )
 
 genrule(
@@ -22,8 +20,11 @@ genrule(
         "//spotify/pipewire_shim:libpipewire_so",
     ],
     outs = ["glibc_x86_64.tar.gz"],
-    cmd = "$(location :pack_glibc) $@ $(location //spotify/pipewire_shim:libpipewire_so) $(location @termux_glibc_x86_64//file) $(location @termux_gcc_libs_x86_64//file)",
-    tools = [":pack_glibc"],
+    cmd = "$(location :pack_glibc) --elf-align-bin $(location //spotify:elf_align_cli) $@ $(location //spotify/pipewire_shim:libpipewire_so) $(location @termux_glibc_x86_64//file) $(location @termux_gcc_libs_x86_64//file)",
+    tools = [
+        ":pack_glibc",
+        "//spotify:elf_align_cli",
+    ],
 )
 
 genrule(
@@ -34,7 +35,9 @@ genrule(
         "//spotify/pipewire_shim:libpipewire_arm64_so",
     ],
     outs = ["glibc_arm64.tar.gz"],
-    cmd = "$(location :pack_glibc) $@ $(location //spotify/pipewire_shim:libpipewire_arm64_so) $(location @termux_glibc_arm64//file) $(location @termux_gcc_libs_arm64//file)",
-    tools = [":pack_glibc"],
+    cmd = "$(location :pack_glibc) --elf-align-bin $(location //spotify:elf_align_cli) $@ $(location //spotify/pipewire_shim:libpipewire_arm64_so) $(location @termux_glibc_arm64//file) $(location @termux_gcc_libs_arm64//file)",
+    tools = [
+        ":pack_glibc",
+        "//spotify:elf_align_cli",
+    ],
 )
-

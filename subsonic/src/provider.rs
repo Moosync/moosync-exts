@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use moosync_edk::{
     MoosyncError, MoosyncResult,
-    api::{Provider, duration_to_proto, get_cache, set_cache, set_cache_with_ttl, system_time},
+    api::{
+        Provider, duration_to_proto, from_proto_struct, get_cache, is_online, set_cache,
+        set_cache_with_ttl, unix_timestamp,
+    },
     error,
     types::{Album, Artist, CustomRequest, CustomRequestResponse, GetRemoteUrlRequest,
         GetRemoteUrlResponse, Lyrics, PlaybackDetailsRequestedRequest,
@@ -15,7 +18,7 @@ use moosync_edk::{
         RequestedPlaylistsRequest, RequestedPlaylistsResponse, RequestedRecommendationsRequest,
         RequestedRecommendationsResponse, RequestedSearchResultRequest,
         RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
-        ScrobbleRequest, Song, SystemTimeRequest, requested_cover_art_request::Item,
+        ScrobbleRequest, Song, requested_cover_art_request::Item,
     },
     warn,
 };
@@ -24,13 +27,13 @@ use opensubsonic::{
     data::{AlbumId3, Child},
 };
 
-use crate::{SubsonicExtension, is_online};
+use crate::SubsonicExtension;
 use crate::cache_keys::{
     self, ALBUM_CACHE_TTL_SECS, ARTIST_CACHE_TTL_SECS, PLAYLIST_CACHE_TTL_SECS,
     RECS_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS, SONG_CACHE_TTL_SECS,
 };
 use crate::client::SubsonicSession;
-use moosync_edk::{api::from_proto_struct, serde_json::Value as JsonValue};
+use moosync_edk::serde_json::Value as JsonValue;
 use crate::mapper::{COVER_SIZE_HIGH, is_exact_song_match, is_subsonic_song, song_raw_id};
 use crate::matching::{
     EXT_COVER_URL_PREFIX, PACKAGE_NAME, VIRTUAL_ALL_SONGS, VIRTUAL_FREQUENT, VIRTUAL_HIGHEST,
@@ -981,9 +984,7 @@ impl Provider for SubsonicExtension {
             return Ok(());
         }
 
-        let now_ms = system_time(SystemTimeRequest {})
-            .ok()
-            .map(|resp| (resp.timestamp as i64) * 1000);
+        let now_ms = unix_timestamp().ok().map(|ts| (ts as i64) * 1000);
         if let Err(err) = session.scrobble(&raw_id, now_ms, true) {
             warn!("Subsonic scrobble failed for {raw_id}: {err}");
         }

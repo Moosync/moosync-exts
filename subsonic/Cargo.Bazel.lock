@@ -1,5 +1,5 @@
 {
-  "checksum": "6c1441fe774401445d0ccec58365a55b3f1d663cbee4d43750be4e24e321ad93",
+  "checksum": "ab5740dbc02ff88f68f489323c19f8607656f79101ef29c435dfa070b8388b89",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -1079,6 +1079,39 @@
         }
       ],
       "version": "1.4.1"
+    },
+    "fnv 1.0.7": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "std"
+        ],
+        "edition": "2015"
+      },
+      "library_target_name": "fnv",
+      "license": "Apache-2.0 / MIT",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "fnv",
+      "package_url": "https://github.com/servo/rust-fnv",
+      "repository": {
+        "Http": {
+          "sha256": "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1",
+          "url": "https://static.crates.io/crates/fnv/1.0.7/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "fnv",
+            "crate_root": "lib.rs"
+          }
+        }
+      ],
+      "version": "1.0.7"
     },
     "form_urlencoded 1.2.3": {
       "common_attrs": {
@@ -4432,6 +4465,10 @@
       "common_attrs": {
         "deps": [
           {
+            "id": "fnv 1.0.7",
+            "target": "fnv"
+          },
+          {
             "id": "futures 0.3.34",
             "target": "futures"
           },
@@ -6431,6 +6468,7 @@
     }
   },
   "direct_deps": [
+    "fnv 1.0.7",
     "futures 0.3.34",
     "opensubsonic 0.7.1",
     "reqwest 0.13.5",

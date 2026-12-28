@@ -1,16 +1,12 @@
 #![no_main]
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use moosync_edk::{
-    api::{DatabaseEvents, Extension, PlayerEvents, PlayerProvider, PreferenceEvents, register_oauth},
-    error,
-    handler::register_extension,
-    info,
+    api::register_oauth, error, handler::register_extension, impl_default_traits, info,
     types::RegisterOauthRequest,
 };
-use reqwest::Client;
 use tidalrs::TidalClient;
 
 mod accounts;
@@ -22,23 +18,30 @@ mod extra_api;
 mod lyrics;
 mod mapper;
 mod matching;
+mod metadata;
 mod pagination;
+mod playback;
 mod provider;
 mod recommendations;
 mod url_parser;
 
 use accounts::build_client;
-use config::{StoredSession, TIDAL_OAUTH_ROUTE, load_pending_device_code, load_session, register_prefs};
+use config::{
+    StoredSession, TIDAL_OAUTH_ROUTE, load_pending_device_code, load_session, register_prefs,
+};
 use credentials::{OAuthClientCredentials, bundled_credentials};
+
+pub(crate) struct TidalState {
+    pub(crate) credentials: OAuthClientCredentials,
+    pub(crate) pending_device_code: Option<String>,
+    pub(crate) favorite_ids: HashSet<u64>,
+    pub(crate) attempted_covers: HashSet<String>,
+}
 
 pub(crate) struct TidalExtension {
     pub(crate) client: Mutex<TidalClient>,
-    pub(crate) http_client: Client,
-    pub(crate) credentials: Mutex<OAuthClientCredentials>,
-    pub(crate) session: Mutex<Option<StoredSession>>,
-    pub(crate) pending_device_code: Mutex<Option<String>>,
-    pub(crate) favorite_ids: Mutex<HashSet<u64>>,
-    pub(crate) attempted_covers: Mutex<HashSet<String>>,
+    pub(crate) session: Arc<Mutex<Option<StoredSession>>>,
+    pub(crate) state: Mutex<TidalState>,
 }
 
 impl TidalExtension {
@@ -58,27 +61,25 @@ impl TidalExtension {
                 _ => None,
             })
             .unwrap_or_else(bundled_credentials);
+        let session = Arc::new(Mutex::new(saved.clone()));
         let client = match saved {
-            Some(ref s) => build_client(&initial_creds).with_authz(s.to_authz()),
-            None => build_client(&initial_creds),
+            Some(ref s) => build_client(&initial_creds, Arc::clone(&session)).with_authz(s.to_authz()),
+            None => build_client(&initial_creds, Arc::clone(&session)),
         };
         Self {
             client: Mutex::new(client),
-            http_client: Client::new(),
-            credentials: Mutex::new(initial_creds),
-            session: Mutex::new(saved),
-            pending_device_code: Mutex::new(load_pending_device_code()),
-            favorite_ids: Mutex::new(HashSet::new()),
-            attempted_covers: Mutex::new(HashSet::new()),
+            session,
+            state: Mutex::new(TidalState {
+                credentials: initial_creds,
+                pending_device_code: load_pending_device_code(),
+                favorite_ids: HashSet::new(),
+                attempted_covers: HashSet::new(),
+            }),
         }
     }
 }
 
-impl Extension for TidalExtension {}
-impl DatabaseEvents for TidalExtension {}
-impl PlayerEvents for TidalExtension {}
-impl PlayerProvider for TidalExtension {}
-impl PreferenceEvents for TidalExtension {}
+impl_default_traits!(TidalExtension: DatabaseEvents, PlayerEvents, PlayerProvider, PreferenceEvents);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn init() {

@@ -25,8 +25,6 @@ rust_extension(
     icon = "assets/icon.png",
     version = "0.0.2",
     deps = [
-        "@koel_crates//:futures",
-        "@koel_crates//:reqwest",
         "@koel_crates//:serde",
         "@koel_crates//:serde_json",
         "@koel_crates//:urlencoding",

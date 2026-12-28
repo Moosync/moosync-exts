@@ -34,10 +34,10 @@ rust_extension(
     icon = "assets/icon.png",
     version = "0.0.2",
     deps = [
-        "@discord_crates//:bytes",
-        "@discord_crates//:getrandom",
+        "@discord_crates//:base64",
         "@discord_crates//:serde",
         "@discord_crates//:serde_json",
+        "@discord_crates//:url",
     ],
 )
 

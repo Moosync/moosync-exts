@@ -1,34 +1,27 @@
 use moosync_edk::{
-    api, error, info,
+    api::{self, get_secure_or_pref, is_online},
+    error,
+    http::{HttpRequest, request},
+    info,
     types::{
-        Album, Artist, ExtensionAccountDetail, Genre, GetNetworkStatusRequest, InnerSong,
-        PlaybackUrl, Playlist, RequestedPlaylistSongsResponse, SearchResult, SetAccountRequest,
-        Song,
+        Album, Artist, ExtensionAccountDetail, Genre, Playlist, RequestedPlaylistSongsResponse,
+        SearchResult, SetAccountRequest, Song,
     },
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::default::Default;
 
 use crate::error::KoelError;
 use crate::pagination::{
-    KOEL_SLICE_PAGE_SIZE, KoelPageToken, PaginatedEnvelope, SongListResponse,
-    paginate_flat_songs, parse_koel_page_token,
+    KOEL_SLICE_PAGE_SIZE, KoelPageToken, PaginatedEnvelope, SongListResponse, paginate_flat_songs,
+    parse_koel_page_token,
 };
 use crate::utils::{
-    KoelSong, parse_albums, parse_artists, parse_playlists, parse_queryable_songs,
+    KoelAlbum, KoelArtist, KoelPlaylist, KoelPlaylistsResponse, KoelSearchResponse, KoelSong,
+    map_album, map_artist, map_inner_song, map_playlist,
 };
 
 const MAX_PAGED_SONG_LISTS: usize = 4;
-
-pub(crate) fn is_online() -> bool {
-    match api::get_network_status(GetNetworkStatusRequest {}) {
-        Ok(resp) => resp.is_online,
-        Err(err) => {
-            error!("Failed to query network status: {:?}", err);
-            true
-        }
-    }
-}
 
 pub struct KoelClient {
     pub token: Option<String>,
@@ -44,13 +37,13 @@ impl Default for KoelClient {
 }
 
 impl KoelClient {
-    fn send_json_request<T: serde::de::DeserializeOwned>(
+    fn send_json_request<T: DeserializeOwned>(
         &self,
-        method: reqwest::Method,
+        method: &str,
         endpoint: &str,
         use_auth: bool,
-        body: Option<&serde_json::Value>,
-        error: KoelError,
+        body: Option<&Value>,
+        err_kind: KoelError,
     ) -> Result<T, KoelError> {
         let url = if endpoint.starts_with("http") {
             endpoint.to_string()
@@ -61,54 +54,33 @@ impl KoelClient {
                 endpoint.trim_start_matches('/')
             )
         };
-        let mut req = moosync_edk::http::HttpRequest::new(url.clone()).method(method.as_str());
+        let mut req = HttpRequest::new(url.clone()).method(method);
         if use_auth {
             let token = self.token.as_ref().ok_or(KoelError::MissingToken)?;
             req = req.header("Authorization", format!("Bearer {token}"));
         }
         if let Some(json_body) = body {
-            let body_bytes = serde_json::to_vec(json_body)?;
-            req = req
-                .header("Content-Type", "application/json")
-                .body(body_bytes);
+            req = req.json(json_body)?;
         }
-        let resp = moosync_edk::http::request(&req).map_err(|e| {
-            moosync_edk::error!("HTTP request to {} failed: {:?}", url, e);
-            error.clone()
+        let resp = request(&req).map_err(|e| {
+            error!("HTTP request to {url} failed: {e:?}");
+            err_kind.clone()
         })?;
         if !resp.is_success() {
-            moosync_edk::error!(
-                "HTTP request to {} returned non-success status {}",
-                url,
-                resp.status_code
-            );
-            return Err(error);
+            error!("HTTP request to {url} returned non-success status {}", resp.status_code);
+            return Err(err_kind);
         }
-        let data: T = serde_json::from_slice(&resp.body)?;
-        Ok(data)
+        Ok(resp.json()?)
     }
 
     fn map_koel_song(&self, ks: &KoelSong) -> Song {
         Song {
-            song: Some(InnerSong {
-                id: ks.id.clone(),
-                title: ks.title.clone(),
-                lyrics: ks.lyrics.as_deref().and_then(crate::utils::string_to_lyrics),
-                duration: crate::utils::f64_to_duration(ks.length),
-                track_no: ks.track.map(|t| t as f64),
-                year: ks.year.clone().map(|v| v.to_string()),
-                song_cover_path_high: ks.album_cover.clone(),
-                playback_url: ks.id.clone().map(|id| PlaybackUrl {
-                    url: format!("extension://app.moosync.koel/{id}"),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
+            song: Some(map_inner_song(ks)),
             album: Some(Album {
                 album_id: ks.album_id.clone(),
                 album_name: ks.album_name.clone(),
                 album_coverpath_high: ks.album_cover.clone(),
-                year: ks.year.clone().map(|v| v.to_string()),
+                year: ks.year.as_ref().map(ToString::to_string),
                 ..Default::default()
             }),
             artists: vec![Artist {
@@ -116,21 +88,20 @@ impl KoelClient {
                 artist_name: ks.artist_name.clone(),
                 ..Default::default()
             }],
-            genre: if let Some(genre) = ks.genre.clone() {
-                if !genre.is_empty() {
+            genre: ks
+                .genre
+                .as_deref()
+                .filter(|g| !g.is_empty())
+                .map(|g| {
                     vec![Genre {
-                        genre_name: Some(genre),
+                        genre_name: Some(g.to_string()),
                         ..Default::default()
                     }]
-                } else {
-                    vec![]
-                }
-            } else {
-                vec![]
-            },
-            ..Default::default()
+                })
+                .unwrap_or_default(),
         }
     }
+
     pub fn new() -> Self {
         let koel_url = api::get_preference::<String>("koel_instance_url")
             .ok()
@@ -142,10 +113,10 @@ impl KoelClient {
             koel_url,
             paged_song_lists: Vec::new(),
         };
-        if is_online() {
-            if let Err(e) = s.login_and_get_token() {
-                info!("Error getting token {}", e);
-            }
+        if is_online()
+            && let Err(e) = s.login_and_get_token()
+        {
+            info!("Error getting token {e}");
         }
         s
     }
@@ -161,33 +132,27 @@ impl KoelClient {
             self.koel_url = url;
         }
         let email = api::get_preference::<String>("koel_username").ok().flatten();
-        let password = api::get_secure::<String>("koel_password")
-            .ok()
-            .flatten()
-            .or_else(|| api::get_preference::<String>("koel_password").ok().flatten());
+        let password = get_secure_or_pref("koel_password");
 
-        info!("Logging in {:?}", email);
-        if email.is_none() || password.is_none() {
+        info!("Logging in {email:?}");
+        let (Some(username), Some(password)) = (email, password) else {
             return Err(KoelError::MissingToken);
-        }
-        let username = email.unwrap();
-        let password = password.unwrap();
+        };
 
         let body = json!({
             "email": username,
             "password": password
         });
         let v: Value = self.send_json_request(
-            reqwest::Method::POST,
+            "POST",
             "api/me",
             false,
             Some(&body),
             KoelError::MissingToken,
         )?;
 
-        if let Some(token) = v.get("token").and_then(|t| t.as_str()) {
+        if let Some(token) = v.get("token").and_then(Value::as_str) {
             self.token = Some(token.to_string());
-            info!("Setting token {:?}", self.token);
             self.sync_account()?;
             Ok(())
         } else {
@@ -197,38 +162,28 @@ impl KoelClient {
 
     pub fn search(&mut self, term: String) -> Result<SearchResult, KoelError> {
         let url = format!("api/search?q={}", urlencoding::encode(&term));
-        let v: serde_json::Value = self.send_json_request(
-            reqwest::Method::GET,
-            &url,
-            true,
-            None,
-            KoelError::SearchFailure,
-        )?;
-
-        // Songs
-        let songs = v
-            .get("songs")
-            .map(|s| {
-                parse_queryable_songs(s)
-                    .into_iter()
-                    .map(|qs| Song {
-                        song: Some(qs),
-                        ..Default::default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Artists
-        let artists = v.get("artists").map(parse_artists).unwrap_or_default();
-
-        // Albums
-        let albums = v.get("albums").map(parse_albums).unwrap_or_default();
+        let parsed: KoelSearchResponse =
+            self.send_json_request("GET", &url, true, None, KoelError::SearchFailure)?;
 
         Ok(SearchResult {
-            songs,
-            artists,
-            albums,
+            songs: parsed
+                .songs
+                .iter()
+                .map(|ks| Song {
+                    song: Some(map_inner_song(ks)),
+                    ..Default::default()
+                })
+                .collect(),
+            artists: parsed
+                .artists
+                .into_iter()
+                .map(|a| map_artist(a, None))
+                .collect(),
+            albums: parsed
+                .albums
+                .into_iter()
+                .map(|a| map_album(a, None))
+                .collect(),
             ..Default::default()
         })
     }
@@ -242,10 +197,9 @@ impl KoelClient {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let api_url = format!("api/songs/{trimmed}");
         let ks: KoelSong = self.send_json_request(
-            reqwest::Method::GET,
-            &api_url,
+            "GET",
+            &format!("api/songs/{trimmed}"),
             true,
             None,
             KoelError::SearchFailure,
@@ -258,35 +212,15 @@ impl KoelClient {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let api_url = format!("api/albums/{trimmed}");
-        if let Ok(val) = self.send_json_request::<serde_json::Value>(
-            reqwest::Method::GET,
-            &api_url,
+        if let Ok(ka) = self.send_json_request::<KoelAlbum>(
+            "GET",
+            &format!("api/albums/{trimmed}"),
             true,
             None,
             KoelError::SearchFailure,
-        ) {
-            let name = val.get("name").and_then(|v| v.as_str()).map(ToString::to_string);
-            if name.is_some() {
-                return Ok(Some(Album {
-                    album_id: val
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string)
-                        .or_else(|| Some(trimmed.to_string())),
-                    album_name: name,
-                    album_artist: val
-                        .get("artist_name")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string),
-                    album_coverpath_high: val
-                        .get("cover")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string),
-                    year: val.get("year").map(|v| v.to_string()),
-                    ..Default::default()
-                }));
-            }
+        ) && ka.name.is_some()
+        {
+            return Ok(Some(map_album(ka, Some(trimmed))));
         }
         let songs = self.get_songs_by_album_id(trimmed, None)?.songs;
         Ok(songs.into_iter().next().and_then(|s| s.album))
@@ -297,33 +231,21 @@ impl KoelClient {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let api_url = format!("api/artists/{trimmed}");
-        if let Ok(val) = self.send_json_request::<serde_json::Value>(
-            reqwest::Method::GET,
-            &api_url,
+        if let Ok(ka) = self.send_json_request::<KoelArtist>(
+            "GET",
+            &format!("api/artists/{trimmed}"),
             true,
             None,
             KoelError::SearchFailure,
-        ) {
-            let name = val.get("name").and_then(|v| v.as_str()).map(ToString::to_string);
-            if name.is_some() {
-                return Ok(Some(Artist {
-                    artist_id: val
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string)
-                        .or_else(|| Some(trimmed.to_string())),
-                    artist_name: name,
-                    artist_coverpath: val
-                        .get("image")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string),
-                    ..Default::default()
-                }));
-            }
+        ) && ka.name.is_some()
+        {
+            return Ok(Some(map_artist(ka, Some(trimmed))));
         }
         let songs = self.get_songs_by_artist_id(trimmed, None)?.songs;
-        Ok(songs.into_iter().next().and_then(|s| s.artists.into_iter().next()))
+        Ok(songs
+            .into_iter()
+            .next()
+            .and_then(|s| s.artists.into_iter().next()))
     }
 
     pub fn get_playlist_by_id(&mut self, playlist_id: &str) -> Result<Option<Playlist>, KoelError> {
@@ -338,27 +260,17 @@ impl KoelClient {
         {
             return Ok(Some(found));
         }
-        let api_url = format!("api/playlists/{trimmed}");
-        let val: serde_json::Value = self.send_json_request(
-            reqwest::Method::GET,
-            &api_url,
+        let pl: KoelPlaylist = self.send_json_request(
+            "GET",
+            &format!("api/playlists/{trimmed}"),
             true,
             None,
             KoelError::PlaylistError,
         )?;
-        let Some(name) = val.get("name").and_then(|v| v.as_str()) else {
+        if pl.name.is_none() {
             return Ok(None);
-        };
-        Ok(Some(Playlist {
-            playlist_id: val
-                .get("id")
-                .map(|v| v.to_string().replace('"', ""))
-                .or_else(|| Some(trimmed.to_string())),
-            playlist_name: name.to_string(),
-            extension: Some("koel".to_string()),
-            library_item: Some(true),
-            ..Default::default()
-        }))
+        }
+        Ok(Some(map_playlist(pl, Some(trimmed))))
     }
 
     fn get_cached_song_list(&self, key: &str) -> Option<&[Song]> {
@@ -419,7 +331,7 @@ impl KoelClient {
         };
 
         let resp: SongListResponse<KoelSong> =
-            self.send_json_request(reqwest::Method::GET, &url, true, None, err)?;
+            self.send_json_request("GET", &url, true, None, err)?;
         match resp {
             SongListResponse::Paginated(envelope) => {
                 let has_more = envelope.has_more();
@@ -488,7 +400,7 @@ impl KoelClient {
                 package_name: "koel".into(),
                 name: "Koel".into(),
                 bg_color: "#2196f3".into(),
-                icon: "".into(),
+                icon: String::new(),
                 logged_in: self.token.is_some(),
                 username: self.username.clone(),
             }),
@@ -507,28 +419,21 @@ impl KoelClient {
             self.token = None;
             self.paged_song_lists.clear();
             self.sync_account()?;
-            return Ok("".into());
+            return Ok(String::new());
         }
 
         self.login_and_get_token()?;
-        Ok("".into())
+        Ok(String::new())
     }
 
     pub fn get_playlists(&mut self) -> Result<Vec<Playlist>, KoelError> {
-        let v: serde_json::Value = self.send_json_request(
-            reqwest::Method::GET,
-            "api/playlists",
-            true,
-            None,
-            KoelError::PlaylistError,
-        )?;
-        // Koel returns either { "playlists": [...] } or just an array
-        let playlists = v
-            .get("playlists")
-            .or(Some(&v))
-            .ok_or(KoelError::Other("Missing playlists field".into()))?;
-
-        let mut result: Vec<Playlist> = parse_playlists(playlists);
+        let resp: KoelPlaylistsResponse =
+            self.send_json_request("GET", "api/playlists", true, None, KoelError::PlaylistError)?;
+        let mut result: Vec<Playlist> = resp
+            .into_vec()
+            .into_iter()
+            .map(|p| map_playlist(p, None))
+            .collect();
 
         result.insert(
             0,
@@ -570,16 +475,9 @@ impl KoelClient {
             _ => 1,
         };
 
-        info!("Got page {}, {:?}", page, next_page_token);
-
         let url = format!("api/songs?page={page}");
-        let songs_response: PaginatedEnvelope<KoelSong> = self.send_json_request(
-            reqwest::Method::GET,
-            &url,
-            true,
-            None,
-            KoelError::SearchFailure,
-        )?;
+        let songs_response: PaginatedEnvelope<KoelSong> =
+            self.send_json_request("GET", &url, true, None, KoelError::SearchFailure)?;
         let has_more = songs_response.has_more();
         let songs: Vec<Song> = songs_response
             .data
@@ -596,61 +494,49 @@ impl KoelClient {
     pub fn handle_custom_request(&self, url: String) -> Result<String, KoelError> {
         let id = url.replace("extension://app.moosync.koel/", "");
         if let Some(token) = &self.token {
-            Ok(format!("{}/play/{}?t={}", self.koel_url, id, token))
+            Ok(format!("{}/play/{id}?t={token}", self.koel_url))
         } else {
             Err(KoelError::MissingToken)
         }
     }
 
-    /// Search for an album by name, and if an exact match is found,
-    /// return its songs (with pagination support if available) and the next page token.
     pub fn get_songs_by_album_name(
         &mut self,
         album_name: &str,
         next_page_token: Option<String>,
     ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
-        // 1. Search for the album
         let search_result = self.search(album_name.to_string())?;
-        let album = search_result
+        let Some(album_id) = search_result
             .albums
             .iter()
-            .find(|a| a.album_name.as_deref() == Some(album_name));
-        let album_id = match album.and_then(|a| a.album_id.clone()) {
-            Some(id) => id,
-            None => {
-                // No exact match found
-                return Ok(RequestedPlaylistSongsResponse {
-                    songs: vec![],
-                    next_page_token: None,
-                });
-            }
+            .find(|a| a.album_name.as_deref() == Some(album_name))
+            .and_then(|a| a.album_id.clone())
+        else {
+            return Ok(RequestedPlaylistSongsResponse {
+                songs: vec![],
+                next_page_token: None,
+            });
         };
 
         self.get_songs_by_album_id(&album_id, next_page_token)
     }
 
-    /// Search for an artist by name, and if an exact match is found,
-    /// return their songs (with pagination support if available) and the next page token.
     pub fn get_songs_by_artist_name(
         &mut self,
         artist_name: &str,
         next_page_token: Option<String>,
     ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
-        // 1. Search for the artist
         let search_result = self.search(artist_name.to_string())?;
-        let artist = search_result
+        let Some(artist_id) = search_result
             .artists
             .iter()
-            .find(|a| a.artist_name.as_deref() == Some(artist_name));
-        let artist_id = match artist.and_then(|a| a.artist_id.clone()) {
-            Some(id) => id,
-            None => {
-                // No exact match found
-                return Ok(RequestedPlaylistSongsResponse {
-                    songs: vec![],
-                    next_page_token: None,
-                });
-            }
+            .find(|a| a.artist_name.as_deref() == Some(artist_name))
+            .and_then(|a| a.artist_id.clone())
+        else {
+            return Ok(RequestedPlaylistSongsResponse {
+                songs: vec![],
+                next_page_token: None,
+            });
         };
 
         self.get_songs_by_artist_id(&artist_id, next_page_token)

@@ -5,7 +5,18 @@ use moosync_edk::types::{
     Album, Artist, Duration, Genre, InnerSong, LyricLine, Lyrics, PlaybackUrl, Playlist, Song,
     SongType,
 };
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
+
+const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+pub fn encode_component(value: &str) -> String {
+    utf8_percent_encode(value, URI_COMPONENT).to_string()
+}
 
 pub const PACKAGE_NAME: &str = "app.moosync.jellyfin";
 pub const CLIENT_NAME: &str = "Moosync";
@@ -147,11 +158,11 @@ pub fn build_stream_url(
     quality: AudioQuality,
 ) -> String {
     let base = base_url.trim_end_matches('/');
-    let id = urlencoding::encode(item_id);
-    let tok = urlencoding::encode(token);
+    let id = encode_component(item_id);
+    let tok = encode_component(token);
     if let Some(max_bitrate) = quality.max_bitrate_bps() {
-        let uid = urlencoding::encode(user_id);
-        let dev = urlencoding::encode(device_id);
+        let uid = encode_component(user_id);
+        let dev = encode_component(device_id);
         format!(
             "{base}/Audio/{id}/universal?UserId={uid}&DeviceId={dev}&MaxStreamingBitrate={max_bitrate}&Container=opus,mp3,aac,m4a,flac,wav,ogg&TranscodingContainer=mp3&TranscodingProtocol=http&AudioCodec=mp3&api_key={tok}"
         )
@@ -170,22 +181,22 @@ pub fn build_image_url(
     let base = base_url.trim_end_matches('/');
     let mut url = format!(
         "{base}/Items/{}/Images/{}?maxWidth={max_width}",
-        urlencoding::encode(item_id),
-        urlencoding::encode(image_type)
+        encode_component(item_id),
+        encode_component(image_type)
     );
     if let Some(t) = tag.filter(|s| !s.is_empty()) {
         url.push_str("&tag=");
-        url.push_str(&urlencoding::encode(t));
+        url.push_str(&encode_component(t));
     }
     url
 }
 
 pub fn build_remote_url(base_url: &str, item_id: &str, server_id: Option<&str>) -> String {
     let base = base_url.trim_end_matches('/');
-    let mut url = format!("{base}/web/index.html#!/details?id={}", urlencoding::encode(item_id));
+    let mut url = format!("{base}/web/index.html#!/details?id={}", encode_component(item_id));
     if let Some(sid) = server_id.filter(|s| !s.is_empty()) {
         url.push_str("&serverId=");
-        url.push_str(&urlencoding::encode(sid));
+        url.push_str(&encode_component(sid));
     }
     url
 }

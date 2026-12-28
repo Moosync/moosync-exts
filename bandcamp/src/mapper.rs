@@ -17,14 +17,6 @@ pub const VIRTUAL_COLLECTION_ID: &str = "virtual:collection";
 pub const VIRTUAL_WISHLIST_ID: &str = "virtual:wishlist";
 pub const VIRTUAL_FOLLOWING_ID: &str = "virtual:following";
 
-pub fn art_id_url(art_id: u64, size_code: u8) -> String {
-    format!("https://f4.bcbits.com/img/a{art_id}_{size_code}.jpg")
-}
-
-pub fn image_id_url(image_id: u64, size_code: u8) -> String {
-    format!("https://f4.bcbits.com/img/{image_id}_{size_code}.jpg")
-}
-
 pub fn bc_album_cover_high(album: &BcAlbum) -> Option<String> {
     album.image.get_with_resolution(ImageResolution::Px1200)
 }

@@ -1,14 +1,11 @@
-use core::{fmt, str};
+use core::fmt;
 use std::collections::HashMap;
 
 use md5::{Digest, Md5};
-use moosync_edk::{
-    api, error, http, info, types::Song, MoosyncResult,
-};
-use regex::Regex;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use moosync_edk::{MoosyncResult, api, error, http, info, types::Song};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 const BASE_URL: &str = "http://ws.audioscrobbler.com/2.0";
 
@@ -49,21 +46,38 @@ enum ApiMethod {
 }
 
 impl fmt::Display for ApiMethod {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let parsed_session = match self {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
             ApiMethod::GetSession(_) => "auth.getSession",
             ApiMethod::Scrobble(_) => "track.scrobble",
             ApiMethod::UpdateNowPlaying(_) => "track.updateNowPlaying",
         };
-        write!(f, "{}", parsed_session)
+        write!(f, "{name}")
     }
 }
 
+fn extract_token(callback: &str) -> Option<String> {
+    let query = Url::parse(callback)
+        .ok()
+        .and_then(|u| u.query().map(str::to_string))
+        .or_else(|| callback.split_once('?').map(|(_, q)| q.to_string()))
+        .or_else(|| callback.strip_prefix('&').map(str::to_string))?;
+
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(k, v)| k.eq_ignore_ascii_case("token") && !v.is_empty())
+        .map(|(_, v)| v.into_owned())
+}
+
 impl Client {
-    fn get_method<T>(&self, method: ApiMethod) -> MoosyncResult<T>
-    where
-        T: DeserializeOwned + for<'de> Deserialize<'de>,
-    {
+    pub fn new(api_key: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            secret: secret.into(),
+            session: None,
+        }
+    }
+
+    fn get_method<T: DeserializeOwned>(&self, method: ApiMethod) -> MoosyncResult<T> {
         let http_method = match method {
             ApiMethod::GetSession(_) => "GET",
             ApiMethod::UpdateNowPlaying(_) | ApiMethod::Scrobble(_) => "POST",
@@ -96,28 +110,19 @@ impl Client {
             }
         }
 
-        params = params.into_iter().filter(|a| !a.1.is_empty()).collect();
-
-        let mut url = Url::parse(BASE_URL).unwrap();
+        params.retain(|_, v| !v.is_empty());
 
         let sig = self.get_sig(&params);
         params.insert("api_sig".to_string(), sig);
 
-        let (url, body) = if http_method == "GET" {
-            let query_string = params
-                .into_iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect::<Vec<String>>()
-                .join("&");
-            url.set_query(Some(query_string.as_str()));
-            (url, None)
+        let mut url = Url::parse(BASE_URL).map_err(|e| format!("Invalid Last.fm base URL: {e}"))?;
+        let body = if http_method == "GET" {
+            url.query_pairs_mut().extend_pairs(&params);
+            None
         } else {
-            let body = params
-                .into_iter()
-                .map(|p| format!("{}={}", p.0, urlencoding::encode(&p.1)))
-                .collect::<Vec<String>>()
-                .join("&");
-            (url, Some(body))
+            let mut serializer = form_urlencoded::Serializer::new(String::new());
+            serializer.extend_pairs(&params);
+            Some(serializer.finish())
         };
 
         info!("Calling URL {}", url);
@@ -137,35 +142,29 @@ impl Client {
             .into());
         }
 
-        let parsed: T = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("Failed to parse response: {e}"))?;
-        Ok(parsed)
+        resp.json::<T>()
+            .map_err(|e| format!("Failed to parse response: {e}").into())
     }
 
     fn get_sig(&self, params: &HashMap<String, String>) -> String {
-        let mut sig_raw = String::new();
-
         let mut keys: Vec<&String> = params
             .keys()
             .filter(|&k| k != "format" && k != "callback" && k != "cb")
             .collect();
         keys.sort();
-        // Iterate through the HashMap, processing only the valid keys
+
+        let mut sig_raw = String::new();
         for key in keys {
             if let Some(value) = params.get(key) {
-                sig_raw.push_str(&format!("{}{}", key, value));
+                sig_raw.push_str(key);
+                sig_raw.push_str(value);
             }
         }
-
-        let sig_raw = format!("{}{}", sig_raw, self.secret);
+        sig_raw.push_str(&self.secret);
 
         let mut hasher = Md5::new();
-        hasher.update(sig_raw.clone());
-        let res = hasher.finalize();
-
-        let ret = format!("{:X}", res);
-        info!("Calculating signature for {}: {}", sig_raw, ret);
-        ret
+        hasher.update(sig_raw.as_bytes());
+        format!("{:X}", hasher.finalize())
     }
 
     pub fn login(&self) -> String {
@@ -180,29 +179,18 @@ impl Client {
     }
 
     pub fn authorize(&mut self, code: String) -> MoosyncResult<Session> {
-        let re = Regex::new(r"(?i)[?&]token=([^&]+)").unwrap();
-        if let Some(token) = re.captures(&code) {
-            let token = &token[1];
-            info!("Got token {}", token);
+        let token = extract_token(&code).ok_or("Invalid token")?;
+        info!("Authorizing Last.fm session with callback token");
 
-            return match self
-                .get_method::<GetSessionResponse>(ApiMethod::GetSession(token.to_string()))
-            {
-                Ok(method) => {
-                    self.session = Some(method.session.clone());
-                    Ok(method.session)
-                }
-                Err(e) => Err(format!("Error while authorizing: {}", e).into()),
-            };
-        }
-        Err("Invalid token".into())
+        let resp = self
+            .get_method::<GetSessionResponse>(ApiMethod::GetSession(token))
+            .map_err(|e| format!("Error while authorizing: {e}"))?;
+        self.session = Some(resp.session.clone());
+        Ok(resp.session)
     }
 
     pub fn get_username(&self) -> Option<String> {
-        if let Some(session) = &self.session {
-            return Some(session.name.clone());
-        }
-        None
+        self.session.as_ref().map(|session| session.name.clone())
     }
 
     pub fn set_session(&mut self, session: Session) {
@@ -210,92 +198,55 @@ impl Client {
     }
 
     fn get_scrobble_data(&self, song: Song) -> MoosyncResult<ScrobbleData> {
-        if let Some(session) = &self.session {
-            let artist = song
-                .artists
-                .first()
-                .map(|a| a.artist_name.clone())
-                .flatten()
-                .unwrap_or("unknown".to_string());
-            let track = song
-                .song
-                .clone()
-                .and_then(|s| s.title)
-                .unwrap_or("unknown".to_string());
-            let timestamp = api::system_time(moosync_edk::types::SystemTimeRequest {})
-                .map(|r| r.timestamp)
-                .unwrap_or(0)
-                - 20;
-            let sk = session.key.clone();
-            let album = song.album.clone().and_then(|a| a.album_name);
-            let duration = song.song.clone().and_then(|s| s.duration).map(|d| {
-                d.seconds as f64 + (d.nanos as f64 / 1e9)
-            });
-            let album_artist = song.album.and_then(|a| a.album_artist);
+        let Some(session) = &self.session else {
+            return Err("User not logged in".into());
+        };
 
-            return Ok(ScrobbleData {
-                artist,
-                track,
-                timestamp,
-                sk,
-                album,
-                duration,
-                album_artist,
-                ..Default::default()
-            });
-        }
-        Err("User not logged in".into())
+        let artist = song
+            .artists
+            .first()
+            .and_then(|a| a.artist_name.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let (track, duration) = match song.song {
+            Some(inner) => (
+                inner.title.unwrap_or_else(|| "unknown".to_string()),
+                inner
+                    .duration
+                    .map(|d| d.seconds as f64 + (d.nanos as f64 / 1e9)),
+            ),
+            None => ("unknown".to_string(), None),
+        };
+        let (album, album_artist) = match song.album {
+            Some(album) => (album.album_name, album.album_artist),
+            None => (None, None),
+        };
+        let timestamp = api::unix_timestamp().unwrap_or(0).saturating_sub(20);
+
+        Ok(ScrobbleData {
+            artist,
+            track,
+            timestamp,
+            sk: session.key.clone(),
+            album,
+            duration,
+            album_artist,
+            ..Default::default()
+        })
     }
 
     pub fn scrobble(&self, song: Song) {
-        if let Ok(scrobble_data) = self.get_scrobble_data(song) {
-            if let Err(e) = self.get_method::<Value>(ApiMethod::Scrobble(scrobble_data)) {
-                error!("Failed to scrobble track {}", e);
-            }
+        if let Ok(scrobble_data) = self.get_scrobble_data(song)
+            && let Err(e) = self.get_method::<Value>(ApiMethod::Scrobble(scrobble_data))
+        {
+            error!("Failed to scrobble track {}", e);
         }
     }
 
     pub fn set_now_playing(&self, song: Song) {
-        if let Ok(scrobble_data) = self.get_scrobble_data(song) {
-            if let Err(e) = self.get_method::<Value>(ApiMethod::UpdateNowPlaying(scrobble_data)) {
-                error!("Failed to update now playing track {}", e);
-            }
-        }
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct Builder {
-    api_key: Option<String>,
-    secret: Option<String>,
-}
-
-impl Builder {
-    pub fn new() -> Self {
-        Self {
-            ..Default::default()
-        }
-    }
-
-    pub fn with_api_key(&self, api_key: impl Into<String>) -> Self {
-        Self {
-            api_key: Some(api_key.into()),
-            secret: self.secret.clone(),
-        }
-    }
-
-    pub fn with_secret(&self, secret: impl Into<String>) -> Self {
-        Self {
-            api_key: self.api_key.clone(),
-            secret: Some(secret.into()),
-        }
-    }
-
-    pub fn build(&self) -> Client {
-        Client {
-            api_key: self.api_key.clone().unwrap(),
-            secret: self.secret.clone().unwrap(),
-            session: None,
+        if let Ok(scrobble_data) = self.get_scrobble_data(song)
+            && let Err(e) = self.get_method::<Value>(ApiMethod::UpdateNowPlaying(scrobble_data))
+        {
+            error!("Failed to update now playing track {}", e);
         }
     }
 }

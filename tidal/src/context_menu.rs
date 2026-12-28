@@ -3,7 +3,7 @@
 use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
-    api::{ContextMenu, Provider, set_cache_with_ttl},
+    api::{ContextMenu, Provider},
     types::{
         ContextMenuActionRequest, ContextMenuActionResponse, ContextMenuReturnType,
         RequestedPlaylistContextMenuRequest, RequestedPlaylistContextMenuResponse,
@@ -13,9 +13,8 @@ use moosync_edk::{
 };
 
 use crate::TidalExtension;
-use crate::cache_keys::{self, LIST_CACHE_TTL_SECS};
 use crate::mapper::VIRTUAL_FAVORITE_TRACKS_ID;
-use crate::matching::{PACKAGE_NAME, PACKAGE_PREFIX, parse_playlist_id, parse_track_id, strip_package_prefix};
+use crate::matching::{PACKAGE_NAME, PACKAGE_PREFIX, parse_track_id, strip_package_prefix};
 
 const ACTION_FAV_ADD_PREFIX: &str = "fav_add:";
 const ACTION_FAV_REMOVE_PREFIX: &str = "fav_remove:";
@@ -45,7 +44,7 @@ impl ContextMenu for TidalExtension {
             return Ok(RequestedSongContextMenuResponse { menu: None });
         }
 
-        let is_fav = self.favorite_ids.lock().unwrap().contains(&track_id);
+        let is_fav = self.state.lock().unwrap().favorite_ids.contains(&track_id);
         let (name, prefix) = if is_fav {
             ("Remove from TIDAL Favorites", ACTION_FAV_REMOVE_PREFIX)
         } else {
@@ -69,10 +68,11 @@ impl ContextMenu for TidalExtension {
         };
         let raw_id = playlist.playlist_id.as_deref().unwrap_or("");
         let clean_id = strip_package_prefix(raw_id);
-        let is_tidal = clean_id == VIRTUAL_FAVORITE_TRACKS_ID
-            || playlist.extension.as_deref() == Some(PACKAGE_NAME)
-            || raw_id.starts_with(PACKAGE_PREFIX);
-        if !is_tidal || parse_playlist_id(clean_id).is_none() || self.session.lock().unwrap().is_none() {
+        let is_tidal = !clean_id.is_empty()
+            && (clean_id == VIRTUAL_FAVORITE_TRACKS_ID
+                || playlist.extension.as_deref() == Some(PACKAGE_NAME)
+                || raw_id.starts_with(PACKAGE_PREFIX));
+        if !is_tidal || self.session.lock().unwrap().is_none() {
             return Ok(RequestedPlaylistContextMenuResponse { menu: None });
         }
         Ok(RequestedPlaylistContextMenuResponse {
@@ -98,7 +98,7 @@ impl ContextMenu for TidalExtension {
                 block_on(client.add_favorite_track(track_id))
                     .map_err(|e| format!("Failed to add TIDAL favorite: {e}"))?;
             }
-            self.favorite_ids.lock().unwrap().insert(track_id);
+            self.state.lock().unwrap().favorite_ids.insert(track_id);
             return Ok(ContextMenuActionResponse {});
         }
         if let Some(id_str) = action.strip_prefix(ACTION_FAV_REMOVE_PREFIX) {
@@ -110,17 +110,15 @@ impl ContextMenu for TidalExtension {
                 block_on(client.remove_favorite_track(track_id))
                     .map_err(|e| format!("Failed to remove TIDAL favorite: {e}"))?;
             }
-            self.favorite_ids.lock().unwrap().remove(&track_id);
+            self.state.lock().unwrap().favorite_ids.remove(&track_id);
             return Ok(ContextMenuActionResponse {});
         }
         if let Some(playlist_id) = action.strip_prefix(ACTION_REFRESH_PLAYLIST_PREFIX) {
-            let resp = self.requested_playlist_songs(RequestedPlaylistSongsRequest {
+            self.requested_playlist_songs(RequestedPlaylistSongsRequest {
                 id: playlist_id.to_string(),
                 refresh: true,
                 page_token: None,
             })?;
-            let key = cache_keys::playlist_songs(playlist_id, None);
-            let _ = set_cache_with_ttl(&key, &resp, Some(LIST_CACHE_TTL_SECS));
             return Ok(ContextMenuActionResponse {});
         }
         Err(format!("Unknown TIDAL context menu action: {action}").into())

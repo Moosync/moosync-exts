@@ -1,14 +1,12 @@
-use moosync_edk::MoosyncError;
 use std::fmt;
+
+use moosync_edk::MoosyncError;
 
 /// Custom error type for the Koel extension.
 #[derive(Debug, Clone)]
 pub enum KoelError {
-    Http(String),
     Json(String),
     MissingToken,
-    NoUsername,
-    NoPassword,
     PlaylistError,
     PlaylistContentError,
     SearchFailure,
@@ -18,12 +16,9 @@ pub enum KoelError {
 impl fmt::Display for KoelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KoelError::Http(e) => write!(f, "HTTP error: {e}"),
             KoelError::Json(e) => write!(f, "JSON error: {e}"),
             KoelError::Other(e) => write!(f, "Other error: {e}"),
             KoelError::MissingToken => write!(f, "Missing auth token"),
-            KoelError::NoUsername => write!(f, "Missing username for koel"),
-            KoelError::NoPassword => write!(f, "Missing password for koel"),
             KoelError::PlaylistError => write!(f, "Could not fetch playlists"),
             KoelError::PlaylistContentError => write!(f, "Could not fetch playlist content"),
             KoelError::SearchFailure => write!(f, "Failed to search"),
@@ -39,27 +34,14 @@ impl From<KoelError> for MoosyncError {
     }
 }
 
-// Convenience conversions for common error types
-impl From<reqwest::Error> for KoelError {
-    fn from(e: reqwest::Error) -> Self {
-        KoelError::Http(e.to_string())
-    }
-}
-
 impl From<serde_json::Error> for KoelError {
     fn from(e: serde_json::Error) -> Self {
         KoelError::Json(e.to_string())
     }
 }
 
-impl From<std::io::Error> for KoelError {
-    fn from(e: std::io::Error) -> Self {
-        KoelError::Other(e.to_string())
-    }
-}
-
-impl From<moosync_edk::MoosyncError> for KoelError {
-    fn from(e: moosync_edk::MoosyncError) -> Self {
+impl From<MoosyncError> for KoelError {
+    fn from(e: MoosyncError) -> Self {
         KoelError::Other(e.to_string())
     }
 }

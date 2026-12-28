@@ -2,12 +2,12 @@
 
 use moosync_edk::{
     MoosyncResult,
-    api::{delete_secure, get_preference, get_secure, register_user_preference, set_secure},
-    error,
-    types::{
-        PreferenceItem, PreferenceType, PreferenceValue, RegisterUserPreferenceRequest,
-        preference_value,
+    api::{
+        delete_secure, get_bool_pref, get_secure, register_user_preference, set_secure,
+        text_input_pref, toggle_pref,
     },
+    error,
+    types::RegisterUserPreferenceRequest,
 };
 
 use crate::url_parser::extract_identity_cookie;
@@ -24,23 +24,15 @@ pub const PREF_IDENTITY_COOKIE: &str = "bandcamp_identity_cookie";
 pub const PREF_CROSS_PROVIDER_METADATA: &str = "bandcamp_cross_provider_metadata";
 pub const PREF_FALLBACK_PLAYBACK: &str = "bandcamp_fallback_playback";
 
-pub fn is_pref_key(key: &str, name: &str) -> bool {
-    key == name
-        || key
-            .strip_suffix(name)
-            .is_some_and(|prefix| prefix.ends_with(':'))
-}
-
 pub fn register_prefs() -> MoosyncResult<()> {
     register_user_preference(RegisterUserPreferenceRequest {
         prefs: vec![
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                id: PREF_IDENTITY_COOKIE.into(),
-                title: "Identity Cookie".into(),
-                subtitle: "Optional Bandcamp identity cookie for manual login fallback".into(),
-                ..Default::default()
-            },
+            text_input_pref(
+                PREF_IDENTITY_COOKIE,
+                "Identity Cookie",
+                "Optional Bandcamp identity cookie for manual login fallback",
+                None,
+            ),
             toggle_pref(
                 PREF_CROSS_PROVIDER_METADATA,
                 "Cross-Provider Cover Art & Lyrics",
@@ -84,26 +76,4 @@ pub fn cross_provider_metadata_enabled() -> bool {
 
 pub fn fallback_playback_enabled() -> bool {
     get_bool_pref(PREF_FALLBACK_PLAYBACK, false)
-}
-
-fn get_bool_pref(key: &str, default: bool) -> bool {
-    get_preference::<bool>(key)
-        .ok()
-        .flatten()
-        .unwrap_or(default)
-}
-
-fn toggle_pref(id: &str, title: &str, subtitle: &str, default: bool) -> PreferenceItem {
-    let val = PreferenceValue {
-        value: Some(preference_value::Value::BoolValue(default)),
-    };
-    PreferenceItem {
-        pref_type: PreferenceType::ToggleGroup as i32,
-        id: id.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        default: Some(val.clone()),
-        value: Some(val),
-        ..Default::default()
-    }
 }

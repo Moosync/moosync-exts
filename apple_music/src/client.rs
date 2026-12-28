@@ -65,27 +65,40 @@ impl AppleMusicClient {
         Ok(())
     }
 
-    fn get_me_json(downloader: &AppleMusicDownloader, path: &str) -> MoosyncResult<JsonValue> {
-        let token = downloader.media_user_token();
-        if token.is_empty() {
-            return Err("Not logged in".into());
+    fn fetch_amp_json(
+        downloader: &AppleMusicDownloader,
+        url: &str,
+        require_user_token: bool,
+        allow_not_found_none: bool,
+        label: &str,
+    ) -> MoosyncResult<Option<JsonValue>> {
+        let mut request = downloader.client().get(url);
+        if require_user_token {
+            let token = downloader.media_user_token();
+            if token.trim().is_empty() {
+                return Err("Not logged in".into());
+            }
+            request = request.header(MUSIC_USER_TOKEN_HEADER, token);
         }
-        let url = format!("{AMP_API_URL}{path}");
-        let resp = block_on(
-            downloader
-                .client()
-                .get(&url)
-                .header(MUSIC_USER_TOKEN_HEADER, token)
-                .send(),
-        )
-        .map_err(|e| format!("Apple Music request to {path} failed: {e}"))?;
+        let resp = block_on(request.send())
+            .map_err(|e| format!("Apple Music request to {label} failed: {e}"))?;
         let status = resp.status();
+        if allow_not_found_none && status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !status.is_success() {
             let body = block_on(resp.text()).unwrap_or_default();
-            return Err(format!("Apple Music {path} returned {status}: {body}").into());
+            return Err(format!("Apple Music {label} returned {status}: {body}").into());
         }
-        block_on(resp.json::<JsonValue>())
-            .map_err(|e| format!("Failed to parse JSON from {path}: {e}").into())
+        let json = block_on(resp.json::<JsonValue>())
+            .map_err(|e| format!("Failed to parse JSON from {label}: {e}"))?;
+        Ok(Some(json))
+    }
+
+    fn get_me_json(downloader: &AppleMusicDownloader, path: &str) -> MoosyncResult<JsonValue> {
+        let url = format!("{AMP_API_URL}{path}");
+        Self::fetch_amp_json(downloader, &url, true, false, path)?
+            .ok_or_else(|| format!("Empty response from {path}").into())
     }
 
     pub fn get_username(&self) -> Option<String> {
@@ -117,27 +130,16 @@ impl AppleMusicClient {
         default_limit: usize,
     ) -> MoosyncResult<(Vec<JsonValue>, Option<String>)> {
         let url = format!("{AMP_API_URL}{path}");
-        let mut request = downloader.client().get(&url);
-        if require_user_token {
-            let token = downloader.media_user_token();
-            if token.trim().is_empty() {
-                return Err("Not logged in".into());
-            }
-            request = request.header(MUSIC_USER_TOKEN_HEADER, token);
-        }
-
-        let resp = block_on(request.send())
-            .map_err(|e| format!("Apple Music request to {path} failed: {e}"))?;
-        let status = resp.status();
-        if allow_not_found_empty && status == reqwest::StatusCode::NOT_FOUND {
+        let Some(json) = Self::fetch_amp_json(
+            downloader,
+            &url,
+            require_user_token,
+            allow_not_found_empty,
+            path,
+        )?
+        else {
             return Ok((Vec::new(), None));
-        }
-        if !status.is_success() {
-            let body = block_on(resp.text()).unwrap_or_default();
-            return Err(format!("Apple Music {path} returned {status}: {body}").into());
-        }
-        let json = block_on(resp.json::<JsonValue>())
-            .map_err(|e| format!("Failed to parse JSON from {path}: {e}"))?;
+        };
         let items = json["data"].as_array().cloned().unwrap_or_default();
         let next = extract_next_page_token(
             json["next"].as_str(),
@@ -206,15 +208,10 @@ impl AppleMusicClient {
         )
         .map_err(|e| format!("Failed to build Apple Music search URL: {e}"))?;
 
-        let resp = block_on(downloader.client().get(url.as_str()).send())
-            .map_err(|e| format!("Apple Music catalog search failed: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = block_on(resp.text()).unwrap_or_default();
-            return Err(format!("Apple Music search returned {status}: {body}").into());
-        }
-        let json = block_on(resp.json::<JsonValue>())
-            .map_err(|e| format!("Failed to parse Apple Music search response: {e}"))?;
+        let Some(json) = Self::fetch_amp_json(&downloader, url.as_str(), false, false, "search")?
+        else {
+            return Ok(Vec::new());
+        };
         let candidates = json["results"]["songs"]["data"]
             .as_array()
             .map(|items| items.iter().filter_map(candidate_from_search_json).collect())
@@ -254,23 +251,16 @@ impl AppleMusicClient {
 
     pub fn get_album(&self, id: &str) -> MoosyncResult<Option<Album>> {
         let downloader = self.downloader.lock().unwrap();
-        let store_front = downloader.store_front();
-        let url = format!("{AMP_API_URL}/v1/catalog/{store_front}/albums/{id}");
-        let res = match block_on(downloader.client().get(&url).send()) {
-            Ok(resp) => resp,
+        let url = format!(
+            "{AMP_API_URL}/v1/catalog/{}/albums/{id}",
+            downloader.store_front()
+        );
+        let body = match Self::fetch_amp_json(&downloader, &url, false, false, &format!("album {id}"))
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
             Err(e) => {
-                warn!("Failed to fetch album {}: {:?}", id, e);
-                return Ok(None);
-            }
-        };
-        if !res.status().is_success() {
-            warn!("Apple Music album lookup {} returned {}", id, res.status());
-            return Ok(None);
-        }
-        let body: JsonValue = match block_on(res.json()) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Failed to parse album {} response: {:?}", id, e);
+                warn!("Failed to fetch album {id}: {e}");
                 return Ok(None);
             }
         };
@@ -310,34 +300,17 @@ impl AppleMusicClient {
                 false,
             )
         };
-        let mut request = downloader.client().get(&url);
-        if needs_auth {
-            let token = downloader.media_user_token();
-            if token.trim().is_empty() {
-                warn!("Cannot fetch library playlist {id}: not logged in");
-                return Ok(None);
-            }
-            request = request.header(MUSIC_USER_TOKEN_HEADER, token);
-        }
-        let res = match block_on(request.send()) {
-            Ok(resp) => resp,
+        let body = match Self::fetch_amp_json(
+            &downloader,
+            &url,
+            needs_auth,
+            false,
+            &format!("playlist {id}"),
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
             Err(e) => {
-                warn!("Failed to fetch playlist {}: {:?}", id, e);
-                return Ok(None);
-            }
-        };
-        if !res.status().is_success() {
-            warn!(
-                "Apple Music playlist lookup {} returned {}",
-                id,
-                res.status()
-            );
-            return Ok(None);
-        }
-        let body: JsonValue = match block_on(res.json()) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Failed to parse playlist {} response: {:?}", id, e);
+                warn!("Failed to fetch playlist {id}: {e}");
                 return Ok(None);
             }
         };
@@ -346,23 +319,16 @@ impl AppleMusicClient {
 
     pub fn get_artist(&self, id: &str) -> MoosyncResult<Option<Artist>> {
         let downloader = self.downloader.lock().unwrap();
-        let store_front = downloader.store_front();
-        let url = format!("{AMP_API_URL}/v1/catalog/{store_front}/artists/{id}");
-        let res = match block_on(downloader.client().get(&url).send()) {
-            Ok(resp) => resp,
+        let url = format!(
+            "{AMP_API_URL}/v1/catalog/{}/artists/{id}",
+            downloader.store_front()
+        );
+        let body = match Self::fetch_amp_json(&downloader, &url, false, false, &format!("artist {id}"))
+        {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
             Err(e) => {
-                warn!("Failed to fetch artist {}: {:?}", id, e);
-                return Ok(None);
-            }
-        };
-        if !res.status().is_success() {
-            warn!("Apple Music artist lookup {} returned {}", id, res.status());
-            return Ok(None);
-        }
-        let body: JsonValue = match block_on(res.json()) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Failed to parse artist {} response: {:?}", id, e);
+                warn!("Failed to fetch artist {id}: {e}");
                 return Ok(None);
             }
         };

@@ -13,8 +13,9 @@ use moosync_edk::{
     warn,
 };
 
+use super::SoloistPlayer;
 use super::protocol::{SoloistWsCommand, SoloistWsResponse};
-use super::runtime::{SOLOIST_DEVICE_NAME, SoloistRuntime};
+use super::runtime::SOLOIST_DEVICE_NAME;
 use super::state::SoloistAction;
 
 pub(super) fn emit_player_event(event: player_event::Event) {
@@ -23,7 +24,7 @@ pub(super) fn emit_player_event(event: player_event::Event) {
     });
 }
 
-pub(super) fn send_ws_command(runtime: &SoloistRuntime, cmd: &SoloistWsCommand) -> MoosyncResult<()> {
+pub(super) fn send_ws_command(runtime: &SoloistPlayer, cmd: &SoloistWsCommand) -> MoosyncResult<()> {
     let guard = runtime.ws.lock().unwrap();
     let client = guard
         .as_ref()
@@ -34,7 +35,7 @@ pub(super) fn send_ws_command(runtime: &SoloistRuntime, cmd: &SoloistWsCommand) 
     Ok(())
 }
 
-pub(super) fn flush_pending_play(runtime: &SoloistRuntime) {
+pub(super) fn flush_pending_play(runtime: &SoloistPlayer) {
     if runtime.awaiting_auth.load(Ordering::SeqCst) || runtime.ws.lock().unwrap().is_none() {
         return;
     }
@@ -75,7 +76,7 @@ fn execute_soloist_actions(
     actions: Vec<SoloistAction>,
     client: &WebSocketClient,
     pause_cmd: &str,
-    runtime: &Arc<SoloistRuntime>,
+    runtime: &Arc<SoloistPlayer>,
 ) {
     let mut track_ended = false;
     for action in actions {
@@ -119,7 +120,7 @@ fn handle_ws_message(
     text: &str,
     client: &WebSocketClient,
     pause_cmd: &str,
-    runtime: &Arc<SoloistRuntime>,
+    runtime: &Arc<SoloistPlayer>,
 ) {
     let Ok(resp) = serde_json::from_str::<SoloistWsResponse>(text) else {
         return;
@@ -133,7 +134,7 @@ fn handle_ws_message(
     execute_soloist_actions(actions, client, pause_cmd, runtime);
 }
 
-pub(super) fn connect_socket_once(runtime: &Arc<SoloistRuntime>, port: u16) -> MoosyncResult<()> {
+pub(super) fn connect_socket_once(runtime: &Arc<SoloistPlayer>, port: u16) -> MoosyncResult<()> {
     let ws_url = format!("ws://127.0.0.1:{port}");
     info!("Connecting to Soloist WebSocket at {ws_url}");
 

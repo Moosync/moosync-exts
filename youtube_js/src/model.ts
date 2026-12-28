@@ -1,18 +1,15 @@
 import {
   Album,
   Artist,
-  Duration,
   InnerSong,
   Playlist,
   Song,
+  secondsToProto,
 } from "wasm-extension-js";
 import Innertube, { Misc, YT, YTMusic, YTNodes } from "youtubei.js";
 
-type AsyncReturnType<T extends (...args: any) => any> = Awaited<ReturnType<T>>;
-type MusicSearchResponse = AsyncReturnType<Innertube["music"]["search"]>;
+type MusicSearchResponse = Awaited<ReturnType<Innertube["music"]["search"]>>;
 type YtPlaylist = MusicSearchResponse["playlists"]["contents"][0];
-type YtAlbum = MusicSearchResponse["albums"]["contents"][0];
-type YtArtist = MusicSearchResponse["artists"]["contents"][0];
 type Thumbnail = MusicSearchResponse["songs"]["contents"][0]["thumbnails"][0];
 
 export function sanitizeId(id: string): string {
@@ -139,6 +136,47 @@ function resolveCoverPaths(
   return { high: highUrl, low: lowUrl };
 }
 
+function buildSong(opts: {
+  id: string;
+  title?: string;
+  url?: string;
+  durationSeconds?: number;
+  year?: string;
+  thumbnails?: readonly ThumbnailLike[] | null;
+  album?: Album;
+  artists: Artist[];
+}): Song {
+  const covers = resolveCoverPaths(opts.id, opts.thumbnails);
+  return new Song({
+    album: opts.album,
+    artists: opts.artists,
+    song: new InnerSong({
+      id: `youtube:${opts.id}`,
+      title: opts.title,
+      url: opts.url ?? `https://www.youtube.com/watch?v=${opts.id}`,
+      year: opts.year,
+      duration:
+        opts.durationSeconds !== undefined
+          ? secondsToProto(Math.floor(opts.durationSeconds))
+          : undefined,
+      songCoverPathHigh: covers.high,
+      songCoverPathLow: covers.low,
+    }),
+  });
+}
+
+function collectArtists(
+  items?: readonly (YTNodes.MusicResponsiveListItem | Misc.Author | SongMetadata | null)[] | null,
+): Artist[] {
+  if (!items) return [];
+  const out: Artist[] = [];
+  for (const item of items) {
+    const parsed = parseArtist(item);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
 export function parseSong(
   input:
     | YTMusic.TrackInfo
@@ -156,108 +194,72 @@ export function parseSong(
     const info = input.basic_info;
     const id = info?.id;
     if (!id) return undefined;
-
     const artist = parseArtist(info);
-    const covers = resolveCoverPaths(id, info.thumbnail);
-    return new Song({
+    return buildSong({
+      id,
+      title: info.title,
+      durationSeconds: info.duration ?? 0,
+      thumbnails: info.thumbnail,
       artists: artist ? [artist] : [],
-      song: new InnerSong({
-        id: `youtube:${id}`,
-        title: info.title,
-        url: `https://www.youtube.com/watch?v=${id}`,
-        duration: new Duration({
-          seconds: BigInt(Math.floor(info.duration ?? 0)),
-        }),
-        songCoverPathHigh: covers.high,
-        songCoverPathLow: covers.low,
-      }),
     });
   }
 
   if (input instanceof YTNodes.PlaylistVideo) {
     if (!input.id) return undefined;
     const artist = parseArtist(input.author);
-    const covers = resolveCoverPaths(input.id, input.thumbnails);
-    return new Song({
+    return buildSong({
+      id: input.id,
+      title: input.title?.text,
+      durationSeconds: input.duration?.seconds ?? 0,
+      thumbnails: input.thumbnails,
       artists: artist ? [artist] : [],
-      song: new InnerSong({
-        id: `youtube:${input.id}`,
-        title: input.title?.text,
-        url: `https://www.youtube.com/watch?v=${input.id}`,
-        duration: new Duration({
-          seconds: BigInt(Math.floor(input.duration?.seconds ?? 0)),
-        }),
-        songCoverPathHigh: covers.high,
-        songCoverPathLow: covers.low,
-      }),
     });
   }
 
   if (input instanceof YTNodes.MusicResponsiveListItem) {
     if (!input.id) return undefined;
-    const album = parseAlbum(input.album);
     const thumbs = input.thumbnails?.length
       ? input.thumbnails
       : input.thumbnail?.contents;
-    const covers = resolveCoverPaths(input.id, thumbs);
-    return new Song({
-      album,
-      artists: input.artists?.map((a) => parseArtist(a)).filter(Boolean),
-      song: new InnerSong({
-        id: `youtube:${input.id}`,
-        title: input.title ?? input.name,
-        url:
-          input.endpoint?.toURL() ?? `https://www.youtube.com/watch?v=${input.id}`,
-        year: input.year,
-        duration: new Duration({
-          seconds: BigInt(Math.floor(input.duration?.seconds ?? 0)),
-        }),
-        songCoverPathHigh: covers.high,
-        songCoverPathLow: covers.low,
-      }),
+    return buildSong({
+      id: input.id,
+      title: input.title ?? input.name,
+      url: input.endpoint?.toURL(),
+      year: input.year,
+      durationSeconds: input.duration?.seconds ?? 0,
+      thumbnails: thumbs,
+      album: parseAlbum(input.album),
+      artists: collectArtists(input.artists),
     });
   }
 
   if (input instanceof YTNodes.MusicTwoRowItem) {
     if (!input.id) return undefined;
-    const covers = resolveCoverPaths(input.id, input.thumbnail);
-    return new Song({
-      artists: input.artists?.map((a) => parseArtist(a)).filter(Boolean),
-      song: new InnerSong({
-        id: `youtube:${input.id}`,
-        title: input.title?.text,
-        url:
-          input.endpoint?.toURL() ?? `https://www.youtube.com/watch?v=${input.id}`,
-        year: input.year,
-        songCoverPathHigh: covers.high,
-        songCoverPathLow: covers.low,
-      }),
+    return buildSong({
+      id: input.id,
+      title: input.title?.text,
+      url: input.endpoint?.toURL(),
+      year: input.year,
+      thumbnails: input.thumbnail,
+      artists: collectArtists(input.artists),
     });
   }
 
   if (input instanceof YTNodes.PlaylistPanelVideo) {
     if (!input.video_id) return undefined;
-    const covers = resolveCoverPaths(input.video_id, input.thumbnail);
     const artists = input.artists?.length
-      ? input.artists.map((a) => parseArtist(a)).filter(Boolean)
+      ? collectArtists(input.artists)
       : input.author
         ? [new Artist({ artistName: input.author })]
         : [];
-    return new Song({
+    return buildSong({
+      id: input.video_id,
+      title: input.title?.text,
+      url: input.endpoint?.toURL(),
+      durationSeconds: input.duration?.seconds ?? 0,
+      thumbnails: input.thumbnail,
       album: input.album ? parseAlbum(input.album) : undefined,
       artists,
-      song: new InnerSong({
-        id: `youtube:${input.video_id}`,
-        title: input.title?.text,
-        url:
-          input.endpoint?.toURL() ??
-          `https://www.youtube.com/watch?v=${input.video_id}`,
-        duration: new Duration({
-          seconds: BigInt(Math.floor(input.duration?.seconds ?? 0)),
-        }),
-        songCoverPathHigh: covers.high,
-        songCoverPathLow: covers.low,
-      }),
     });
   }
 
@@ -281,19 +283,7 @@ export function parsePlaylist(
 ): Playlist | undefined {
   if (!input) return undefined;
 
-  if (input instanceof YTNodes.Playlist) {
-    if (!input.id) return undefined;
-    const id = normalizePlaylistId(input.id);
-    const bestThumb = getBestThumbnail(input.thumbnails);
-    return new Playlist({
-      playlistId: `youtube-playlist:${id}`,
-      playlistName: input.title?.text,
-      playlistCoverpath: formatThumbnailUrl(bestThumb?.url),
-      playlistSongCount: parseInt(input.video_count?.text ?? "0") || 0,
-    });
-  }
-
-  if (input instanceof YTNodes.GridPlaylist) {
+  if (input instanceof YTNodes.Playlist || input instanceof YTNodes.GridPlaylist) {
     if (!input.id) return undefined;
     const id = normalizePlaylistId(input.id);
     const bestThumb = getBestThumbnail(input.thumbnails);

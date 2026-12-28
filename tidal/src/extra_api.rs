@@ -1,20 +1,36 @@
 //! Additional TIDAL v1 endpoints not yet exposed on `tidalrs::TidalClient`.
 
-use futures::executor::block_on;
-use moosync_edk::MoosyncResult;
-use reqwest::Client;
-use serde::Deserialize;
+use moosync_edk::{
+    MoosyncResult,
+    http::{HttpRequest, request},
+};
+use serde::{Deserialize, de::DeserializeOwned};
 use tidalrs::{List, Playlist, Track};
 
-const API_BASE: &str = "https://api.tidal.com/v1";
+pub const API_BASE: &str = "https://api.tidal.com/v1";
 
 #[derive(Debug, Deserialize)]
 struct FavoritePlaylistWrapper {
     playlist: Playlist,
 }
 
+pub fn tidal_get_json<T: DeserializeOwned>(
+    url: &str,
+    access_token: &str,
+    label: &str,
+) -> MoosyncResult<Option<T>> {
+    let req = HttpRequest::get(url).header("authorization", format!("Bearer {access_token}"));
+    let resp = request(&req).map_err(|e| format!("TIDAL {label} failed: {e}"))?;
+    if !resp.is_success() {
+        return Ok(None);
+    }
+    let parsed = resp
+        .json::<T>()
+        .map_err(|e| format!("Invalid TIDAL {label} JSON: {e}"))?;
+    Ok(Some(parsed))
+}
+
 pub fn fetch_artist_top_tracks(
-    client: &Client,
     access_token: &str,
     country_code: &str,
     artist_id: u64,
@@ -24,17 +40,11 @@ pub fn fetch_artist_top_tracks(
     let url = format!(
         "{API_BASE}/artists/{artist_id}/toptracks?countryCode={country_code}&offset={offset}&limit={limit}"
     );
-    let resp = block_on(client.get(&url).bearer_auth(access_token).send())
-        .map_err(|e| format!("TIDAL artist toptracks failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("TIDAL artist toptracks HTTP {}", resp.status()).into());
-    }
-    block_on(resp.json::<List<Track>>())
-        .map_err(|e| format!("Invalid TIDAL artist toptracks JSON: {e}").into())
+    tidal_get_json(&url, access_token, "artist toptracks")?
+        .ok_or_else(|| "TIDAL artist toptracks returned non-success HTTP status".into())
 }
 
 pub fn fetch_favorite_playlists(
-    client: &Client,
     access_token: &str,
     country_code: &str,
     user_id: u64,
@@ -43,12 +53,8 @@ pub fn fetch_favorite_playlists(
     let url = format!(
         "{API_BASE}/users/{user_id}/favorites/playlists?countryCode={country_code}&offset=0&limit={limit}"
     );
-    let resp = block_on(client.get(&url).bearer_auth(access_token).send())
-        .map_err(|e| format!("TIDAL favorite playlists failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("TIDAL favorite playlists HTTP {}", resp.status()).into());
-    }
-    let page = block_on(resp.json::<List<FavoritePlaylistWrapper>>())
-        .map_err(|e| format!("Invalid TIDAL favorite playlists JSON: {e}"))?;
+    let page: List<FavoritePlaylistWrapper> =
+        tidal_get_json(&url, access_token, "favorite playlists")?
+            .ok_or_else(|| "TIDAL favorite playlists returned non-success HTTP status")?;
     Ok(page.items.into_iter().map(|w| w.playlist).collect())
 }

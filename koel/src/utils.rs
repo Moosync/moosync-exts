@@ -1,5 +1,8 @@
-use moosync_edk::types::{
-    Album, Artist, InnerSong, LyricLine, Lyrics, PlaybackUrl, Playlist,
+use std::time::Duration as StdDuration;
+
+use moosync_edk::{
+    api::{duration_to_proto, parse_lrc},
+    types::{Album, Artist, Duration, InnerSong, Lyrics, PlaybackUrl, Playlist},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,127 +20,111 @@ pub struct KoelSong {
     pub track: Option<u32>,
     pub length: Option<f64>,
     pub genre: Option<String>,
-    pub year: Option<serde_json::Value>,
+    pub year: Option<Value>,
 }
 
-/// Parse a vector of Album from a serde_json::Value (usually from API response)
-pub fn parse_albums(value: &Value) -> Vec<Album> {
-    value
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .map(|ka| Album {
-            album_id: ka.get("id").and_then(|v| v.as_str().map(|s| s.to_string())),
-            album_name: ka
-                .get("name")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            album_coverpath_high: ka
-                .get("cover")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            year: ka.get("year").map(|v| v.to_string()),
-            ..Default::default()
-        })
-        .collect()
+#[derive(Debug, Deserialize)]
+pub struct KoelAlbum {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub artist_name: Option<String>,
+    pub cover: Option<String>,
+    pub year: Option<Value>,
 }
 
-/// Parse a vector of Artist from a serde_json::Value (usually from API response)
-pub fn parse_artists(value: &Value) -> Vec<Artist> {
-    value
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .map(|ka| Artist {
-            artist_id: ka.get("id").and_then(|v| v.as_str().map(|s| s.to_string())),
-            artist_name: ka
-                .get("name")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            artist_coverpath: ka
-                .get("image")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            ..Default::default()
-        })
-        .collect()
+#[derive(Debug, Deserialize)]
+pub struct KoelArtist {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub image: Option<String>,
 }
 
-/// Parse a vector of Playlist from a serde_json::Value (usually from API response)
-pub fn parse_playlists(value: &Value) -> Vec<Playlist> {
-    value
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .map(|pl| Playlist {
-            playlist_id: pl.get("id").map(|v| v.to_string().replace('"', "")),
-            playlist_name: pl
-                .get("name")
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_default(),
-            playlist_coverpath: None,
-            playlist_song_count: 0.0,
-            playlist_desc: None,
-            playlist_path: None,
-            extension: Some("koel".to_string()),
-            icon: None,
-            library_item: Some(true),
-            ..Default::default()
-        })
-        .collect()
+#[derive(Debug, Deserialize)]
+pub struct KoelPlaylist {
+    pub id: Option<Value>,
+    pub name: Option<String>,
 }
 
-/// Convert plain lyrics string to moosync_edk::Lyrics
-pub fn string_to_lyrics(s: &str) -> Option<Lyrics> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
+#[derive(Debug, Deserialize)]
+pub struct KoelSearchResponse {
+    #[serde(default)]
+    pub songs: Vec<KoelSong>,
+    #[serde(default)]
+    pub artists: Vec<KoelArtist>,
+    #[serde(default)]
+    pub albums: Vec<KoelAlbum>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum KoelPlaylistsResponse {
+    Wrapped { playlists: Vec<KoelPlaylist> },
+    Flat(Vec<KoelPlaylist>),
+}
+
+impl KoelPlaylistsResponse {
+    pub fn into_vec(self) -> Vec<KoelPlaylist> {
+        match self {
+            Self::Wrapped { playlists } => playlists,
+            Self::Flat(playlists) => playlists,
+        }
     }
-    let lines = trimmed
-        .lines()
-        .map(|line| LyricLine {
-            text: line.to_string(),
-            time_ms: -1,
-        })
-        .collect();
-    Some(Lyrics {
-        lines,
-        is_synced: false,
-        offset: None,
-    })
 }
 
-/// Parse a vector of InnerSong from a serde_json::Value (for search results)
-pub fn parse_queryable_songs(value: &Value) -> Vec<InnerSong> {
-    value
-        .as_array()
-        .unwrap_or(&vec![])
-        .iter()
-        .map(|ks| InnerSong {
-            id: ks.get("id").and_then(|v| v.as_str().map(|s| s.to_string())),
-            title: ks
-                .get("title")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            lyrics: ks
-                .get("lyrics")
-                .and_then(|v| v.as_str())
-                .and_then(string_to_lyrics),
-            duration: f64_to_duration(ks.get("length").and_then(|v| v.as_f64())),
-            track_no: ks.get("track").and_then(|v| v.as_u64().map(|t| t as f64)),
-            year: ks.get("year").map(|v| v.to_string()),
-            song_cover_path_high: ks
-                .get("album_cover")
-                .and_then(|v| v.as_str().map(|s| s.to_string())),
-            playback_url: ks
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(|id| PlaybackUrl {
-                    url: format!("extension://app.moosync.koel/{id}"),
-                    ..Default::default()
-                }),
+pub fn string_to_lyrics(s: &str) -> Option<Lyrics> {
+    parse_lrc(s).ok().filter(|l| !l.lines.is_empty())
+}
+
+pub fn map_album(ka: KoelAlbum, fallback_id: Option<&str>) -> Album {
+    Album {
+        album_id: ka.id.or_else(|| fallback_id.map(ToString::to_string)),
+        album_name: ka.name,
+        album_artist: ka.artist_name,
+        album_coverpath_high: ka.cover,
+        year: ka.year.map(|v| v.to_string()),
+        ..Default::default()
+    }
+}
+
+pub fn map_artist(ka: KoelArtist, fallback_id: Option<&str>) -> Artist {
+    Artist {
+        artist_id: ka.id.or_else(|| fallback_id.map(ToString::to_string)),
+        artist_name: ka.name,
+        artist_coverpath: ka.image,
+        ..Default::default()
+    }
+}
+
+pub fn map_playlist(pl: KoelPlaylist, fallback_id: Option<&str>) -> Playlist {
+    Playlist {
+        playlist_id: pl
+            .id
+            .map(|v| v.to_string().replace('"', ""))
+            .or_else(|| fallback_id.map(ToString::to_string)),
+        playlist_name: pl.name.unwrap_or_default(),
+        extension: Some("koel".to_string()),
+        library_item: Some(true),
+        ..Default::default()
+    }
+}
+
+pub fn map_inner_song(ks: &KoelSong) -> InnerSong {
+    InnerSong {
+        id: ks.id.clone(),
+        title: ks.title.clone(),
+        lyrics: ks.lyrics.as_deref().and_then(string_to_lyrics),
+        duration: f64_to_duration(ks.length),
+        track_no: ks.track.map(|t| t as f64),
+        year: ks.year.as_ref().map(ToString::to_string),
+        song_cover_path_high: ks.album_cover.clone(),
+        playback_url: ks.id.as_ref().map(|id| PlaybackUrl {
+            url: format!("extension://app.moosync.koel/{id}"),
             ..Default::default()
-        })
-        .collect()
+        }),
+        ..Default::default()
+    }
 }
 
-pub fn f64_to_duration(secs: Option<f64>) -> Option<moosync_edk::types::Duration> {
-    secs.map(|s| {
-        moosync_edk::api::duration_to_proto(std::time::Duration::from_secs_f64(s))
-    })
+pub fn f64_to_duration(secs: Option<f64>) -> Option<Duration> {
+    secs.map(|s| duration_to_proto(StdDuration::from_secs_f64(s.max(0.0))))
 }

@@ -1,5 +1,5 @@
 {
-  "checksum": "97b1dd423902b52cdb96fe0123933576e72b6dfef2aa1ef0160f01c23c54d738",
+  "checksum": "6e61fcc907054455360b0baa13612f5f7f31d3e7065e463fcf3675d0d5a339af",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -7240,10 +7240,6 @@
             "target": "futures"
           },
           {
-            "id": "reqwest 0.13.5",
-            "target": "reqwest"
-          },
-          {
             "id": "serde 1.0.230",
             "target": "serde"
           },
@@ -9974,7 +9970,6 @@
   "direct_deps": [
     "base64 0.22.1",
     "futures 0.3.34",
-    "reqwest 0.13.5",
     "serde 1.0.230",
     "serde_json 1.0.157",
     "tidalrs 0.6.2",

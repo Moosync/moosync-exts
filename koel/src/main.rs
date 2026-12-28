@@ -1,23 +1,24 @@
 use std::sync::Mutex;
 
 use moosync_edk::{
+    MoosyncResult,
     api::{
-        self, get_cache, set_cache, set_cache_with_ttl, Accounts, ContextMenu, DatabaseEvents,
-        Extension, PlayerEvents, PlayerProvider, PreferenceEvents, Provider,
+        self, Accounts, Provider, from_proto_struct, get_cache, is_online, set_cache,
+        set_cache_with_ttl, text_input_pref,
     },
     error,
     handler::register_extension,
-    info,
+    impl_default_traits, info,
+    serde_json::Value,
     types::{
         CustomRequest, CustomRequestResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, PreferenceItem, PreferenceType,
-        RegisterUserPreferenceRequest, RequestedAlbumSongsRequest, RequestedAlbumSongsResponse,
-        RequestedArtistSongsRequest, RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
+        PlaybackDetailsRequestedResponse, RegisterUserPreferenceRequest,
+        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
+        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse,
     },
-    MoosyncResult,
 };
 
 mod cache_keys;
@@ -45,8 +46,6 @@ impl KoelExtension {
     }
 }
 
-impl PlayerEvents for KoelExtension {}
-impl PlayerProvider for KoelExtension {}
 impl Provider for KoelExtension {
     fn requested_search_result(
         &self,
@@ -239,7 +238,7 @@ impl Provider for KoelExtension {
         let cleaned = id_or_url.replace("app.moosync.koel:", "");
         let track_id = cleaned.replace("extension://app.moosync.koel/", "");
         let offline_key = cache_keys::playback_offline(&track_id);
-        let online = koel::is_online();
+        let online = is_online();
 
         let resolved = self.inner.lock().unwrap().handle_custom_request(cleaned);
         match resolved {
@@ -281,11 +280,11 @@ impl Provider for KoelExtension {
         let url = req
             .payload
             .and_then(|payload| {
-                moosync_edk::api::from_proto_struct::<moosync_edk::serde_json::Value>(payload)
+                from_proto_struct::<Value>(payload)
                     .ok()?
                     .get("url")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
             })
             .unwrap_or(req.request_id);
         if url.is_empty() {
@@ -298,9 +297,15 @@ impl Provider for KoelExtension {
         })
     }
 }
-impl DatabaseEvents for KoelExtension {}
-impl PreferenceEvents for KoelExtension {}
-impl ContextMenu for KoelExtension {}
+
+impl_default_traits!(
+    KoelExtension: PlayerEvents,
+    PlayerProvider,
+    DatabaseEvents,
+    PreferenceEvents,
+    ContextMenu,
+);
+
 impl Accounts for KoelExtension {
     fn perform_account_login(
         &self,
@@ -308,7 +313,7 @@ impl Accounts for KoelExtension {
     ) -> MoosyncResult<PerformAccountLoginResponse> {
         let mut inner = self.inner.lock().unwrap();
         let resp = inner.perform_account_login(args.login_status);
-        info!("Got resp {:?}", resp);
+        info!("Got resp {resp:?}");
         Ok(PerformAccountLoginResponse {
             url: resp?,
             device_code: None,
@@ -317,7 +322,6 @@ impl Accounts for KoelExtension {
         })
     }
 }
-impl Extension for KoelExtension {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn init() {
@@ -328,27 +332,24 @@ pub extern "C" fn init() {
 
     let _ = api::register_user_preference(RegisterUserPreferenceRequest {
         prefs: vec![
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Instance URL".into(),
-                id: "koel_instance_url".into(),
-                subtitle: "Full URL to your koel instance".into(),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Email".into(),
-                id: "koel_username".into(),
-                subtitle: "Email for your koel account".into(),
-                ..Default::default()
-            },
-            PreferenceItem {
-                pref_type: PreferenceType::TextInputGroup as i32,
-                title: "Password".into(),
-                id: "koel_password".into(),
-                subtitle: "Password for your koel account".into(),
-                ..Default::default()
-            },
+            text_input_pref(
+                "koel_instance_url",
+                "Instance URL",
+                "Full URL to your koel instance",
+                None,
+            ),
+            text_input_pref(
+                "koel_username",
+                "Email",
+                "Email for your koel account",
+                None,
+            ),
+            text_input_pref(
+                "koel_password",
+                "Password",
+                "Password for your koel account",
+                None,
+            ),
         ],
     });
     info!("Initialized KoelExtension");

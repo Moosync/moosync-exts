@@ -1,5 +1,5 @@
 {
-  "checksum": "7c483b3d40bdac54f4d897806abafd7f73a960d9462314c9ddc4f0315b1becab",
+  "checksum": "a1f443783dc0754d5c75c5288838e9b1cf9f8301533b9f68ca93c6d61093d5e5",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -327,14 +327,6 @@
           {
             "id": "futures 0.3.34",
             "target": "futures"
-          },
-          {
-            "id": "regex 1.13.2",
-            "target": "regex"
-          },
-          {
-            "id": "reqwest 0.12.23",
-            "target": "reqwest"
           },
           {
             "id": "scraper 0.22.0",
@@ -5766,7 +5758,6 @@
           "__rustls",
           "__rustls-ring",
           "__tls",
-          "json",
           "rustls-tls",
           "rustls-tls-webpki-roots",
           "rustls-tls-webpki-roots-no-provider"
@@ -5792,10 +5783,6 @@
             {
               "id": "serde 1.0.230",
               "target": "serde"
-            },
-            {
-              "id": "serde_json 1.0.157",
-              "target": "serde_json"
             },
             {
               "id": "serde_urlencoded 0.7.1",
@@ -5859,6 +5846,10 @@
               {
                 "id": "js-sys 0.3.108",
                 "target": "js_sys"
+              },
+              {
+                "id": "serde_json 1.0.157",
+                "target": "serde_json"
               },
               {
                 "id": "wasm-bindgen 0.2.131",
@@ -10251,8 +10242,6 @@
   "direct_deps": [
     "bandcamp 0.3.4",
     "futures 0.3.34",
-    "regex 1.13.2",
-    "reqwest 0.12.23",
     "scraper 0.22.0",
     "serde 1.0.230",
     "serde_json 1.0.157",

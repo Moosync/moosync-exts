@@ -2,9 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use moosync_edk::{
     MoosyncResult,
-    api::{
-        ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider, register_oauth,
-    },
+    api::{PlayerProvider, register_oauth},
     error,
     handler::register_extension,
     info,
@@ -60,10 +58,7 @@ impl SpotifyExtension {
     }
 }
 
-impl PlayerEvents for SpotifyExtension {}
-impl DatabaseEvents for SpotifyExtension {}
-impl Extension for SpotifyExtension {}
-impl ContextMenu for SpotifyExtension {}
+moosync_edk::impl_default_traits!(SpotifyExtension: PlayerEvents, DatabaseEvents, ContextMenu);
 
 impl PlayerProvider for SpotifyExtension {
     fn can_play(&self, req: CanPlayRequest) -> MoosyncResult<CanPlayResponse> {

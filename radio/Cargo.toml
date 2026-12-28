@@ -5,9 +5,7 @@ edition = "2024"
 
 [dependencies]
 futures = "0.3.31"
-
 radiobrowser = { git = "https://github.com/Ovenoboyo/radiobrowser_lib_extism", default-features = false }
-regex = "1.12.2"
 
 [lib]
 crate-type = ["cdylib"]

@@ -19,11 +19,17 @@ pub fn accept_unique_recommendation(
     if current_len >= limit {
         return false;
     }
-    if !raw_id.is_empty() && !seen_ids.insert(raw_id.to_owned()) {
+    if !raw_id.is_empty() && seen_ids.contains(raw_id) {
         return false;
     }
-    if identity_key != "|" && !seen_keys.insert(identity_key.to_owned()) {
+    if identity_key != "|" && seen_keys.contains(identity_key) {
         return false;
+    }
+    if !raw_id.is_empty() {
+        seen_ids.insert(raw_id.to_owned());
+    }
+    if identity_key != "|" {
+        seen_keys.insert(identity_key.to_owned());
     }
     true
 }

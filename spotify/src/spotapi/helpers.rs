@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use hmac::{Hmac, Mac};
 use regex::Regex;
@@ -6,14 +7,28 @@ use sha1::Sha1;
 
 type HmacSha1 = Hmac<Sha1>;
 
+static WEB_PLAYER_JS_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https://[^"'\s]+/web-player\.[0-9a-f]+\.js"#).unwrap());
+static TOTP_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"secret\s*:\s*["']([^"']+)["']\s*,?\s*version\s*:\s*(\d+)"#).unwrap()
+});
+static QUERY_HASHES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""([^"]+)"\s*,\s*"(?:query|mutation)"\s*,\s*"([0-9a-f]{64})""#).unwrap()
+});
+static SEARCH_CHUNK_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(\d+)\s*:\s*"(xpui-routes-search[^"]*)""#).unwrap());
+static SEARCH_CHUNK_HASH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(\d+)\s*:\s*"([0-9a-f]{8,})""#).unwrap());
+
 pub fn extract_web_player_js_url(html: &str) -> Option<String> {
-    let re = Regex::new(r#"https://[^"'\s]+/web-player\.[0-9a-f]+\.js"#).ok()?;
-    re.find(html).map(|m| m.as_str().to_string())
+    WEB_PLAYER_JS_URL_RE
+        .find(html)
+        .map(|m| m.as_str().to_string())
 }
 
 pub fn extract_totp_secret(js_bundle: &str) -> Option<(String, u32)> {
-    let re = Regex::new(r#"secret\s*:\s*["']([^"']+)["']\s*,?\s*version\s*:\s*(\d+)"#).ok()?;
-    re.captures_iter(js_bundle)
+    TOTP_SECRET_RE
+        .captures_iter(js_bundle)
         .filter_map(|cap| {
             let secret = cap.get(1)?.as_str().to_string();
             let version = cap.get(2)?.as_str().parse::<u32>().ok()?;
@@ -24,11 +39,7 @@ pub fn extract_totp_secret(js_bundle: &str) -> Option<(String, u32)> {
 
 pub fn extract_query_hashes(js_bundle: &str) -> HashMap<String, String> {
     let mut hashes = HashMap::new();
-    let Ok(re) = Regex::new(r#""([^"]+)"\s*,\s*"(?:query|mutation)"\s*,\s*"([0-9a-f]{64})""#)
-    else {
-        return hashes;
-    };
-    for cap in re.captures_iter(js_bundle) {
+    for cap in QUERY_HASHES_RE.captures_iter(js_bundle) {
         if let (Some(name), Some(hash)) = (cap.get(1), cap.get(2)) {
             hashes.insert(name.as_str().to_string(), hash.as_str().to_string());
         }
@@ -37,13 +48,14 @@ pub fn extract_query_hashes(js_bundle: &str) -> HashMap<String, String> {
 }
 
 pub fn extract_search_chunk_url(js_bundle: &str) -> Option<String> {
-    let name_re = Regex::new(r#"(\d+)\s*:\s*"(xpui-routes-search[^"]*)""#).ok()?;
-    let cap = name_re.captures(js_bundle)?;
+    let cap = SEARCH_CHUNK_NAME_RE.captures(js_bundle)?;
     let chunk_id = cap.get(1)?.as_str();
     let chunk_name = cap.get(2)?.as_str();
-    let hash_pattern = format!(r#"{chunk_id}\s*:\s*"([0-9a-f]{{8,}})""#);
-    let hash_re = Regex::new(&hash_pattern).ok()?;
-    let chunk_hash = hash_re.captures(js_bundle)?.get(1)?.as_str();
+    let chunk_hash = SEARCH_CHUNK_HASH_RE
+        .captures_iter(js_bundle)
+        .find(|c| c.get(1).is_some_and(|m| m.as_str() == chunk_id))
+        .and_then(|c| c.get(2))?
+        .as_str();
     Some(format!(
         "https://open.spotifycdn.com/cdn/build/web-player/{chunk_name}.{chunk_hash}.js"
     ))

@@ -5,23 +5,25 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(glob(["*.asc"], allow_empty = True))
 
+EXTENSIONS = [
+    "//bandcamp",
+    "//cover_art",
+    "//discord",
+    "//jellyfin",
+    "//koel",
+    "//lastfm",
+    "//lyrics",
+    "//radio",
+    "//soundcloud",
+    "//spotify",
+    "//subsonic",
+    "//tidal",
+    "//youtube_js",
+]
+
 filegroup(
     name = "all",
-    srcs = [
-        "//bandcamp",
-        "//cover_art",
-        "//discord",
-        "//jellyfin",
-        "//koel",
-        "//lastfm",
-        "//lyrics",
-        "//radio",
-        "//soundcloud",
-        "//spotify",
-        "//subsonic",
-        "//tidal",
-        "//youtube_js",
-    ],
+    srcs = EXTENSIONS,
 )
 
 registry_manifest(
@@ -32,19 +34,5 @@ registry_manifest(
 
 dev_registry(
     name = "dev_registry",
-    extensions = [
-        "//bandcamp",
-        "//cover_art",
-        "//discord",
-        "//jellyfin",
-        "//koel",
-        "//lastfm",
-        "//lyrics",
-        "//radio",
-        "//soundcloud",
-        "//spotify",
-        "//subsonic",
-        "//tidal",
-        "//youtube_js",
-    ],
+    extensions = EXTENSIONS,
 )

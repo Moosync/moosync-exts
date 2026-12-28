@@ -65,12 +65,13 @@ pub fn classify_query(query: &str) -> AppleMusicQuery {
         .map(|s| s.filter(|seg| !seg.is_empty()).collect())
         .unwrap_or_default();
 
-    let Some(kind_idx) = (if segments.first().is_some_and(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic())) {
-        Some(1)
+    let kind_idx = if segments
+        .first()
+        .is_some_and(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        1
     } else {
-        Some(0)
-    }) else {
-        return AppleMusicQuery::UnsupportedAppleUrl;
+        0
     };
 
     let kind = segments.get(kind_idx).map(|s| s.to_ascii_lowercase());

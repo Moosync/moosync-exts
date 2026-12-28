@@ -1,5 +1,5 @@
 {
-  "checksum": "ff7fb07de270569aedd3fb7b1c568bd7cfa13a80a2fbefe41b29bb5574ed8554",
+  "checksum": "6107f4086009acf99e0ec4de4ab140c31f34465ec800cab21ff686ad678d4443",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -99,45 +99,6 @@
     ]
   },
   "crates": {
-    "aho-corasick 1.1.4": {
-      "common_attrs": {
-        "crate_features": [
-          "perf-literal",
-          "std"
-        ],
-        "deps": [
-          {
-            "id": "memchr 2.7.6",
-            "target": "memchr"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "aho_corasick",
-      "license": "Unlicense OR MIT",
-      "license_file": "LICENSE-MIT",
-      "license_ids": [
-        "MIT",
-        "Unlicense"
-      ],
-      "name": "aho-corasick",
-      "package_url": "https://github.com/BurntSushi/aho-corasick",
-      "repository": {
-        "Http": {
-          "sha256": "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301",
-          "url": "https://static.crates.io/crates/aho-corasick/1.1.4/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "aho_corasick",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.1.4"
-    },
     "anyhow 1.0.100": {
       "build_script_attrs": {},
       "common_attrs": {
@@ -5377,10 +5338,6 @@
           {
             "id": "radiobrowser 0.6.1",
             "target": "radiobrowser"
-          },
-          {
-            "id": "regex 1.12.2",
-            "target": "regex"
           }
         ],
         "edition": "2024"
@@ -5649,180 +5606,6 @@
         }
       ],
       "version": "0.5.18"
-    },
-    "regex 1.12.2": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "perf",
-          "perf-backtrack",
-          "perf-cache",
-          "perf-dfa",
-          "perf-inline",
-          "perf-literal",
-          "perf-onepass",
-          "std",
-          "unicode",
-          "unicode-age",
-          "unicode-bool",
-          "unicode-case",
-          "unicode-gencat",
-          "unicode-perl",
-          "unicode-script",
-          "unicode-segment"
-        ],
-        "deps": [
-          {
-            "id": "aho-corasick 1.1.4",
-            "target": "aho_corasick"
-          },
-          {
-            "id": "memchr 2.7.6",
-            "target": "memchr"
-          },
-          {
-            "id": "regex-automata 0.4.13",
-            "target": "regex_automata"
-          },
-          {
-            "id": "regex-syntax 0.8.8",
-            "target": "regex_syntax"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "regex",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "regex",
-      "package_url": "https://github.com/rust-lang/regex",
-      "repository": {
-        "Http": {
-          "sha256": "843bc0191f75f3e22651ae5f1e72939ab2f72a4bc30fa80a066bd66edefc24d4",
-          "url": "https://static.crates.io/crates/regex/1.12.2/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "regex",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "1.12.2"
-    },
-    "regex-automata 0.4.13": {
-      "common_attrs": {
-        "crate_features": [
-          "alloc",
-          "dfa-onepass",
-          "hybrid",
-          "meta",
-          "nfa-backtrack",
-          "nfa-pikevm",
-          "nfa-thompson",
-          "perf-inline",
-          "perf-literal",
-          "perf-literal-multisubstring",
-          "perf-literal-substring",
-          "std",
-          "syntax",
-          "unicode",
-          "unicode-age",
-          "unicode-bool",
-          "unicode-case",
-          "unicode-gencat",
-          "unicode-perl",
-          "unicode-script",
-          "unicode-segment",
-          "unicode-word-boundary"
-        ],
-        "deps": [
-          {
-            "id": "aho-corasick 1.1.4",
-            "target": "aho_corasick"
-          },
-          {
-            "id": "memchr 2.7.6",
-            "target": "memchr"
-          },
-          {
-            "id": "regex-syntax 0.8.8",
-            "target": "regex_syntax"
-          }
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "regex_automata",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "regex-automata",
-      "package_url": "https://github.com/rust-lang/regex",
-      "repository": {
-        "Http": {
-          "sha256": "5276caf25ac86c8d810222b3dbb938e512c55c6831a10f3e6ed1c93b84041f1c",
-          "url": "https://static.crates.io/crates/regex-automata/0.4.13/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "regex_automata",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.4.13"
-    },
-    "regex-syntax 0.8.8": {
-      "common_attrs": {
-        "crate_features": [
-          "default",
-          "std",
-          "unicode",
-          "unicode-age",
-          "unicode-bool",
-          "unicode-case",
-          "unicode-gencat",
-          "unicode-perl",
-          "unicode-script",
-          "unicode-segment"
-        ],
-        "edition": "2021"
-      },
-      "library_target_name": "regex_syntax",
-      "license": "MIT OR Apache-2.0",
-      "license_file": "LICENSE-APACHE",
-      "license_ids": [
-        "Apache-2.0",
-        "MIT"
-      ],
-      "name": "regex-syntax",
-      "package_url": "https://github.com/rust-lang/regex",
-      "repository": {
-        "Http": {
-          "sha256": "7a2d987857b319362043e95f5353c0535c1f58eec5336fdfcf626430af7def58",
-          "url": "https://static.crates.io/crates/regex-syntax/0.8.8/download"
-        }
-      },
-      "targets": [
-        {
-          "Library": {
-            "crate_name": "regex_syntax",
-            "crate_root": "src/lib.rs"
-          }
-        }
-      ],
-      "version": "0.8.8"
     },
     "reqwest 0.13.1": {
       "common_attrs": {
@@ -10090,8 +9873,7 @@
   },
   "direct_deps": [
     "futures 0.3.31",
-    "radiobrowser 0.6.1",
-    "regex 1.12.2"
+    "radiobrowser 0.6.1"
   ],
   "direct_dev_deps": [],
   "workspace_members": {

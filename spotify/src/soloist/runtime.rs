@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use moosync_edk::{
     api::register_user_preference,
     types::{
-        ChildProcess, PreferenceItem, PreferenceType, PreferenceValue,
-        RegisterUserPreferenceRequest, StatusDot, StatusDotColor, StatusDotList, WebSocketClient,
-        preference_value,
+        PreferenceItem, PreferenceType, PreferenceValue, RegisterUserPreferenceRequest, StatusDot,
+        StatusDotColor, StatusDotList, preference_value,
     },
     warn,
 };
 
+use super::SoloistPlayer;
 use super::binary_paths::{SOLOIST_BIN_DIR, cleanup_all_soloist_binaries};
 use super::parser::DEFAULT_WS_PORT;
 use super::prefs::SoloistAudioQuality;
@@ -47,29 +47,8 @@ pub(super) struct SoloistSession {
     pub(super) clear_quality_on_default: bool,
 }
 
-pub(super) struct SoloistRuntime {
-    pub(super) pairing_process: Mutex<Option<ChildProcess>>,
-    pub(super) process: Mutex<Option<ChildProcess>>,
-    pub(super) aaudio_process: Mutex<Option<ChildProcess>>,
-    pub(super) ws: Mutex<Option<WebSocketClient>>,
-    pub(super) playback: Mutex<SoloistPlaybackState>,
-    pub(super) session: Mutex<SoloistSession>,
-    pub(super) is_active: AtomicBool,
-    pub(super) awaiting_auth: AtomicBool,
-    pub(super) ws_ready: AtomicBool,
-    pub(super) gapless_enabled: AtomicBool,
-    pub(super) pending_play: AtomicBool,
-    pub(super) pending_restart: AtomicBool,
-    pub(super) last_is_premium: AtomicBool,
-    pub(super) session_lock_conflict: AtomicBool,
-    pub(super) daemon_started: AtomicBool,
-    pub(super) daemon_failed: AtomicBool,
-    pub(super) pairing_failed: AtomicBool,
-    pub(super) restart_attempts: AtomicU32,
-}
-
-impl SoloistRuntime {
-    pub(super) fn new() -> Self {
+impl SoloistPlayer {
+    pub fn new() -> Self {
         let is_paired = Self::has_stored_session();
         let status = if is_paired {
             SoloistStatus::Connected("Paired and ready".into())
@@ -108,12 +87,12 @@ impl SoloistRuntime {
         }
     }
 
-    pub(super) fn set_status(&self, status: SoloistStatus) {
+    pub fn set_status(&self, status: SoloistStatus) {
         self.session.lock().unwrap().status = status.clone();
         push_status_preference(&status);
     }
 
-    pub(super) fn status_preference_item(&self) -> PreferenceItem {
+    pub fn status_preference_item(&self) -> PreferenceItem {
         let mut status = self.session.lock().unwrap().status.clone();
         if matches!(status, SoloistStatus::Discovery(_)) {
             if let Ok(mut guard) = self.pairing_process.try_lock()
@@ -148,8 +127,9 @@ impl SoloistRuntime {
             match proc.get_status() {
                 Ok((false, exit_code)) => {
                     *guard = None;
-                    status =
-                        SoloistStatus::Error(format!("Spotify Soloist exited (code: {exit_code:?})"));
+                    status = SoloistStatus::Error(format!(
+                        "Spotify Soloist exited (code: {exit_code:?})"
+                    ));
                     self.session.lock().unwrap().status = status.clone();
                 }
                 Err(_) => {
@@ -163,7 +143,7 @@ impl SoloistRuntime {
         build_status_preference_item(&status)
     }
 
-    pub(super) fn is_paired(&self) -> bool {
+    pub fn is_paired(&self) -> bool {
         let mut session = self.session.lock().unwrap();
         if !session.is_paired && Self::has_stored_session() {
             session.is_paired = true;
@@ -205,11 +185,11 @@ impl SoloistRuntime {
         self.session.lock().unwrap().port
     }
 
-    pub(super) fn set_port(&self, port: u16) {
+    pub fn set_port(&self, port: u16) {
         self.session.lock().unwrap().port = port;
     }
 
-    pub(super) fn set_audio_quality(&self, quality: SoloistAudioQuality, explicit_change: bool) {
+    pub fn set_audio_quality(&self, quality: SoloistAudioQuality, explicit_change: bool) {
         let mut session = self.session.lock().unwrap();
         session.audio_quality = quality;
         if quality != SoloistAudioQuality::Default {

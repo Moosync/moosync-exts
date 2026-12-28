@@ -3,15 +3,11 @@ use std::fmt;
 use moosync_edk::MoosyncError;
 
 #[derive(Debug)]
-pub enum OfficialApiError {
-    Client(String),
-}
+pub struct OfficialApiError(pub String);
 
 impl fmt::Display for OfficialApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Client(msg) => write!(f, "Official Spotify API error: {msg}"),
-        }
+        write!(f, "Official Spotify API error: {}", self.0)
     }
 }
 
@@ -19,19 +15,19 @@ impl std::error::Error for OfficialApiError {}
 
 impl From<rspotify::ClientError> for OfficialApiError {
     fn from(err: rspotify::ClientError) -> Self {
-        Self::Client(err.to_string())
+        Self(err.to_string())
     }
 }
 
 impl From<String> for OfficialApiError {
     fn from(err: String) -> Self {
-        Self::Client(err)
+        Self(err)
     }
 }
 
 impl From<&str> for OfficialApiError {
     fn from(err: &str) -> Self {
-        Self::Client(err.to_string())
+        Self(err.to_string())
     }
 }
 

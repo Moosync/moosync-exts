@@ -1,12 +1,15 @@
 //! Preference registration, credential loading, and protobuf value conversion.
 
 use moosync_edk::{
-    MoosyncError, MoosyncResult,
-    api::{delete_secure, get_preference, get_secure, register_user_preference},
+    MoosyncResult,
+    api::{
+        delete_secure, dropdown_pref, get_bool_pref, get_secure_or_pref, get_trimmed_pref,
+        is_pref_key, register_user_preference, text_input_pref, toggle_pref,
+    },
     error,
     types::{
-        PreferenceItem, PreferenceOption, PreferenceType, PreferenceValue,
-        RegisterUserPreferenceRequest, StatusDot, StatusDotColor, StatusDotList, preference_value,
+        PreferenceItem, PreferenceType, PreferenceValue, RegisterUserPreferenceRequest, StatusDot,
+        StatusDotColor, StatusDotList, preference_value,
     },
 };
 
@@ -74,14 +77,6 @@ pub enum ConnectionStatus {
     Error(String),
 }
 
-/// Returns `true` when `key` equals `name` or ends with `:<name>`.
-pub fn is_pref_key(key: &str, name: &str) -> bool {
-    key == name
-        || key
-            .strip_suffix(name)
-            .is_some_and(|prefix| prefix.ends_with(':'))
-}
-
 /// Returns `true` if modifying `key` requires reconnecting to the Subsonic server.
 pub fn is_auth_pref_key(key: &str) -> bool {
     AUTH_PREF_KEYS.iter().any(|name| is_pref_key(key, name))
@@ -120,28 +115,31 @@ pub fn status_preference_item(status: &ConnectionStatus) -> PreferenceItem {
 
 /// Registers all Subsonic settings fields and the initial `status_item` with Moosync.
 pub fn register_prefs(status_item: PreferenceItem) -> MoosyncResult<()> {
+    let mut server_url_pref = text_input_pref(
+        PREF_SERVER_URL,
+        "Server URL",
+        "Base URL of your Subsonic or OpenSubsonic server",
+        None,
+    );
+    server_url_pref.placeholder = Some("https://music.example.com".into());
+
     register_user_preference(RegisterUserPreferenceRequest {
         prefs: vec![
             status_item,
-            text_pref(
-                PREF_SERVER_URL,
-                "Server URL",
-                "Base URL of your Subsonic or OpenSubsonic server",
-                Some("https://music.example.com"),
-            ),
-            text_pref(
+            server_url_pref,
+            text_input_pref(
                 PREF_API_KEY,
                 "OpenSubsonic API Key",
                 "Optional OpenSubsonic API key (overrides username/password if set)",
                 None,
             ),
-            text_pref(
+            text_input_pref(
                 PREF_USERNAME,
                 "Username",
                 "Username for your Subsonic account",
                 None,
             ),
-            text_pref(
+            text_input_pref(
                 PREF_PASSWORD,
                 "Password",
                 "Password for your Subsonic account",
@@ -198,7 +196,7 @@ pub fn register_prefs(status_item: PreferenceItem) -> MoosyncResult<()> {
 
 /// Loads the complete Subsonic configuration, returning `Ok(None)` when credentials are missing.
 pub fn load_config() -> MoosyncResult<Option<SubsonicConfig>> {
-    let raw_url = get_trimmed_string_pref(PREF_SERVER_URL).unwrap_or_default();
+    let raw_url = get_trimmed_pref(PREF_SERVER_URL).unwrap_or_default();
     let server_url = normalize_server_url(&raw_url);
     if server_url.is_empty() {
         return Ok(None);
@@ -208,16 +206,12 @@ pub fn load_config() -> MoosyncResult<Option<SubsonicConfig>> {
     let auth = if !api_key.is_empty() {
         AuthMode::ApiKey(api_key)
     } else {
-        let username = get_trimmed_string_pref(PREF_USERNAME).unwrap_or_default();
+        let username = get_trimmed_pref(PREF_USERNAME).unwrap_or_default();
         let password = get_secure_or_pref(PREF_PASSWORD).unwrap_or_default();
         if username.is_empty() || password.is_empty() {
             return Ok(None);
         }
-        if get_preference::<bool>(PREF_LEGACY_AUTH)
-            .ok()
-            .flatten()
-            .unwrap_or(false)
-        {
+        if get_bool_pref(PREF_LEGACY_AUTH, false) {
             AuthMode::Plain { username, password }
         } else {
             AuthMode::Token { username, password }
@@ -233,23 +227,16 @@ pub fn load_config() -> MoosyncResult<Option<SubsonicConfig>> {
 
 /// Loads streaming transcode, scrobble, and virtual playlist settings from preferences.
 pub fn load_behavior_settings() -> BehaviorSettings {
-    let transcode_raw =
-        get_trimmed_string_pref(PREF_TRANSCODE_FORMAT).unwrap_or_else(|| "raw".into());
+    let transcode_raw = get_trimmed_pref(PREF_TRANSCODE_FORMAT).unwrap_or_else(|| "raw".into());
     let transcode_format = match transcode_raw.to_lowercase().as_str() {
         "" | "raw" => None,
         other => Some(other.to_owned()),
     };
-    let max_bitrate = get_trimmed_string_pref(PREF_MAX_BITRATE)
+    let max_bitrate = get_trimmed_pref(PREF_MAX_BITRATE)
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|rate| *rate > 0);
-    let scrobble_enabled = get_preference::<bool>(PREF_SCROBBLE_ENABLED)
-        .ok()
-        .flatten()
-        .unwrap_or(true);
-    let show_virtual_playlists = get_preference::<bool>(PREF_SHOW_VIRTUAL_PLAYLISTS)
-        .ok()
-        .flatten()
-        .unwrap_or(true);
+    let scrobble_enabled = get_bool_pref(PREF_SCROBBLE_ENABLED, true);
+    let show_virtual_playlists = get_bool_pref(PREF_SHOW_VIRTUAL_PLAYLISTS, true);
     BehaviorSettings {
         transcode_format,
         max_bitrate,
@@ -265,80 +252,4 @@ pub fn clear_credentials() {
             error!("Failed to clear {key} from secure storage: {err}");
         }
     }
-}
-
-/// Constructs a text input preference definition.
-fn text_pref(id: &str, title: &str, subtitle: &str, placeholder: Option<&str>) -> PreferenceItem {
-    PreferenceItem {
-        pref_type: PreferenceType::TextInputGroup as i32,
-        id: id.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        placeholder: placeholder.map(ToOwned::to_owned),
-        ..Default::default()
-    }
-}
-
-/// Constructs a boolean toggle preference definition with matching default and initial values.
-fn toggle_pref(id: &str, title: &str, subtitle: &str, default: bool) -> PreferenceItem {
-    let val = PreferenceValue {
-        value: Some(preference_value::Value::BoolValue(default)),
-    };
-    PreferenceItem {
-        pref_type: PreferenceType::ToggleGroup as i32,
-        id: id.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        default: Some(val.clone()),
-        value: Some(val),
-        ..Default::default()
-    }
-}
-
-/// Constructs a dropdown preference definition from `(id, label)` pairs.
-fn dropdown_pref(
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    default: &str,
-    options: &[(&str, &str)],
-) -> PreferenceItem {
-    let val = PreferenceValue {
-        value: Some(preference_value::Value::StringValue(default.into())),
-    };
-    PreferenceItem {
-        pref_type: PreferenceType::DropdownGroup as i32,
-        id: id.into(),
-        title: title.into(),
-        subtitle: subtitle.into(),
-        default: Some(val.clone()),
-        value: Some(val),
-        options: options
-            .iter()
-            .map(|(opt_id, label)| PreferenceOption {
-                id: (*opt_id).into(),
-                label: (*label).into(),
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
-/// Reads a string preference value and trims surrounding whitespace.
-fn get_trimmed_string_pref(key: &str) -> Option<String> {
-    get_preference::<String>(key)
-        .ok()
-        .flatten()
-        .map(|value| value.trim().to_owned())
-}
-
-/// Reads a credential from secure storage, falling back to regular preferences when absent.
-fn get_secure_or_pref(key: &str) -> Option<String> {
-    if let Ok(Some(val)) = get_secure::<String>(key) {
-        let trimmed = val.trim().to_owned();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    get_trimmed_string_pref(key).filter(|val| !val.is_empty())
 }

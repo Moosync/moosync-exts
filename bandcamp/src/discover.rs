@@ -1,12 +1,14 @@
 //! Bandcamp Discover API client for analytics-seeded recommendations.
 
-use futures::executor::block_on;
-use moosync_edk::MoosyncResult;
-use reqwest::Client;
+use moosync_edk::{
+    MoosyncResult,
+    http::{HttpRequest, request},
+};
 use serde::{Deserialize, Serialize};
 
+use crate::fan_api::USER_AGENT;
+
 const DISCOVER_WEB_URL: &str = "https://bandcamp.com/api/discover/1/discover_web";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 
 #[derive(Debug, Serialize)]
 struct DiscoverWebRequest<'a> {
@@ -30,31 +32,25 @@ pub struct DiscoverResultItem {
     pub item_type: Option<String>,
 }
 
-pub fn fetch_discover_items(
-    client: &Client,
-    tags: &[String],
-    limit: u32,
-) -> MoosyncResult<Vec<DiscoverResultItem>> {
+pub fn fetch_discover_items(tags: &[String], limit: u32) -> MoosyncResult<Vec<DiscoverResultItem>> {
     let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-    let req = DiscoverWebRequest {
+    let payload = DiscoverWebRequest {
         tag_norm_names: tag_refs,
         geoname_id: 0,
         slice: "best",
-        size: limit.max(1).min(20),
+        size: limit.clamp(1, 20),
         include_result_types: vec!["a", "t"],
     };
-    let resp = block_on(
-        client
-            .post(DISCOVER_WEB_URL)
-            .header("User-Agent", USER_AGENT)
-            .json(&req)
-            .send(),
-    )
-    .map_err(|e| format!("Bandcamp discover_web failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Bandcamp discover_web HTTP {}", resp.status()).into());
+    let req = HttpRequest::post(DISCOVER_WEB_URL)
+        .header("User-Agent", USER_AGENT)
+        .json(&payload)
+        .map_err(|e| format!("Bandcamp discover_web serialize failed: {e}"))?;
+    let resp = request(&req).map_err(|e| format!("Bandcamp discover_web failed: {e}"))?;
+    if !resp.is_success() {
+        return Err(format!("Bandcamp discover_web HTTP {}", resp.status_code).into());
     }
-    let parsed = block_on(resp.json::<DiscoverWebResponse>())
+    let parsed: DiscoverWebResponse = resp
+        .json()
         .map_err(|e| format!("Invalid Bandcamp discover_web JSON: {e}"))?;
     Ok(parsed.results)
 }

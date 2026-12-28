@@ -1,5 +1,7 @@
 //! TIDAL v1 OAuth 2.0 Device Code authentication and session synchronization.
 
+use std::sync::{Arc, Mutex};
+
 use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
@@ -20,28 +22,38 @@ use crate::config::{
 use crate::credentials::OAuthClientCredentials;
 use crate::matching::PACKAGE_NAME;
 
-pub fn build_client(creds: &OAuthClientCredentials) -> TidalClient {
+pub fn build_client(
+    creds: &OAuthClientCredentials,
+    session_store: Arc<Mutex<Option<StoredSession>>>,
+) -> TidalClient {
     let client_id = creds.client_id.clone();
     let client_secret = creds.client_secret.clone();
     TidalClient::new(client_id.clone())
         .with_client_secret(client_secret.clone())
         .with_authz_refresh_callback(move |new_authz| {
-            save_session(Some(&StoredSession::from_authz(
+            let existing_username = session_store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.username.clone());
+            let updated = StoredSession::from_authz(
                 &new_authz,
-                None,
+                existing_username,
                 Some(client_id.clone()),
                 Some(client_secret.clone()),
-            )));
+            );
+            save_session(Some(&updated));
+            *session_store.lock().unwrap() = Some(updated);
         })
 }
 
 impl TidalExtension {
     pub(crate) fn resolve_credentials(&self, force_refresh: bool) -> OAuthClientCredentials {
-        let fetched = load_or_fetch_credentials(&self.http_client, force_refresh);
+        let fetched = load_or_fetch_credentials(force_refresh);
         let changed = {
-            let mut current = self.credentials.lock().unwrap();
-            if *current != fetched {
-                *current = fetched.clone();
+            let mut state = self.state.lock().unwrap();
+            if state.credentials != fetched {
+                state.credentials = fetched.clone();
                 true
             } else {
                 false
@@ -50,8 +62,8 @@ impl TidalExtension {
         if changed {
             let current_authz = self.session.lock().unwrap().as_ref().map(StoredSession::to_authz);
             let new_client = match current_authz {
-                Some(authz) => build_client(&fetched).with_authz(authz),
-                None => build_client(&fetched),
+                Some(authz) => build_client(&fetched, Arc::clone(&self.session)).with_authz(authz),
+                None => build_client(&fetched, Arc::clone(&self.session)),
             };
             *self.client.lock().unwrap() = new_client;
         }
@@ -119,7 +131,7 @@ impl Accounts for TidalExtension {
                         .map_err(|e| format!("TIDAL device authorization failed: {e}"))?
                 }
             };
-            *self.pending_device_code.lock().unwrap() = Some(resp.device_code.clone());
+            self.state.lock().unwrap().pending_device_code = Some(resp.device_code.clone());
             save_pending_device_code(Some(&resp.device_code));
             return Ok(PerformAccountLoginResponse {
                 url: resp.url,
@@ -132,28 +144,32 @@ impl Accounts for TidalExtension {
         save_session(None);
         save_pending_device_code(None);
         *self.session.lock().unwrap() = None;
-        *self.pending_device_code.lock().unwrap() = None;
-        self.favorite_ids.lock().unwrap().clear();
-        let creds = self.credentials.lock().unwrap().clone();
-        *self.client.lock().unwrap() = build_client(&creds);
+        let creds = {
+            let mut state = self.state.lock().unwrap();
+            state.pending_device_code = None;
+            state.favorite_ids.clear();
+            state.credentials.clone()
+        };
+        *self.client.lock().unwrap() = build_client(&creds, Arc::clone(&self.session));
         self.sync_account();
         Ok(PerformAccountLoginResponse::default())
     }
 
     fn oauth_callback(&self, req: OauthCallbackRequest) -> MoosyncResult<OauthCallbackResponse> {
-        let device_code = self
-            .pending_device_code
-            .lock()
-            .unwrap()
-            .clone()
-            .or_else(load_pending_device_code)
-            .or_else(|| {
-                let trimmed = req.callback_uri.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            })
-            .ok_or("No pending TIDAL device authorization found")?;
+        let (device_code, creds) = {
+            let state = self.state.lock().unwrap();
+            let code = state
+                .pending_device_code
+                .clone()
+                .or_else(load_pending_device_code)
+                .or_else(|| {
+                    let trimmed = req.callback_uri.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+                .ok_or("No pending TIDAL device authorization found")?;
+            (code, state.credentials.clone())
+        };
 
-        let creds = self.credentials.lock().unwrap().clone();
         let authz_token = {
             let client = self.client.lock().unwrap();
             block_on(client.authorize(&device_code, &creds.client_secret))
@@ -167,7 +183,7 @@ impl Accounts for TidalExtension {
         );
         save_session(Some(&session));
         save_pending_device_code(None);
-        *self.pending_device_code.lock().unwrap() = None;
+        self.state.lock().unwrap().pending_device_code = None;
         *self.session.lock().unwrap() = Some(session);
         self.sync_account();
         Ok(OauthCallbackResponse {

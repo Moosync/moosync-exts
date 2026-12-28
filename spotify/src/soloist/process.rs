@@ -26,16 +26,17 @@ use super::provision::{
     SOLOIST_PROVISION_STATE, build_soloist_env, ensure_binary_downloaded, extract_aaudio_sink,
     refresh_soloist_binary, soloist_bin_path,
 };
+use super::SoloistPlayer;
 use super::runtime::{
     AAUDIO_SINK_BIN_PATH, EXPIRATION_EXIT_CODE, MAX_RESTART_ATTEMPTS, PW_ANDROID_SOCK_PATH,
-    SOLOIST_CACHE_DIR, SOLOIST_DATA_DIR, SOLOIST_DEVICE_NAME, SoloistRuntime, SoloistStatus,
+    SOLOIST_CACHE_DIR, SOLOIST_DATA_DIR, SOLOIST_DEVICE_NAME, SoloistStatus,
     cleanup_expired_binaries,
 };
 use super::ws::connect_socket_once;
 
 struct DaemonContext {
     process_id: usize,
-    runtime: Arc<SoloistRuntime>,
+    runtime: Arc<SoloistPlayer>,
     connected: AtomicBool,
     bind_failed: AtomicBool,
     another_session_running: AtomicBool,
@@ -229,7 +230,7 @@ pub(super) fn spawn_soloist_process(
     result
 }
 
-fn ensure_aaudio_sink_started(runtime: &Arc<SoloistRuntime>, allow_retry: bool) -> MoosyncResult<()> {
+fn ensure_aaudio_sink_started(runtime: &Arc<SoloistPlayer>, allow_retry: bool) -> MoosyncResult<()> {
     let mut sink_guard = runtime.aaudio_process.lock().unwrap();
     if let Some(proc) = sink_guard.as_ref() {
         if proc.get_status().map(|(running, _)| running).unwrap_or(false) {
@@ -296,7 +297,7 @@ fn ensure_soloist_dirs() -> MoosyncResult<()> {
 }
 
 pub(super) fn spawn_soloist_daemon(
-    runtime: &Arc<SoloistRuntime>,
+    runtime: &Arc<SoloistPlayer>,
     port: u16,
     api_key: &str,
     allow_retry_soloist: bool,
@@ -423,7 +424,7 @@ pub(super) fn spawn_soloist_daemon(
 }
 
 pub(super) fn start_pairing_mode(
-    runtime: &Arc<SoloistRuntime>,
+    runtime: &Arc<SoloistPlayer>,
     is_premium: bool,
     api_key: &str,
 ) -> MoosyncResult<()> {
@@ -554,7 +555,7 @@ pub(super) fn start_pairing_mode(
             ));
             return;
         }
-        if code == 0 || SoloistRuntime::has_stored_session() {
+        if code == 0 || SoloistPlayer::has_stored_session() {
             runtime_for_exit.session.lock().unwrap().is_paired = true;
             runtime_for_exit
                 .pairing_failed
@@ -617,7 +618,7 @@ pub(super) fn start_pairing_mode(
     Ok(())
 }
 
-pub(super) fn poll_pairing_status(runtime: &Arc<SoloistRuntime>) -> MoosyncResult<bool> {
+pub(super) fn poll_pairing_status(runtime: &Arc<SoloistPlayer>) -> MoosyncResult<bool> {
     if runtime.is_paired() {
         runtime.set_status(SoloistStatus::Connected("Paired and ready".into()));
         return Ok(true);
@@ -680,7 +681,7 @@ pub(super) fn poll_pairing_status(runtime: &Arc<SoloistRuntime>) -> MoosyncResul
 }
 
 pub(super) fn start_soloist(
-    runtime: &Arc<SoloistRuntime>,
+    runtime: &Arc<SoloistPlayer>,
     is_premium: bool,
     api_key: &str,
 ) -> MoosyncResult<bool> {
@@ -777,7 +778,7 @@ pub(super) fn start_soloist(
 }
 
 pub(super) fn restart_or_queue_for_quality_change(
-    runtime: &Arc<SoloistRuntime>,
+    runtime: &Arc<SoloistPlayer>,
     is_premium: bool,
     api_key: &str,
 ) -> MoosyncResult<()> {
@@ -826,7 +827,7 @@ pub(super) fn restart_or_queue_for_quality_change(
     spawn_soloist_daemon(runtime, runtime.port(), api_key, false, false)
 }
 
-pub(super) fn restart_soloist_if_pending(runtime: &Arc<SoloistRuntime>) -> MoosyncResult<()> {
+pub(super) fn restart_soloist_if_pending(runtime: &Arc<SoloistPlayer>) -> MoosyncResult<()> {
     if !runtime.pending_restart.swap(false, Ordering::SeqCst) {
         return Ok(());
     }
@@ -842,7 +843,7 @@ pub(super) fn restart_soloist_if_pending(runtime: &Arc<SoloistRuntime>) -> Moosy
     spawn_soloist_daemon(runtime, runtime.port(), &api_key, false, false)
 }
 
-pub(super) fn recover_soloist(runtime: &Arc<SoloistRuntime>) -> MoosyncResult<bool> {
+pub(super) fn recover_soloist(runtime: &Arc<SoloistPlayer>) -> MoosyncResult<bool> {
     let is_premium = runtime.last_is_premium.load(Ordering::SeqCst);
     let api_key = runtime.session.lock().unwrap().last_api_key.clone();
     if !is_premium || api_key.is_empty() {

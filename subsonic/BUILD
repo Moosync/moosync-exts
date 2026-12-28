@@ -40,12 +40,18 @@ rust_library(
     name = "matching_lib",
     srcs = ["src/matching.rs"],
     edition = "2024",
+    deps = [
+        "@subsonic_crates//:fnv",
+    ],
 )
 
 rust_test(
     name = "matching_test",
     srcs = ["src/matching.rs"],
     edition = "2024",
+    deps = [
+        "@subsonic_crates//:fnv",
+    ],
 )
 
 rust_library(

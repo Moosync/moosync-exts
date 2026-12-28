@@ -1,17 +1,13 @@
 //! Moosync `Provider` implementation delegating to `tidalrs::TidalClient` (v1 API).
 
-use std::time::Duration;
-
 use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
-    api::{Provider, duration_to_proto, get_network_status, system_time},
+    api::{Provider, unix_timestamp},
     cache::{get_cache, set_cache_with_ttl},
-    error,
-    extensions_proto::timestamp_proto::google::protobuf::Timestamp,
     info,
     types::{
-        GetNetworkStatusRequest, GetRemoteUrlRequest, GetRemoteUrlResponse, PlaybackDetailsRequestedRequest,
+        GetRemoteUrlRequest, GetRemoteUrlResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, RequestedAlbumSongsRequest,
         RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
         RequestedCoverArtRequest, RequestedCoverArtResponse, RequestedLyricsRequest,
@@ -19,25 +15,19 @@ use moosync_edk::{
         RequestedPlaylistsRequest, RequestedPlaylistsResponse, RequestedRecommendationsRequest,
         RequestedRecommendationsResponse, RequestedSearchResultRequest,
         RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
-        Song, SystemTimeRequest, requested_cover_art_request::Item as CoverItem,
+        Song,
     },
-    warn,
 };
-use tidalrs::{AudioQuality, SearchQuery};
+use tidalrs::SearchQuery;
 
 use crate::TidalExtension;
 use crate::cache_keys::{
-    self, ARTIST_CACHE_TTL_SECS, COVER_ART_CACHE_TTL_SECS, LIST_CACHE_TTL_SECS,
-    LYRICS_CACHE_TTL_SECS, RECOMMENDATIONS_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS,
-};
-use crate::config::{
-    audio_quality_label, cross_provider_metadata_enabled, fallback_playback_enabled,
-    load_audio_quality,
+    self, ARTIST_CACHE_TTL_SECS, LIST_CACHE_TTL_SECS, RECOMMENDATIONS_CACHE_TTL_SECS,
+    SEARCH_CACHE_TTL_SECS,
 };
 use crate::extra_api::{fetch_artist_top_tracks, fetch_favorite_playlists};
-use crate::lyrics::fetch_track_lyrics;
 use crate::mapper::{
-    VIRTUAL_FAVORITE_TRACKS_ID, image_uuid_url, tidal_album_to_album, tidal_artist_to_artist,
+    VIRTUAL_FAVORITE_TRACKS_ID, tidal_album_to_album, tidal_artist_to_artist,
     tidal_playlist_to_playlist, tidal_track_to_song, virtual_favorite_tracks_playlist,
 };
 use crate::matching::{
@@ -50,70 +40,14 @@ use crate::recommendations::{
 };
 use crate::url_parser::{TidalQuery, TidalTarget, classify_query};
 
-const PLAYBACK_EXPIRY_SECS: i64 = 1800;
-const DASH_MIME_TYPE: &str = "application/dash+xml";
-const BTS_MIME_TYPE: &str = "application/vnd.tidal.bts";
-
-fn quality_fallback_chain(preferred: AudioQuality) -> &'static [AudioQuality] {
-    match preferred {
-        AudioQuality::HiResLossless => &[
-            AudioQuality::HiResLossless,
-            AudioQuality::Lossless,
-            AudioQuality::High,
-            AudioQuality::Low,
-        ],
-        AudioQuality::Lossless => &[AudioQuality::Lossless, AudioQuality::High, AudioQuality::Low],
-        AudioQuality::High => &[AudioQuality::High, AudioQuality::Low],
-        AudioQuality::Low => &[AudioQuality::Low],
-    }
-}
-
-fn is_online() -> bool {
-    match get_network_status(GetNetworkStatusRequest {}) {
-        Ok(resp) => resp.is_online,
-        Err(err) => {
-            error!("Failed to query network status: {err:?}");
-            true
-        }
-    }
-}
-
-fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
-    let offline = PlaybackDetailsRequestedResponse {
-        url: resp.url.clone(),
-        duration: resp.duration.clone(),
-        decryption_key: None,
-        expires_at: None,
-        cache_key: resp.cache_key.clone(),
-    };
-    if let Err(err) = set_cache_with_ttl(key, &offline, None) {
-        error!("Failed to save offline playback cache for {key}: {err:?}");
-    }
-}
-
-fn load_offline_playback(key: &str) -> Option<PlaybackDetailsRequestedResponse> {
-    get_cache::<PlaybackDetailsRequestedResponse>(key)
-        .ok()
-        .flatten()
-        .filter(|r| !r.url.is_empty())
-}
-
 impl TidalExtension {
-    fn current_unix_secs() -> i64 {
-        system_time(SystemTimeRequest {})
-            .map(|r| r.timestamp as i64)
-            .unwrap_or(0)
-    }
-
-    fn active_token_and_country(&self) -> Option<(String, String)> {
+    pub(crate) fn active_token_and_country(&self) -> Option<(String, String)> {
         let session = self.session.lock().unwrap().clone()?;
-        let cc = session
-            .country_code
-            .unwrap_or_else(|| "US".to_string());
+        let cc = session.country_code.unwrap_or_else(|| "US".to_string());
         Some((session.access_token, cc))
     }
 
-    fn find_matching_track_id(&self, song: &Song) -> Option<u64> {
+    pub(crate) fn find_matching_track_id(&self, song: &Song) -> Option<u64> {
         let inner = song.song.as_ref()?;
         let title = inner.title.as_deref()?.trim();
         if title.is_empty() {
@@ -148,7 +82,7 @@ impl TidalExtension {
         select_best_match(title, artist, duration, &candidates)
     }
 
-    fn resolve_track_id_for_song(&self, song: &Song) -> MoosyncResult<u64> {
+    pub(crate) fn resolve_track_id_for_song(&self, song: &Song) -> MoosyncResult<u64> {
         let inner = song.song.as_ref().ok_or("Missing inner song")?;
         if let Some(raw_id) = inner.id.as_deref()
             && let Some(id) = parse_track_id(raw_id)
@@ -185,7 +119,7 @@ impl Provider for TidalExtension {
         }
 
         self.ensure_catalog_auth();
-        let date_added = Self::current_unix_secs();
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
         let response = match query_kind {
             TidalQuery::Target(TidalTarget::Track(id)) => {
                 let track = {
@@ -310,7 +244,7 @@ impl Provider for TidalExtension {
             let client = self.client.lock().unwrap();
             block_on(client.track(track_id)).map_err(|e| format!("TIDAL track fetch failed: {e}"))?
         };
-        let song = tidal_track_to_song(&track, Self::current_unix_secs());
+        let song = tidal_track_to_song(&track, unix_timestamp().unwrap_or(0) as i64);
         let _ = set_cache_with_ttl(&cache_key, &song, Some(LIST_CACHE_TTL_SECS));
         Ok(RequestedSongFromIdResponse { song: Some(song) })
     }
@@ -344,14 +278,13 @@ impl Provider for TidalExtension {
             let client = self.client.lock().unwrap();
             let lists = block_on(client.user_playlists(Some(0), Some(100)))
                 .map_err(|e| format!("TIDAL user playlists failed: {e}"))?;
-            let favs = block_on(client.favorite_tracks(Some(0), Some(50), None, None))
-                .ok();
+            let favs = block_on(client.favorite_tracks(Some(0), Some(50), None, None)).ok();
             let count = favs.as_ref().map(|f| f.total).unwrap_or(0);
             if let Some(fav_page) = favs {
-                let mut fav_ids = self.favorite_ids.lock().unwrap();
-                fav_ids.clear();
+                let mut state = self.state.lock().unwrap();
+                state.favorite_ids.clear();
                 for fav in fav_page.items {
-                    fav_ids.insert(fav.item.id);
+                    state.favorite_ids.insert(fav.item.id);
                 }
             }
             (lists.items, count)
@@ -362,16 +295,10 @@ impl Provider for TidalExtension {
             playlists.push(tidal_playlist_to_playlist(pl));
         }
 
-        let country = session
-            .country_code
-            .unwrap_or_else(|| "US".to_string());
-        if let Ok(fav_playlists) = fetch_favorite_playlists(
-            &self.http_client,
-            &session.access_token,
-            &country,
-            user_id,
-            50,
-        ) {
+        let country = session.country_code.unwrap_or_else(|| "US".to_string());
+        if let Ok(fav_playlists) =
+            fetch_favorite_playlists(&session.access_token, &country, user_id, 50)
+        {
             for pl in fav_playlists {
                 if !user_lists.iter().any(|existing| existing.uuid == pl.uuid) {
                     playlists.push(tidal_playlist_to_playlist(&pl));
@@ -396,7 +323,7 @@ impl Provider for TidalExtension {
             return Ok(cached);
         }
         let offset = parse_offset(req.page_token.as_deref());
-        let date_added = Self::current_unix_secs();
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
 
         let (songs, next) = if clean_id == VIRTUAL_FAVORITE_TRACKS_ID {
             let page = {
@@ -405,9 +332,9 @@ impl Provider for TidalExtension {
                     .map_err(|e| format!("TIDAL favorite tracks failed: {e}"))?
             };
             {
-                let mut fav_ids = self.favorite_ids.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
                 for fav in &page.items {
-                    fav_ids.insert(fav.item.id);
+                    state.favorite_ids.insert(fav.item.id);
                 }
             }
             let next = next_page_token(offset, page.items.len(), page.total);
@@ -461,7 +388,7 @@ impl Provider for TidalExtension {
             block_on(client.album_tracks(album_id, Some(offset), Some(DEFAULT_PAGE_SIZE)))
                 .map_err(|e| format!("TIDAL album tracks failed: {e}"))?
         };
-        let date_added = Self::current_unix_secs();
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
         let next = next_page_token(offset, page.items.len(), page.total);
         let resp = RequestedAlbumSongsResponse {
             songs: page
@@ -490,17 +417,11 @@ impl Provider for TidalExtension {
         }
         self.ensure_catalog_auth();
         let offset = parse_offset(req.page_token.as_deref());
-        let date_added = Self::current_unix_secs();
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
 
         if let Some((token, country)) = self.active_token_and_country()
-            && let Ok(top_tracks) = fetch_artist_top_tracks(
-                &self.http_client,
-                &token,
-                &country,
-                artist_id,
-                offset,
-                DEFAULT_PAGE_SIZE,
-            )
+            && let Ok(top_tracks) =
+                fetch_artist_top_tracks(&token, &country, artist_id, offset, DEFAULT_PAGE_SIZE)
             && !top_tracks.items.is_empty()
         {
             let next = next_page_token(offset, top_tracks.items.len(), top_tracks.total);
@@ -550,7 +471,7 @@ impl Provider for TidalExtension {
             return Ok(cached);
         }
         self.ensure_catalog_auth();
-        let date_added = Self::current_unix_secs();
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
         let mut collector =
             RecommendationCollector::from_seeds(&req.related_songs, MAX_RECOMMENDATIONS);
 
@@ -604,290 +525,20 @@ impl Provider for TidalExtension {
         &self,
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
-        let song = req.song.ok_or("Missing song")?;
-        let own_track_id = song
-            .song
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .and_then(parse_track_id);
-        let title = song
-            .song
-            .as_ref()
-            .and_then(|s| s.title.as_deref())
-            .unwrap_or("");
-        let artist = song
-            .artists
-            .first()
-            .and_then(|a| a.artist_name.as_deref())
-            .unwrap_or("");
-        let fallback_key = cache_keys::fallback_playback(title, artist);
-        let offline_lookup_key = own_track_id
-            .map(cache_keys::playback_offline)
-            .unwrap_or_else(|| fallback_key.clone());
-
-        if !is_online() {
-            return load_offline_playback(&offline_lookup_key)
-                .ok_or_else(|| "Offline and no cached TIDAL playback details found".into());
-        }
-
-        if self.session.lock().unwrap().is_none() {
-            return Err("Not logged in to TIDAL".into());
-        }
-
-        let is_own = own_track_id.is_some();
-        let track_id = match self.resolve_track_id_for_song(&song) {
-            Ok(id) => id,
-            Err(_) if fallback_playback_enabled() => self
-                .find_matching_track_id(&song)
-                .ok_or("No matching TIDAL track found")?,
-            Err(err) => return Err(err),
-        };
-        let track_offline_key = cache_keys::playback_offline(track_id);
-        let duration = {
-            let client = self.client.lock().unwrap();
-            block_on(client.track(track_id))
-                .ok()
-                .map(|t| Duration::from_secs(u64::from(t.duration)))
-                .unwrap_or_default()
-        };
-        let preferred_quality = load_audio_quality();
-        let expires_at = Some(Timestamp {
-            seconds: Self::current_unix_secs() + PLAYBACK_EXPIRY_SECS,
-            nanos: 0,
-        });
-
-        for &quality in quality_fallback_chain(preferred_quality) {
-            if quality == AudioQuality::HiResLossless {
-                let dash_res = {
-                    let client = self.client.lock().unwrap();
-                    block_on(client.track_dash_playback_info(track_id, quality))
-                };
-                if let Ok(info) = dash_res
-                    && info.manifest_mime_type.eq_ignore_ascii_case(DASH_MIME_TYPE)
-                    && !info.manifest.trim().is_empty()
-                {
-                    let resp = PlaybackDetailsRequestedResponse {
-                        url: format!("data:application/dash+xml;base64,{}", info.manifest.trim()),
-                        duration: Some(duration_to_proto(duration)),
-                        decryption_key: None,
-                        expires_at,
-                        cache_key: Some(format!("tidal:{track_id}:{}", audio_quality_label(quality))),
-                    };
-                    save_offline_playback(&track_offline_key, &resp);
-                    if !is_own {
-                        save_offline_playback(&fallback_key, &resp);
-                    }
-                    return Ok(resp);
-                }
-                continue;
-            }
-
-            let bts_res = {
-                let client = self.client.lock().unwrap();
-                block_on(client.track_dash_playback_info(track_id, quality))
-            };
-            if let Ok(info) = bts_res {
-                if info.manifest_mime_type.eq_ignore_ascii_case(BTS_MIME_TYPE)
-                    && let Ok(raw) = info.unpack_manifest()
-                    && let Ok(bts) = serde_json::from_str::<tidalrs::BtsManifest>(&raw)
-                    && let Some(url) = bts.urls.first().filter(|u| !u.trim().is_empty())
-                {
-                    let resp = PlaybackDetailsRequestedResponse {
-                        url: url.trim().to_string(),
-                        duration: Some(duration_to_proto(duration)),
-                        decryption_key: None,
-                        expires_at,
-                        cache_key: Some(format!("tidal:{track_id}:{}", audio_quality_label(quality))),
-                    };
-                    save_offline_playback(&track_offline_key, &resp);
-                    if !is_own {
-                        save_offline_playback(&fallback_key, &resp);
-                    }
-                    return Ok(resp);
-                }
-                if info.manifest_mime_type.eq_ignore_ascii_case(DASH_MIME_TYPE)
-                    && !info.manifest.trim().is_empty()
-                {
-                    let resp = PlaybackDetailsRequestedResponse {
-                        url: format!("data:application/dash+xml;base64,{}", info.manifest.trim()),
-                        duration: Some(duration_to_proto(duration)),
-                        decryption_key: None,
-                        expires_at,
-                        cache_key: Some(format!("tidal:{track_id}:{}", audio_quality_label(quality))),
-                    };
-                    save_offline_playback(&track_offline_key, &resp);
-                    if !is_own {
-                        save_offline_playback(&fallback_key, &resp);
-                    }
-                    return Ok(resp);
-                }
-            }
-        }
-
-        if let Some(cached) = load_offline_playback(&track_offline_key)
-            .or_else(|| (!is_own).then(|| load_offline_playback(&fallback_key)).flatten())
-        {
-            return Ok(cached);
-        }
-        Err("No playable stream manifest returned by TIDAL".into())
+        self.resolve_playback_details(req)
     }
 
     fn requested_cover_art(
         &self,
         req: RequestedCoverArtRequest,
     ) -> MoosyncResult<RequestedCoverArtResponse> {
-        let Some(item) = req.item else {
-            return Ok(RequestedCoverArtResponse::default());
-        };
-        let cache_key = match &item {
-            CoverItem::Song(song) => cache_keys::cover_song(
-                song.song
-                    .as_ref()
-                    .and_then(|s| s.title.as_deref())
-                    .unwrap_or(""),
-                song.artists
-                    .first()
-                    .and_then(|a| a.artist_name.as_deref())
-                    .unwrap_or(""),
-            ),
-            CoverItem::Album(album) => cache_keys::cover_album(
-                album.album_name.as_deref().unwrap_or(""),
-                album.album_artist.as_deref().unwrap_or(""),
-            ),
-            CoverItem::Artist(artist) => {
-                cache_keys::cover_artist(artist.artist_name.as_deref().unwrap_or(""))
-            }
-        };
-        if let Ok(Some(cached)) = get_cache::<RequestedCoverArtResponse>(&cache_key) {
-            return Ok(cached);
-        }
-        if !self.attempted_covers.lock().unwrap().insert(cache_key.clone()) {
-            return Ok(RequestedCoverArtResponse::default());
-        }
-        self.ensure_catalog_auth();
-
-        let mut cover_urls = Vec::new();
-        match item {
-            CoverItem::Song(song) => {
-                let is_own = song
-                    .song
-                    .as_ref()
-                    .and_then(|s| s.id.as_deref())
-                    .and_then(parse_track_id)
-                    .is_some();
-                if is_own || cross_provider_metadata_enabled() {
-                    let track_id = self
-                        .resolve_track_id_for_song(&song)
-                        .ok()
-                        .or_else(|| self.find_matching_track_id(&song));
-                    if let Some(id) = track_id
-                        && let Ok(track) = {
-                            let client = self.client.lock().unwrap();
-                            block_on(client.track(id))
-                        }
-                        && let Some(cover) = track.album.cover.as_deref()
-                    {
-                        cover_urls.push(image_uuid_url(cover, 1280, 1280));
-                        cover_urls.push(image_uuid_url(cover, 640, 640));
-                    }
-                }
-            }
-            CoverItem::Album(album) => {
-                if let Some(id) = album.album_id.as_deref().and_then(parse_album_id) {
-                    if let Ok(tidal_album) = {
-                        let client = self.client.lock().unwrap();
-                        block_on(client.album(id))
-                    } && let Some(url) = tidal_album.cover_url(1280, 1280)
-                    {
-                        cover_urls.push(url);
-                    }
-                } else if cross_provider_metadata_enabled() {
-                    let query = format!(
-                        "{} {}",
-                        album.album_name.as_deref().unwrap_or(""),
-                        album.album_artist.as_deref().unwrap_or("")
-                    );
-                    if let Ok(res) = {
-                        let client = self.client.lock().unwrap();
-                        block_on(client.search(SearchQuery::new(query.trim())))
-                    } && let Some(first) = res.albums.items.first()
-                        && let Some(url) = first.cover_url(1280, 1280)
-                    {
-                        cover_urls.push(url);
-                    }
-                }
-            }
-            CoverItem::Artist(artist) => {
-                if let Some(id) = artist.artist_id.as_deref().and_then(parse_artist_id) {
-                    if let Ok(tidal_artist) = {
-                        let client = self.client.lock().unwrap();
-                        block_on(client.artist(id))
-                    } && let Some(url) = tidal_artist.picture_url(750, 750)
-                    {
-                        cover_urls.push(url);
-                    }
-                } else if cross_provider_metadata_enabled()
-                    && let Some(name) = artist.artist_name.as_deref()
-                    && let Ok(res) = {
-                        let client = self.client.lock().unwrap();
-                        block_on(client.search(SearchQuery::new(name.trim())))
-                    }
-                    && let Some(first) = res.artists.items.first()
-                    && let Some(url) = first.picture_url(750, 750)
-                {
-                    cover_urls.push(url);
-                }
-            }
-        }
-
-        let resp = RequestedCoverArtResponse { cover_urls };
-        if !resp.cover_urls.is_empty() {
-            let _ = set_cache_with_ttl(&cache_key, &resp, Some(COVER_ART_CACHE_TTL_SECS));
-        }
-        Ok(resp)
+        self.resolve_cover_art(req)
     }
 
     fn requested_lyrics(
         &self,
         req: RequestedLyricsRequest,
     ) -> MoosyncResult<RequestedLyricsResponse> {
-        let Some(song) = req.song else {
-            return Ok(RequestedLyricsResponse { lyrics: None });
-        };
-        let is_own = song
-            .song
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .and_then(parse_track_id)
-            .is_some();
-        if !is_own && !cross_provider_metadata_enabled() {
-            return Ok(RequestedLyricsResponse { lyrics: None });
-        }
-        let Some((token, country)) = self.active_token_and_country() else {
-            return Ok(RequestedLyricsResponse { lyrics: None });
-        };
-        let Some(track_id) = self
-            .resolve_track_id_for_song(&song)
-            .ok()
-            .or_else(|| self.find_matching_track_id(&song))
-        else {
-            return Ok(RequestedLyricsResponse { lyrics: None });
-        };
-        let cache_key = cache_keys::lyrics(track_id);
-        if let Ok(Some(cached)) = get_cache::<RequestedLyricsResponse>(&cache_key) {
-            return Ok(cached);
-        }
-        let lyrics = match fetch_track_lyrics(&self.http_client, &token, &country, track_id) {
-            Ok(l) => l,
-            Err(err) => {
-                warn!("TIDAL lyrics fetch failed: {err}");
-                None
-            }
-        };
-        let resp = RequestedLyricsResponse { lyrics };
-        if resp.lyrics.is_some() {
-            let _ = set_cache_with_ttl(&cache_key, &resp, Some(LYRICS_CACHE_TTL_SECS));
-        }
-        Ok(resp)
+        self.resolve_lyrics(req)
     }
 }

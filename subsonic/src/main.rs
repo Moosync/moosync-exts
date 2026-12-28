@@ -3,13 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use moosync_edk::{
-    api::{DatabaseEvents, Extension, PlayerProvider, get_network_status},
-    error,
-    handler::register_extension,
-    info,
-    types::GetNetworkStatusRequest,
-};
+use moosync_edk::{api::is_online, handler::register_extension, info};
 
 mod accounts;
 mod cache_keys;
@@ -43,19 +37,7 @@ impl SubsonicExtension {
     }
 }
 
-impl DatabaseEvents for SubsonicExtension {}
-impl PlayerProvider for SubsonicExtension {}
-impl Extension for SubsonicExtension {}
-
-pub(crate) fn is_online() -> bool {
-    match get_network_status(GetNetworkStatusRequest {}) {
-        Ok(resp) => resp.is_online,
-        Err(err) => {
-            error!("Failed to query network status: {:?}", err);
-            true
-        }
-    }
-}
+moosync_edk::impl_default_traits!(SubsonicExtension: DatabaseEvents, PlayerProvider);
 
 /// Initializes the extension, connects if configured, and registers handlers and preferences.
 #[unsafe(no_mangle)]

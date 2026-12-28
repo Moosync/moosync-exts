@@ -1,7 +1,7 @@
 use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
-    api::{Accounts, PreferenceEvents, register_user_preference, set_account},
+    api::{Accounts, PreferenceEvents, is_pref_key, register_user_preference, set_account},
     error,
     types::{
         ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
@@ -14,8 +14,8 @@ use moosync_edk::{
 use crate::SpotifyExtension;
 use crate::config::{
     PREF_CLIENT_ID, PREF_CLIENT_SECRET, PREF_SOLOIST_API_KEY, PREF_SOLOIST_AUDIO_QUALITY,
-    PREF_SOLOIST_WS_PORT, clear_tokens, is_pref_key, load_soloist_api_key,
-    load_soloist_audio_quality, load_soloist_port, load_spotify_config, load_tokens, save_tokens,
+    PREF_SOLOIST_WS_PORT, clear_tokens, load_soloist_api_key, load_soloist_audio_quality,
+    load_soloist_port, load_spotify_config, load_tokens, save_tokens,
 };
 use crate::guidance::{
     MISSING_CREDENTIALS_INSTRUCTIONS, PairingOutcome, is_hash_mismatch_error,

@@ -44,8 +44,6 @@ version = "0.1.0"
 dependencies = [
  "bandcamp 0.3.4",
  "futures",
- "regex",
- "reqwest",
  "scraper",
  "serde",
  "serde_json",

@@ -2,10 +2,8 @@ use std::collections::HashMap;
 
 use futures::executor::block_on;
 use moosync_edk::{
-    api::{
-        duration_to_proto, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents,
-        PlayerProvider, PreferenceEvents, Provider,
-    },
+    MoosyncError, MoosyncResult,
+    api::{Provider, duration_to_proto},
     cache::{get_cache, set_cache_with_ttl},
     error,
     handler::register_extension,
@@ -14,13 +12,17 @@ use moosync_edk::{
         InnerSong, PlaybackUrl, RequestedSearchResultRequest, RequestedSearchResultResponse, Song,
         SongType,
     },
-    warn, MoosyncError, MoosyncResult,
+    warn,
 };
 use radiobrowser::{ApiStation, RadioBrowserAPI};
-use regex::Regex;
 
-mod cache_keys;
 mod url_parser;
+
+const SEARCH_CACHE_PREFIX: &str = "search:";
+
+fn search_cache_key(query: &str) -> String {
+    format!("{SEARCH_CACHE_PREFIX}{}", query.trim().to_lowercase())
+}
 
 #[derive(Debug)]
 struct ParsedSearchTokens {
@@ -41,49 +43,62 @@ impl RadioExtension {
             Ok(rb) => Self { rb: Some(rb) },
             Err(e) => {
                 error!("Failed to initialize radiobrowser instance: {:?}", e);
-                // Continue without radiobrowser instance, search will fail gracefully
                 Self { rb: None }
             }
         }
     }
 
-    fn parse_search_input(&self, input: String) -> ParsedSearchTokens {
-        let re = Regex::new(
-                r#"^"?(?:country:(?P<country>\S+)(?:[\s"]+|$))?(?:country_code:(?P<country_code>\S+)(?:[\s"]+|$))?(?:tags:(?P<tags>\S+)(?:[\s"]+|$))?(?:language:(?P<language>\S+)(?:[\s"]+|$))?(?P<others>.*?)"?$"#
-            ).unwrap();
+    fn parse_search_input(input: &str) -> ParsedSearchTokens {
+        let mut country = None;
+        let mut country_code = None;
+        let mut tags = None;
+        let mut language = None;
+        let mut name = String::new();
+        let mut rest = input.trim().trim_start_matches('"');
 
-        let caps = re
-            .captures(&input)
-            .expect("Input didn't match expected format");
+        while !rest.is_empty() {
+            let (token, after) = match rest.find(char::is_whitespace) {
+                Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+                None => (rest, ""),
+            };
+            let clean = token.trim_end_matches('"');
+            if let Some(val) = clean.strip_prefix("country:")
+                && !val.is_empty()
+                && country.is_none()
+            {
+                country = Some(val.to_string());
+                rest = after.trim_start_matches('"');
+            } else if let Some(val) = clean.strip_prefix("country_code:")
+                && !val.is_empty()
+                && country_code.is_none()
+            {
+                country_code = Some(val.to_string());
+                rest = after.trim_start_matches('"');
+            } else if let Some(val) = clean.strip_prefix("tags:")
+                && !val.is_empty()
+                && tags.is_none()
+            {
+                tags = Some(val.split(',').map(str::to_string).collect());
+                rest = after.trim_start_matches('"');
+            } else if let Some(val) = clean.strip_prefix("language:")
+                && !val.is_empty()
+                && language.is_none()
+            {
+                language = Some(val.to_string());
+                rest = after.trim_start_matches('"');
+            } else {
+                name = rest.trim_end_matches('"').to_string();
+                break;
+            }
+        }
 
-        let country = caps
-            .name("country")
-            .map(|m| m.as_str().trim_end_matches('"').to_string());
-        let country_code = caps
-            .name("country_code")
-            .map(|m| m.as_str().trim_end_matches('"').to_string());
-        let tags = caps.name("tags").map(|m| {
-            m.as_str()
-                .trim_end_matches('"')
-                .split(',')
-                .map(|s| s.to_string())
-                .collect()
-        });
-        let language = caps
-            .name("language")
-            .map(|m| m.as_str().trim_end_matches('"').to_string());
-        let name = caps
-            .name("others")
-            .map_or("".to_string(), |m| m.as_str().to_string());
-
-        let ret = ParsedSearchTokens {
+        ParsedSearchTokens {
             country,
             country_code,
             tags,
             language,
             name,
-        };
-        ret
+        }
     }
 
     fn direct_stream_song(&self, stream_url: &str) -> Song {
@@ -175,8 +190,10 @@ impl RadioExtension {
     }
 }
 
-impl PlayerEvents for RadioExtension {}
-impl PlayerProvider for RadioExtension {}
+moosync_edk::impl_default_traits!(
+    RadioExtension: PlayerEvents, PlayerProvider, DatabaseEvents, PreferenceEvents, ContextMenu, Accounts
+);
+
 impl Provider for RadioExtension {
     fn requested_search_result(
         &self,
@@ -192,7 +209,7 @@ impl Provider for RadioExtension {
             return Ok(RequestedSearchResultResponse::default());
         }
 
-        let cache_key = cache_keys::search(query);
+        let cache_key = search_cache_key(query);
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
@@ -210,24 +227,20 @@ impl Provider for RadioExtension {
             return Ok(res);
         }
 
-        let data = self.parse_search_input(query.to_string());
+        let data = Self::parse_search_input(query);
         let mut builder = rb.get_stations();
         if let Some(country) = data.country {
             builder = builder.country(capitalize_first(&country));
         }
-
         if let Some(country_code) = data.country_code {
             builder = builder.countrycode(country_code.to_uppercase());
         }
-
         if let Some(language) = data.language {
             builder = builder.language(language);
         }
-
         if let Some(tags) = data.tags {
-            builder = builder.tag_list(tags.iter().map(|s| s.as_str()).collect());
+            builder = builder.tag_list(tags.iter().map(String::as_str).collect());
         }
-
         if !data.name.is_empty() {
             builder = builder.name(data.name);
         }
@@ -244,11 +257,6 @@ impl Provider for RadioExtension {
         Ok(res)
     }
 }
-impl DatabaseEvents for RadioExtension {}
-impl PreferenceEvents for RadioExtension {}
-impl ContextMenu for RadioExtension {}
-impl Accounts for RadioExtension {}
-impl Extension for RadioExtension {}
 
 fn capitalize_first(s: &str) -> String {
     let mut chars = s.chars();
@@ -261,9 +269,7 @@ fn capitalize_first(s: &str) -> String {
 #[unsafe(no_mangle)]
 pub extern "C" fn init() {
     info!("Initializing RadioExtension");
-
     register_extension(Box::new(RadioExtension::new())).unwrap();
-
     info!("Initialized RadioExtension");
 }
 

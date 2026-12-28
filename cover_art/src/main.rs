@@ -16,67 +16,56 @@
 
 use std::{collections::HashSet, sync::Mutex};
 
-use futures::executor::block_on;
 use moosync_edk::{
-    api::{
-        get_cache, set_cache, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents,
-        PlayerProvider, PreferenceEvents, Provider,
-    },
-    handler::register_extension,
-    info,
-    types::{
-        requested_cover_art_request::Item, Album, Artist, RequestedCoverArtRequest,
-        RequestedCoverArtResponse, Song,
-    },
     MoosyncResult,
+    api::{Provider, get_cache, set_cache},
+    handler::register_extension,
+    http::{HttpRequest, request},
+    impl_default_traits, info,
+    types::{
+        Album, Artist, RequestedCoverArtRequest, RequestedCoverArtResponse, Song,
+        requested_cover_art_request::Item,
+    },
 };
-use reqwest::Client;
-use serde::Deserialize;
-use tracing;
+use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
 mod cache_keys;
 
 struct CoverArtExtension {
-    client: Client,
     attempted_keys: Mutex<HashSet<String>>,
 }
 
-impl Extension for CoverArtExtension {}
-impl PlayerProvider for CoverArtExtension {}
-impl PlayerEvents for CoverArtExtension {}
-impl PreferenceEvents for CoverArtExtension {}
-impl DatabaseEvents for CoverArtExtension {}
-impl Accounts for CoverArtExtension {}
-impl ContextMenu for CoverArtExtension {}
+impl_default_traits!(
+    CoverArtExtension: PlayerProvider,
+    PlayerEvents,
+    PreferenceEvents,
+    DatabaseEvents,
+    Accounts,
+    ContextMenu,
+);
 
 #[derive(Deserialize, Debug)]
-struct DeezerSongAlbum {
+struct DeezerCover {
     cover_xl: Option<String>,
     cover_big: Option<String>,
     cover_medium: Option<String>,
+}
+
+impl DeezerCover {
+    fn best_url(self) -> Option<String> {
+        self.cover_xl.or(self.cover_big).or(self.cover_medium)
+    }
 }
 
 #[derive(Deserialize, Debug)]
 struct DeezerSongItem {
-    album: Option<DeezerSongAlbum>,
+    album: Option<DeezerCover>,
 }
 
 #[derive(Deserialize, Debug)]
-struct DeezerSongSearchResponse {
-    data: Vec<DeezerSongItem>,
-}
-
-#[derive(Deserialize, Debug)]
-struct DeezerAlbumItem {
-    cover_xl: Option<String>,
-    cover_big: Option<String>,
-    cover_medium: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
-struct DeezerAlbumSearchResponse {
-    data: Vec<DeezerAlbumItem>,
+struct DeezerListResponse<T> {
+    data: Vec<T>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -84,11 +73,6 @@ struct DeezerArtistItem {
     picture_xl: Option<String>,
     picture_big: Option<String>,
     picture_medium: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
-struct DeezerArtistSearchResponse {
-    data: Vec<DeezerArtistItem>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -112,188 +96,152 @@ struct MusicBrainzSearchResponse {
     releases: Vec<MusicBrainzReleaseItem>,
 }
 
+fn fetch_json<T: DeserializeOwned>(
+    base: &str,
+    params: &[(&str, &str)],
+    user_agent: Option<&str>,
+    label: &str,
+) -> Option<T> {
+    let mut url = Url::parse(base).ok()?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in params {
+            pairs.append_pair(k, v);
+        }
+    }
+    info!("Querying {label}: {url}");
+    let mut req = HttpRequest::get(url.as_str());
+    if let Some(ua) = user_agent {
+        req = req.header("User-Agent", ua);
+    }
+    let resp = request(&req).ok()?;
+    if !resp.is_success() {
+        return None;
+    }
+    resp.json().ok()
+}
+
+fn push_itunes_artwork(resp: ItunesSearchResponse, urls: &mut Vec<String>) {
+    for item in resp.results {
+        if let Some(artwork_100) = item.artwork_url_100 {
+            urls.push(artwork_100.replace("100x100bb", "1000x1000bb"));
+            urls.push(artwork_100);
+        }
+    }
+}
+
 impl CoverArtExtension {
     #[tracing::instrument(level = "debug", skip_all)]
-    fn fetch_song_deezer(&self, song: &Song, urls: &mut Vec<String>) {
-        let Some(inner) = &song.song else { return; };
-        let Some(title) = &inner.title else { return; };
-        if title.is_empty() { return; }
-
+    fn fetch_song_covers(&self, song: &Song, urls: &mut Vec<String>) {
+        let Some(title) = song
+            .song
+            .as_ref()
+            .and_then(|s| s.title.as_deref())
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
         let artist_name = song
             .artists
             .first()
             .and_then(|a| a.artist_name.as_deref())
             .unwrap_or_default();
-
         let query = format!("{title} {artist_name}");
-        let Ok(mut search_url) = Url::parse("https://api.deezer.com/search") else { return; };
-        search_url
-            .query_pairs_mut()
-            .append_pair("q", query.trim())
-            .append_pair("limit", "3");
+        let trimmed = query.trim();
 
-        info!("Querying Deezer song cover: {search_url}");
-        let Ok(resp) = block_on(self.client.get(search_url.as_str()).send()) else { return; };
-        if !resp.status().is_success() { return; }
-
-        let Ok(parsed) = block_on(resp.json::<DeezerSongSearchResponse>()) else { return; };
-        for item in parsed.data {
-            if let Some(album) = item.album {
-                if let Some(url) = album.cover_xl {
-                    urls.push(url);
-                } else if let Some(url) = album.cover_big {
-                    urls.push(url);
-                } else if let Some(url) = album.cover_medium {
+        if let Some(parsed) = fetch_json::<DeezerListResponse<DeezerSongItem>>(
+            "https://api.deezer.com/search",
+            &[("q", trimmed), ("limit", "3")],
+            None,
+            "Deezer song cover",
+        ) {
+            for item in parsed.data {
+                if let Some(url) = item.album.and_then(DeezerCover::best_url) {
                     urls.push(url);
                 }
             }
         }
-    }
 
-    #[tracing::instrument(level = "debug", skip_all)]
-    fn fetch_song_itunes(&self, song: &Song, urls: &mut Vec<String>) {
-        let Some(inner) = &song.song else { return; };
-        let Some(title) = &inner.title else { return; };
-        if title.is_empty() { return; }
-
-        let artist_name = song
-            .artists
-            .first()
-            .and_then(|a| a.artist_name.as_deref())
-            .unwrap_or_default();
-
-        let query = format!("{title} {artist_name}");
-        let Ok(mut search_url) = Url::parse("https://itunes.apple.com/search") else { return; };
-        search_url
-            .query_pairs_mut()
-            .append_pair("term", query.trim())
-            .append_pair("entity", "musicTrack")
-            .append_pair("limit", "3");
-
-        info!("Querying iTunes song cover: {search_url}");
-        let Ok(resp) = block_on(self.client.get(search_url.as_str()).send()) else { return; };
-        if !resp.status().is_success() { return; }
-
-        let Ok(parsed) = block_on(resp.json::<ItunesSearchResponse>()) else { return; };
-        for item in parsed.results {
-            if let Some(artwork_100) = item.artwork_url_100 {
-                let high_res = artwork_100.replace("100x100bb", "1000x1000bb");
-                urls.push(high_res);
-                urls.push(artwork_100);
-            }
+        if let Some(parsed) = fetch_json::<ItunesSearchResponse>(
+            "https://itunes.apple.com/search",
+            &[("term", trimmed), ("entity", "musicTrack"), ("limit", "3")],
+            None,
+            "iTunes song cover",
+        ) {
+            push_itunes_artwork(parsed, urls);
         }
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
-    fn fetch_album_deezer(&self, album: &Album, urls: &mut Vec<String>) {
-        let Some(name) = &album.album_name else { return; };
-        if name.is_empty() { return; }
-
+    fn fetch_album_covers(&self, album: &Album, urls: &mut Vec<String>) {
+        let Some(name) = album.album_name.as_deref().filter(|n| !n.is_empty()) else {
+            return;
+        };
         let artist = album.album_artist.as_deref().unwrap_or_default();
         let query = format!("{name} {artist}");
-        let Ok(mut search_url) = Url::parse("https://api.deezer.com/search/album") else { return; };
-        search_url
-            .query_pairs_mut()
-            .append_pair("q", query.trim())
-            .append_pair("limit", "3");
+        let trimmed = query.trim();
 
-        info!("Querying Deezer album cover: {search_url}");
-        let Ok(resp) = block_on(self.client.get(search_url.as_str()).send()) else { return; };
-        if !resp.status().is_success() { return; }
+        if let Some(parsed) = fetch_json::<DeezerListResponse<DeezerCover>>(
+            "https://api.deezer.com/search/album",
+            &[("q", trimmed), ("limit", "3")],
+            None,
+            "Deezer album cover",
+        ) {
+            for item in parsed.data {
+                if let Some(url) = item.best_url() {
+                    urls.push(url);
+                }
+            }
+        }
 
-        let Ok(parsed) = block_on(resp.json::<DeezerAlbumSearchResponse>()) else { return; };
-        for item in parsed.data {
-            if let Some(url) = item.cover_xl {
-                urls.push(url);
-            } else if let Some(url) = item.cover_big {
-                urls.push(url);
-            } else if let Some(url) = item.cover_medium {
-                urls.push(url);
+        if let Some(parsed) = fetch_json::<ItunesSearchResponse>(
+            "https://itunes.apple.com/search",
+            &[("term", trimmed), ("entity", "album"), ("limit", "3")],
+            None,
+            "iTunes album cover",
+        ) {
+            push_itunes_artwork(parsed, urls);
+        }
+
+        let mb_query = format!("release:\"{name}\" AND artist:\"{artist}\"");
+        if let Some(parsed) = fetch_json::<MusicBrainzSearchResponse>(
+            "https://musicbrainz.org/ws/2/release/",
+            &[("query", mb_query.trim()), ("fmt", "json"), ("limit", "3")],
+            Some("Moosync/1.0 ( support@moosync.app )"),
+            "MusicBrainz album cover",
+        ) {
+            for item in parsed.releases {
+                urls.push(format!(
+                    "https://coverartarchive.org/release/{}/front-500",
+                    item.id
+                ));
+                urls.push(format!(
+                    "https://coverartarchive.org/release/{}/front",
+                    item.id
+                ));
             }
         }
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
-    fn fetch_album_itunes(&self, album: &Album, urls: &mut Vec<String>) {
-        let Some(name) = &album.album_name else { return; };
-        if name.is_empty() { return; }
-
-        let artist = album.album_artist.as_deref().unwrap_or_default();
-        let query = format!("{name} {artist}");
-        let Ok(mut search_url) = Url::parse("https://itunes.apple.com/search") else { return; };
-        search_url
-            .query_pairs_mut()
-            .append_pair("term", query.trim())
-            .append_pair("entity", "album")
-            .append_pair("limit", "3");
-
-        info!("Querying iTunes album cover: {search_url}");
-        let Ok(resp) = block_on(self.client.get(search_url.as_str()).send()) else { return; };
-        if !resp.status().is_success() { return; }
-
-        let Ok(parsed) = block_on(resp.json::<ItunesSearchResponse>()) else { return; };
-        for item in parsed.results {
-            if let Some(artwork_100) = item.artwork_url_100 {
-                let high_res = artwork_100.replace("100x100bb", "1000x1000bb");
-                urls.push(high_res);
-                urls.push(artwork_100);
-            }
-        }
-    }
-
-    #[tracing::instrument(level = "debug", skip_all)]
-    fn fetch_album_musicbrainz(&self, album: &Album, urls: &mut Vec<String>) {
-        let Some(name) = &album.album_name else { return; };
-        if name.is_empty() { return; }
-
-        let artist = album.album_artist.as_deref().unwrap_or_default();
-        let query = format!("release:\"{name}\" AND artist:\"{artist}\"");
-        let Ok(mut search_url) = Url::parse("https://musicbrainz.org/ws/2/release/") else { return; };
-        search_url
-            .query_pairs_mut()
-            .append_pair("query", query.trim())
-            .append_pair("fmt", "json")
-            .append_pair("limit", "3");
-
-        info!("Querying MusicBrainz album cover: {search_url}");
-        let Ok(resp) = block_on(
-            self.client
-                .get(search_url.as_str())
-                .header("User-Agent", "Moosync/1.0 ( support@moosync.app )")
-                .send(),
-        ) else { return; };
-        if !resp.status().is_success() { return; }
-
-        let Ok(parsed) = block_on(resp.json::<MusicBrainzSearchResponse>()) else { return; };
-        for item in parsed.releases {
-            urls.push(format!("https://coverartarchive.org/release/{}/front-500", item.id));
-            urls.push(format!("https://coverartarchive.org/release/{}/front", item.id));
-        }
-    }
-
-    #[tracing::instrument(level = "debug", skip_all)]
-    fn fetch_artist_deezer(&self, artist: &Artist, urls: &mut Vec<String>) {
-        let Some(name) = &artist.artist_name else { return; };
-        if name.is_empty() { return; }
-
-        let Ok(mut search_url) = Url::parse("https://api.deezer.com/search/artist") else { return; };
-        search_url
-            .query_pairs_mut()
-            .append_pair("q", name.trim())
-            .append_pair("limit", "3");
-
-        info!("Querying Deezer artist picture: {search_url}");
-        let Ok(resp) = block_on(self.client.get(search_url.as_str()).send()) else { return; };
-        if !resp.status().is_success() { return; }
-
-        let Ok(parsed) = block_on(resp.json::<DeezerArtistSearchResponse>()) else { return; };
-        for item in parsed.data {
-            if let Some(url) = item.picture_xl {
-                urls.push(url);
-            } else if let Some(url) = item.picture_big {
-                urls.push(url);
-            } else if let Some(url) = item.picture_medium {
-                urls.push(url);
+    fn fetch_artist_covers(&self, artist: &Artist, urls: &mut Vec<String>) {
+        let Some(name) = artist.artist_name.as_deref().filter(|n| !n.is_empty()) else {
+            return;
+        };
+        if let Some(parsed) = fetch_json::<DeezerListResponse<DeezerArtistItem>>(
+            "https://api.deezer.com/search/artist",
+            &[("q", name.trim()), ("limit", "3")],
+            None,
+            "Deezer artist picture",
+        ) {
+            for item in parsed.data {
+                if let Some(url) = item
+                    .picture_xl
+                    .or(item.picture_big)
+                    .or(item.picture_medium)
+                {
+                    urls.push(url);
+                }
             }
         }
     }
@@ -344,40 +292,26 @@ impl Provider for CoverArtExtension {
 
         let mut urls = Vec::new();
         match req.item {
-            Some(Item::Song(song)) => {
-                self.fetch_song_deezer(&song, &mut urls);
-                self.fetch_song_itunes(&song, &mut urls);
-            }
-            Some(Item::Album(album)) => {
-                self.fetch_album_deezer(&album, &mut urls);
-                self.fetch_album_itunes(&album, &mut urls);
-                self.fetch_album_musicbrainz(&album, &mut urls);
-            }
-            Some(Item::Artist(artist)) => {
-                self.fetch_artist_deezer(&artist, &mut urls);
-            }
+            Some(Item::Song(song)) => self.fetch_song_covers(&song, &mut urls),
+            Some(Item::Album(album)) => self.fetch_album_covers(&album, &mut urls),
+            Some(Item::Artist(artist)) => self.fetch_artist_covers(&artist, &mut urls),
             None => {}
         }
 
-        if let Some(ref key) = cache_key {
-            if !urls.is_empty() {
-                let _ = set_cache(
-                    key,
-                    &RequestedCoverArtResponse {
-                        cover_urls: urls.clone(),
-                    },
-                );
-            }
+        let resp = RequestedCoverArtResponse { cover_urls: urls };
+        if let Some(ref key) = cache_key
+            && !resp.cover_urls.is_empty()
+        {
+            let _ = set_cache(key, &resp);
         }
 
-        Ok(RequestedCoverArtResponse { cover_urls: urls })
+        Ok(resp)
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn init() {
     let extension = CoverArtExtension {
-        client: Client::new(),
         attempted_keys: Mutex::new(HashSet::new()),
     };
     let _ = register_extension(Box::new(extension));
