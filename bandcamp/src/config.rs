@@ -3,8 +3,7 @@
 use moosync_edk::{
     MoosyncResult,
     api::{
-        delete_secure, get_bool_pref, get_secure, register_user_preference, set_secure,
-        text_input_pref, toggle_pref,
+        delete_secure, get_secure, register_user_preference, set_secure, text_input_pref,
     },
     error,
     types::RegisterUserPreferenceRequest,
@@ -21,31 +20,15 @@ pub const BANDCAMP_OAUTH_ROUTE: &str = "bandcamp";
 pub const IDENTITY_COOKIE_NAME: &str = "identity";
 
 pub const PREF_IDENTITY_COOKIE: &str = "bandcamp_identity_cookie";
-pub const PREF_CROSS_PROVIDER_METADATA: &str = "bandcamp_cross_provider_metadata";
-pub const PREF_FALLBACK_PLAYBACK: &str = "bandcamp_fallback_playback";
 
 pub fn register_prefs() -> MoosyncResult<()> {
     register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![
-            text_input_pref(
-                PREF_IDENTITY_COOKIE,
-                "Identity Cookie",
-                "Optional Bandcamp identity cookie for manual login fallback",
-                None,
-            ),
-            toggle_pref(
-                PREF_CROSS_PROVIDER_METADATA,
-                "Cross-Provider Cover Art & Lyrics",
-                "Allow Bandcamp to supply cover art and artist lyrics for non-Bandcamp songs",
-                true,
-            ),
-            toggle_pref(
-                PREF_FALLBACK_PLAYBACK,
-                "Fallback Playback",
-                "Allow Bandcamp to resolve playback for non-Bandcamp songs by matching title and artist",
-                false,
-            ),
-        ],
+        prefs: vec![text_input_pref(
+            PREF_IDENTITY_COOKIE,
+            "Identity Cookie",
+            "Optional Bandcamp identity cookie for manual login fallback",
+            None,
+        )],
     })?;
     Ok(())
 }
@@ -68,12 +51,4 @@ pub fn clear_identity_cookie() {
     if let Err(err) = save_identity_cookie(None) {
         error!("Failed to clear Bandcamp identity cookie: {err}");
     }
-}
-
-pub fn cross_provider_metadata_enabled() -> bool {
-    get_bool_pref(PREF_CROSS_PROVIDER_METADATA, true)
-}
-
-pub fn fallback_playback_enabled() -> bool {
-    get_bool_pref(PREF_FALLBACK_PLAYBACK, false)
 }

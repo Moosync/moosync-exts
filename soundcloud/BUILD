@@ -28,7 +28,7 @@ rust_extension(
         PROVIDER_SCOPES.ALBUM_SONGS,
         PROVIDER_SCOPES.ACCOUNTS,
     ],
-    version = "2.3.0",
+    version = "2.3.1",
     webview_keys = [
         {
             "storage": "cookie",

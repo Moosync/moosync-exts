@@ -9,16 +9,10 @@ const SAMPLE_WIDEVINE_PSSH_B64: &str =
     "AAAAW3Bzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAADsIARIQ62dqu8s0Xpa7z2FmMPGj2hoNd2lkZXZpbmVfdGVzdCIQZmtqM2xqYVNkZmFsa3IzaioCSEQyAA==";
 
 #[test]
-fn test_load_widevine_device_bundled_and_override() {
-    let bundled = load_widevine_device(None);
-    let empty_override = load_widevine_device(Some("   "));
-    let invalid_b64 = load_widevine_device(Some("!!!not_base64!!!"));
-    let invalid_wvd = load_widevine_device(Some(&STANDARD.encode(b"not a wvd")));
+fn test_load_widevine_device_bundled() {
+    let bundled = load_widevine_device();
 
     assert!(bundled.is_ok());
-    assert!(empty_override.is_ok());
-    assert!(invalid_b64.is_err());
-    assert!(invalid_wvd.is_err());
 }
 
 #[test]
@@ -81,7 +75,7 @@ fn test_parse_pssh_from_uri_box_and_raw_kid() {
 
 #[test]
 fn test_begin_license_request_generates_challenge() {
-    let device = load_widevine_device(None).unwrap();
+    let device = load_widevine_device().unwrap();
     let pssh = parse_pssh_from_uri(&format!("data:text/plain;base64,{SAMPLE_WIDEVINE_PSSH_B64}"))
         .unwrap();
 

@@ -32,7 +32,7 @@ rust_extension(
         PROVIDER_SCOPES.SONG_CONTEXT_MENU: "Add or remove Bandcamp tracks from your Wishlist",
         PROVIDER_SCOPES.PLAYLIST_CONTEXT_MENU: "Refresh cached Bandcamp collection and wishlist playlists",
     },
-    version = "0.1.0",
+    version = "0.1.1",
     webview_keys = [
         {
             "storage": "cookie",

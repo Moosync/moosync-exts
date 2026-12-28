@@ -165,7 +165,7 @@ rust_extension(
             "binaries": _SOLOIST_X86_64_BINS,
         },
         "android/x86_64": {
-            "bundle_files": [
+            "data": [
                 "//spotify/glibc:glibc_x86_64_tar_gz",
                 "//spotify/aaudio_sink:aaudio_sink",
             ],
@@ -174,7 +174,7 @@ rust_extension(
             },
         },
         "android/aarch64": {
-            "bundle_files": [
+            "data": [
                 "//spotify/glibc:glibc_arm64_tar_gz",
                 "//spotify/aaudio_sink:aaudio_sink",
             ],

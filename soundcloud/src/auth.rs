@@ -5,7 +5,6 @@ use url::form_urlencoded;
 
 pub const OAUTH_TOKEN_KEY: &str = "oauth_token";
 pub const OAUTH_REFRESH_TOKEN_KEY: &str = "oauth_refresh_token";
-pub const WIDEVINE_WVD_KEY: &str = "widevine_wvd";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoundcloudTokens {

@@ -14,10 +14,9 @@ use moosync_edk::{
 
 use crate::BandcampExtension;
 use crate::cache_keys::{self, COVER_ART_CACHE_TTL_SECS, LYRICS_CACHE_TTL_SECS};
-use crate::config::cross_provider_metadata_enabled;
 use crate::lyrics::fetch_track_lyrics;
 use crate::mapper::{bc_album_cover_high, bc_album_cover_low};
-use crate::matching::{parse_album_id, parse_artist_id, parse_track_id};
+use crate::matching::{parse_album_id, parse_artist_id};
 
 impl BandcampExtension {
     pub(crate) fn resolve_cover_art(
@@ -59,36 +58,28 @@ impl BandcampExtension {
         let mut cover_urls = Vec::new();
         match item {
             CoverItem::Song(song) => {
-                let is_own = song
-                    .song
-                    .as_ref()
-                    .and_then(|s| s.id.as_deref())
-                    .and_then(parse_track_id)
-                    .is_some();
-                if is_own || cross_provider_metadata_enabled() {
-                    if let Ok(track_ref) = self.resolve_track_ref_for_song(&song)
-                        && let Ok(album) = self.fetch_tralbum(
-                            track_ref.band_id,
-                            track_ref.tralbum_type,
-                            track_ref.tralbum_id,
-                        )
-                    {
-                        if let Some(high) = bc_album_cover_high(&album) {
-                            cover_urls.push(high);
-                        }
-                        if let Some(low) = bc_album_cover_low(&album) {
-                            cover_urls.push(low);
-                        }
-                    } else if let Some(track_ref) = self.find_matching_track_ref(&song)
-                        && let Ok(album) = self.fetch_tralbum(
-                            track_ref.band_id,
-                            track_ref.tralbum_type,
-                            track_ref.tralbum_id,
-                        )
-                        && let Some(high) = bc_album_cover_high(&album)
-                    {
+                if let Ok(track_ref) = self.resolve_track_ref_for_song(&song)
+                    && let Ok(album) = self.fetch_tralbum(
+                        track_ref.band_id,
+                        track_ref.tralbum_type,
+                        track_ref.tralbum_id,
+                    )
+                {
+                    if let Some(high) = bc_album_cover_high(&album) {
                         cover_urls.push(high);
                     }
+                    if let Some(low) = bc_album_cover_low(&album) {
+                        cover_urls.push(low);
+                    }
+                } else if let Some(track_ref) = self.find_matching_track_ref(&song)
+                    && let Ok(album) = self.fetch_tralbum(
+                        track_ref.band_id,
+                        track_ref.tralbum_type,
+                        track_ref.tralbum_id,
+                    )
+                    && let Some(high) = bc_album_cover_high(&album)
+                {
+                    cover_urls.push(high);
                 }
             }
             CoverItem::Album(album) => {
@@ -101,7 +92,7 @@ impl BandcampExtension {
                     {
                         cover_urls.push(high);
                     }
-                } else if cross_provider_metadata_enabled() {
+                } else {
                     let query = format!(
                         "{} {}",
                         album.album_name.as_deref().unwrap_or(""),
@@ -130,8 +121,7 @@ impl BandcampExtension {
                     {
                         cover_urls.push(url);
                     }
-                } else if cross_provider_metadata_enabled()
-                    && let Some(name) = artist.artist_name.as_deref()
+                } else if let Some(name) = artist.artist_name.as_deref()
                     && let Ok(results) = block_on(bandcamp::search(name.trim()))
                 {
                     for res in results {
@@ -161,15 +151,6 @@ impl BandcampExtension {
         let Some(song) = req.song else {
             return Ok(RequestedLyricsResponse { lyrics: None });
         };
-        let is_own = song
-            .song
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .and_then(parse_track_id)
-            .is_some();
-        if !is_own && !cross_provider_metadata_enabled() {
-            return Ok(RequestedLyricsResponse { lyrics: None });
-        }
         let track_ref = match self.resolve_track_ref_for_song(&song) {
             Ok(r) => r,
             Err(_) => match self.find_matching_track_ref(&song) {

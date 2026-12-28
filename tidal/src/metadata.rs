@@ -14,10 +14,9 @@ use tidalrs::SearchQuery;
 
 use crate::TidalExtension;
 use crate::cache_keys::{self, COVER_ART_CACHE_TTL_SECS, LYRICS_CACHE_TTL_SECS};
-use crate::config::cross_provider_metadata_enabled;
 use crate::lyrics::fetch_track_lyrics;
 use crate::mapper::image_uuid_url;
-use crate::matching::{parse_album_id, parse_artist_id, parse_track_id};
+use crate::matching::{parse_album_id, parse_artist_id};
 
 impl TidalExtension {
     pub(crate) fn resolve_cover_art(
@@ -57,27 +56,19 @@ impl TidalExtension {
         let mut cover_urls = Vec::new();
         match item {
             CoverItem::Song(song) => {
-                let is_own = song
-                    .song
-                    .as_ref()
-                    .and_then(|s| s.id.as_deref())
-                    .and_then(parse_track_id)
-                    .is_some();
-                if is_own || cross_provider_metadata_enabled() {
-                    let track_id = self
-                        .resolve_track_id_for_song(&song)
-                        .ok()
-                        .or_else(|| self.find_matching_track_id(&song));
-                    if let Some(id) = track_id
-                        && let Ok(track) = {
-                            let client = self.client.lock().unwrap();
-                            block_on(client.track(id))
-                        }
-                        && let Some(cover) = track.album.cover.as_deref()
-                    {
-                        cover_urls.push(image_uuid_url(cover, 1280, 1280));
-                        cover_urls.push(image_uuid_url(cover, 640, 640));
+                let track_id = self
+                    .resolve_track_id_for_song(&song)
+                    .ok()
+                    .or_else(|| self.find_matching_track_id(&song));
+                if let Some(id) = track_id
+                    && let Ok(track) = {
+                        let client = self.client.lock().unwrap();
+                        block_on(client.track(id))
                     }
+                    && let Some(cover) = track.album.cover.as_deref()
+                {
+                    cover_urls.push(image_uuid_url(cover, 1280, 1280));
+                    cover_urls.push(image_uuid_url(cover, 640, 640));
                 }
             }
             CoverItem::Album(album) => {
@@ -89,7 +80,7 @@ impl TidalExtension {
                     {
                         cover_urls.push(url);
                     }
-                } else if cross_provider_metadata_enabled() {
+                } else {
                     let query = format!(
                         "{} {}",
                         album.album_name.as_deref().unwrap_or(""),
@@ -114,8 +105,7 @@ impl TidalExtension {
                     {
                         cover_urls.push(url);
                     }
-                } else if cross_provider_metadata_enabled()
-                    && let Some(name) = artist.artist_name.as_deref()
+                } else if let Some(name) = artist.artist_name.as_deref()
                     && let Ok(res) = {
                         let client = self.client.lock().unwrap();
                         block_on(client.search(SearchQuery::new(name.trim())))
@@ -142,15 +132,6 @@ impl TidalExtension {
         let Some(song) = req.song else {
             return Ok(RequestedLyricsResponse { lyrics: None });
         };
-        let is_own = song
-            .song
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .and_then(parse_track_id)
-            .is_some();
-        if !is_own && !cross_provider_metadata_enabled() {
-            return Ok(RequestedLyricsResponse { lyrics: None });
-        }
         let Some((token, country)) = self.active_token_and_country() else {
             return Ok(RequestedLyricsResponse { lyrics: None });
         };

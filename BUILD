@@ -6,6 +6,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files(glob(["*.asc"], allow_empty = True))
 
 EXTENSIONS = [
+    "//apple_music",
     "//bandcamp",
     "//cover_art",
     "//discord",

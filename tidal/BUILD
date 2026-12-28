@@ -35,7 +35,7 @@ rust_extension(
         PROVIDER_SCOPES.SONG_CONTEXT_MENU: "Add or remove TIDAL tracks from your Favorites",
         PROVIDER_SCOPES.PLAYLIST_CONTEXT_MENU: "Refresh cached TIDAL playlists",
     },
-    version = "0.1.0",
+    version = "0.1.1",
     deps = all_crate_deps(),
 )
 

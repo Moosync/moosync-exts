@@ -94,15 +94,6 @@ def _register_common_mocks(moounit: Moounit) -> None:
                         id="oauth_token",
                         subtitle="SoundCloud oauth_token cookie for Go+ and library access",
                     ),
-                    pref_pb.PreferenceItem(
-                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_TEXT_INPUT_GROUP,
-                        title="Widevine Device (WVD base64)",
-                        id="widevine_wvd",
-                        subtitle=(
-                            "Optional base64-encoded Widevine L3 .wvd override"
-                            " (leave empty for bundled device)"
-                        ),
-                    ),
                 ]
             )
         ),
@@ -127,7 +118,6 @@ def entry(moounit: Moounit):
     _register_common_mocks(moounit)
     _mock_empty_secure(moounit, "oauth_token")
     _mock_empty_secure(moounit, "oauth_refresh_token")
-    _mock_empty_secure(moounit, "widevine_wvd")
     moounit.expect_command(
         pb.MainCommand(
             set_account=pb.SetAccountRequest(
@@ -178,7 +168,6 @@ def authed_entry(moounit: Moounit):
             )
         ),
     )
-    _mock_empty_secure(moounit, "widevine_wvd")
     moounit.expect_command(
         pb.MainCommand(
             set_account=pb.SetAccountRequest(

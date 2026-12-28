@@ -25,15 +25,7 @@ fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("Invalid base64 payload: {err}"))
 }
 
-pub fn load_widevine_device(override_b64: Option<&str>) -> Result<Device, String> {
-    if let Some(raw) = override_b64 {
-        let cleaned = strip_whitespace(raw);
-        if !cleaned.is_empty() {
-            let bytes = decode_base64_flexible(&cleaned)?;
-            return Device::read_wvd(bytes.as_slice())
-                .map_err(|err| format!("Invalid Widevine device (.wvd): {err}"));
-        }
-    }
+pub fn load_widevine_device() -> Result<Device, String> {
     Device::read_wvd(BUNDLED_WVD)
         .map_err(|err| format!("Failed to load bundled Widevine device: {err}"))
 }

@@ -13,7 +13,6 @@ use url::Url;
 
 use crate::BandcampExtension;
 use crate::cache_keys;
-use crate::config::fallback_playback_enabled;
 use crate::matching::parse_track_id;
 
 const DEFAULT_STREAM_EXPIRY_SECS: i64 = 3600;
@@ -93,10 +92,9 @@ impl BandcampExtension {
         let is_own = own_track_id.is_some();
         let track_ref = match self.resolve_track_ref_for_song(&song) {
             Ok(r) => r,
-            Err(_) if fallback_playback_enabled() => self
+            Err(_) => self
                 .find_matching_track_ref(&song)
                 .ok_or("No matching Bandcamp track found")?,
-            Err(err) => return Err(err),
         };
         let track_offline_key = cache_keys::playback_offline(&track_ref.track_id.to_string());
         let album = match self.fetch_tralbum(

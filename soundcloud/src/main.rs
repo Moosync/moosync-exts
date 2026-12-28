@@ -32,14 +32,13 @@ mod models;
 mod url_parser;
 
 use auth::{
-    OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, WIDEVINE_WVD_KEY, extract_token_from_text,
+    OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, extract_token_from_text,
     extract_tokens_from_cookies,
 };
 use client::{SoundcloudClient, webview_user_agent};
 use convert::{
     sc_playlist_to_album, sc_playlist_to_playlist, sc_track_to_song, sc_user_to_artist,
 };
-use drm::load_widevine_device;
 use models::{
     LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN, parse_sc_id,
     resolve_artist_name,
@@ -64,9 +63,8 @@ impl SoundcloudExtension {
     fn new() -> Self {
         let oauth_token = Self::get_secure_string(OAUTH_TOKEN_KEY);
         let refresh_token = Self::get_secure_string(OAUTH_REFRESH_TOKEN_KEY);
-        let widevine_wvd = Self::get_secure_string(WIDEVINE_WVD_KEY);
         Self {
-            client: SoundcloudClient::new(oauth_token, refresh_token, widevine_wvd),
+            client: SoundcloudClient::new(oauth_token, refresh_token),
         }
     }
 
@@ -216,21 +214,6 @@ impl PreferenceEvents for SoundcloudExtension {
                 })?;
                 let (_, existing_refresh) = self.client.current_tokens();
                 self.apply_tokens(token, existing_refresh)?;
-            }
-            return Ok(());
-        }
-
-        if is_pref_key(&pref_args.key, WIDEVINE_WVD_KEY) {
-            if let Ok(Some(raw)) = extract_pref_value::<String>(st, WIDEVINE_WVD_KEY) {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Self::set_secure_string(WIDEVINE_WVD_KEY, None)?;
-                    self.client.set_widevine_wvd(None);
-                } else {
-                    load_widevine_device(Some(trimmed)).map_err(MoosyncError::String)?;
-                    Self::set_secure_string(WIDEVINE_WVD_KEY, Some(trimmed))?;
-                    self.client.set_widevine_wvd(Some(trimmed.to_string()));
-                }
             }
             return Ok(());
         }
@@ -587,20 +570,12 @@ pub extern "C" fn init() {
     }
 
     if let Err(err) = api::register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![
-            text_input_pref(
-                OAUTH_TOKEN_KEY,
-                "OAuth Token",
-                "SoundCloud oauth_token cookie for Go+ and library access",
-                None,
-            ),
-            text_input_pref(
-                WIDEVINE_WVD_KEY,
-                "Widevine Device (WVD base64)",
-                "Optional base64-encoded Widevine L3 .wvd override (leave empty for bundled device)",
-                None,
-            ),
-        ],
+        prefs: vec![text_input_pref(
+            OAUTH_TOKEN_KEY,
+            "OAuth Token",
+            "SoundCloud oauth_token cookie for Go+ and library access",
+            None,
+        )],
     }) {
         error!("Failed to register SoundCloud preferences: {err:?}");
     }

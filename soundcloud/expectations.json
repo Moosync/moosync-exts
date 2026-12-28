@@ -1401,21 +1401,6 @@
       {
         "type": "send_main_command",
         "request": {
-          "get_secure": {
-            "data": {
-              "key": "app.moosync.soundcloud.widevine_wvd"
-            }
-          }
-        },
-        "response": {
-          "get_secure": {
-            "data": {}
-          }
-        }
-      },
-      {
-        "type": "send_main_command",
-        "request": {
           "set_account": {
             "account": {
               "id": "soundcloud",
@@ -1454,12 +1439,6 @@
                 "pref_type": "PREFERENCE_TYPE_TEXT_INPUT_GROUP",
                 "title": "OAuth Token",
                 "subtitle": "SoundCloud oauth_token cookie for Go+ and library access"
-              },
-              {
-                "id": "widevine_wvd",
-                "pref_type": "PREFERENCE_TYPE_TEXT_INPUT_GROUP",
-                "title": "Widevine Device (WVD base64)",
-                "subtitle": "Optional base64-encoded Widevine L3 .wvd override (leave empty for bundled device)"
               }
             ]
           }

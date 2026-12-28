@@ -57,21 +57,15 @@ pub struct SoundcloudClient {
     client_id: Mutex<Option<String>>,
     oauth_token: Mutex<Option<String>>,
     refresh_token: Mutex<Option<String>>,
-    widevine_wvd_b64: Mutex<Option<String>>,
     cached_user_id: Mutex<Option<i64>>,
 }
 
 impl SoundcloudClient {
-    pub fn new(
-        oauth_token: Option<String>,
-        refresh_token: Option<String>,
-        widevine_wvd_b64: Option<String>,
-    ) -> Self {
+    pub fn new(oauth_token: Option<String>, refresh_token: Option<String>) -> Self {
         Self {
             client_id: Mutex::new(None),
             oauth_token: Mutex::new(clean_opt(oauth_token)),
             refresh_token: Mutex::new(clean_opt(refresh_token)),
-            widevine_wvd_b64: Mutex::new(clean_opt(widevine_wvd_b64)),
             cached_user_id: Mutex::new(None),
         }
     }
@@ -80,10 +74,6 @@ impl SoundcloudClient {
         *self.oauth_token.lock().unwrap() = clean_opt(oauth_token);
         *self.refresh_token.lock().unwrap() = clean_opt(refresh_token);
         *self.cached_user_id.lock().unwrap() = None;
-    }
-
-    pub fn set_widevine_wvd(&self, wvd_b64: Option<String>) {
-        *self.widevine_wvd_b64.lock().unwrap() = clean_opt(wvd_b64);
     }
 
     pub fn has_auth(&self) -> bool {
@@ -630,9 +620,7 @@ impl SoundcloudClient {
         })?;
         let pssh = parse_pssh_from_uri(&pssh_uri).map_err(MoosyncError::String)?;
 
-        let override_wvd = self.widevine_wvd_b64.lock().unwrap().clone();
-        let device =
-            load_widevine_device(override_wvd.as_deref()).map_err(MoosyncError::String)?;
+        let device = load_widevine_device().map_err(MoosyncError::String)?;
         let (challenge, session) =
             WidevineChallengeSession::begin_license_request(device, pssh)
                 .map_err(MoosyncError::String)?;

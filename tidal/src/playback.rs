@@ -14,7 +14,7 @@ use tidalrs::{AudioQuality, TrackDashPlaybackInfo};
 
 use crate::TidalExtension;
 use crate::cache_keys;
-use crate::config::{audio_quality_label, fallback_playback_enabled, load_audio_quality};
+use crate::config::{audio_quality_label, load_audio_quality};
 use crate::matching::parse_track_id;
 
 const PLAYBACK_EXPIRY_SECS: i64 = 1800;
@@ -113,10 +113,9 @@ impl TidalExtension {
         let is_own = own_track_id.is_some();
         let track_id = match self.resolve_track_id_for_song(&song) {
             Ok(id) => id,
-            Err(_) if fallback_playback_enabled() => self
+            Err(_) => self
                 .find_matching_track_id(&song)
                 .ok_or("No matching TIDAL track found")?,
-            Err(err) => return Err(err),
         };
         let track_offline_key = cache_keys::playback_offline(track_id);
         let duration = {

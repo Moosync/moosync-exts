@@ -3,8 +3,8 @@
 use moosync_edk::{
     MoosyncResult,
     api::{
-        delete_secure, dropdown_pref, get_bool_pref, get_preference, get_secure,
-        register_user_preference, set_secure, toggle_pref,
+        delete_secure, dropdown_pref, get_preference, get_secure, register_user_preference,
+        set_secure,
     },
     cache::{get_cache, set_cache_with_ttl},
     error,
@@ -30,8 +30,6 @@ const SECURE_SESSION_KEY: &str = "tidal_session";
 const SECURE_DEVICE_CODE_KEY: &str = "tidal_pending_device_code";
 
 pub const PREF_AUDIO_QUALITY: &str = "tidal_audio_quality";
-pub const PREF_CROSS_PROVIDER_METADATA: &str = "tidal_cross_provider_metadata";
-pub const PREF_FALLBACK_PLAYBACK: &str = "tidal_fallback_playback";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
@@ -84,11 +82,13 @@ impl StoredSession {
 
 pub fn load_or_fetch_credentials(force_refresh: bool) -> OAuthClientCredentials {
     let cache_key = cache_keys::oauth_client_credentials();
-    if !force_refresh
-        && let Ok(Some(cached)) = get_cache::<OAuthClientCredentials>(&cache_key)
-        && cached.is_valid()
-    {
-        return cached;
+    if !force_refresh {
+        if let Ok(Some(cached)) = get_cache::<OAuthClientCredentials>(&cache_key)
+            && cached.is_valid()
+        {
+            return cached;
+        }
+        return bundled_credentials();
     }
 
     match get(PYTHON_TIDAL_SESSION_URL, None) {
@@ -118,32 +118,18 @@ pub fn load_or_fetch_credentials(force_refresh: bool) -> OAuthClientCredentials 
 
 pub fn register_prefs() -> MoosyncResult<()> {
     register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![
-            dropdown_pref(
-                PREF_AUDIO_QUALITY,
-                "Audio Quality",
-                "Preferred TIDAL streaming quality tier",
-                "LOSSLESS",
-                &[
-                    ("HI_RES_LOSSLESS", "Hi-Res Lossless (FLAC up to 24-bit/192kHz DASH)"),
-                    ("LOSSLESS", "Lossless (FLAC 16-bit/44.1kHz)"),
-                    ("HIGH", "High (AAC 320 kbps)"),
-                    ("LOW", "Low (AAC 96 kbps)"),
-                ],
-            ),
-            toggle_pref(
-                PREF_CROSS_PROVIDER_METADATA,
-                "Cross-Provider Cover Art & Lyrics",
-                "Allow TIDAL to supply cover art and synced lyrics for non-TIDAL songs",
-                true,
-            ),
-            toggle_pref(
-                PREF_FALLBACK_PLAYBACK,
-                "Fallback Playback",
-                "Allow TIDAL to resolve playback for non-TIDAL songs by matching title and artist",
-                false,
-            ),
-        ],
+        prefs: vec![dropdown_pref(
+            PREF_AUDIO_QUALITY,
+            "Audio Quality",
+            "Preferred TIDAL streaming quality tier",
+            "LOSSLESS",
+            &[
+                ("HI_RES_LOSSLESS", "Hi-Res Lossless (FLAC up to 24-bit/192kHz DASH)"),
+                ("LOSSLESS", "Lossless (FLAC 16-bit/44.1kHz)"),
+                ("HIGH", "High (AAC 320 kbps)"),
+                ("LOW", "Low (AAC 96 kbps)"),
+            ],
+        )],
     })?;
     Ok(())
 }
@@ -168,14 +154,6 @@ pub fn audio_quality_label(quality: AudioQuality) -> &'static str {
         AudioQuality::High => "HIGH",
         AudioQuality::Low => "LOW",
     }
-}
-
-pub fn cross_provider_metadata_enabled() -> bool {
-    get_bool_pref(PREF_CROSS_PROVIDER_METADATA, true)
-}
-
-pub fn fallback_playback_enabled() -> bool {
-    get_bool_pref(PREF_FALLBACK_PLAYBACK, false)
 }
 
 pub fn load_session() -> Option<StoredSession> {
