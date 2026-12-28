@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -10,15 +11,22 @@ use moosync_edk::{
 use ramdl::stream_info::StreamInfo;
 use ramdl::{AMP_API_URL, AppleMusicDownloader};
 use serde_json::Value as JsonValue;
+use url::Url;
 
+use crate::matching::CatalogTrackCandidate;
+use crate::pagination::{
+    ARTIST_SONGS_PAGE_LIMIT, PLAYLISTS_PAGE_LIMIT, TRACKS_PAGE_LIMIT, extract_next_page_token,
+    resolve_page_path,
+};
 use crate::utils::{
-    album_from_search, artist_from_search, library_playlist_from_json, library_song_from_json,
-    playlist_from_search, resolve_m3u8_stream, song_from_ramdl, song_from_search,
+    album_from_search, artist_from_search, candidate_from_search_json, catalog_song_from_json,
+    library_playlist_from_json, library_song_from_json, playlist_from_search, resolve_m3u8_stream,
+    song_from_ramdl, song_from_search,
 };
 
 const MUSIC_USER_TOKEN_HEADER: &str = "Music-User-Token";
 const DEFAULT_USERNAME: &str = "Apple Music User";
-const MAX_ME_PAGES: usize = 20;
+const MAX_ME_PAGES: usize = 100;
 
 pub struct AppleMusicClient {
     downloader: Mutex<AppleMusicDownloader>,
@@ -40,7 +48,13 @@ impl AppleMusicClient {
     }
 
     pub fn has_user_token(&self) -> bool {
-        !self.downloader.lock().unwrap().media_user_token().is_empty()
+        !self
+            .downloader
+            .lock()
+            .unwrap()
+            .media_user_token()
+            .trim()
+            .is_empty()
     }
 
     pub fn set_user_token(&self, token: &str) -> MoosyncResult<()> {
@@ -94,50 +108,67 @@ impl AppleMusicClient {
         }
     }
 
+    fn get_amp_page(
+        downloader: &AppleMusicDownloader,
+        path: &str,
+        require_user_token: bool,
+        allow_not_found_empty: bool,
+        default_limit: usize,
+    ) -> MoosyncResult<(Vec<JsonValue>, Option<String>)> {
+        let url = format!("{AMP_API_URL}{path}");
+        let mut request = downloader.client().get(&url);
+        if require_user_token {
+            let token = downloader.media_user_token();
+            if token.trim().is_empty() {
+                return Err("Not logged in".into());
+            }
+            request = request.header(MUSIC_USER_TOKEN_HEADER, token);
+        }
+
+        let resp = block_on(request.send())
+            .map_err(|e| format!("Apple Music request to {path} failed: {e}"))?;
+        let status = resp.status();
+        if allow_not_found_empty && status == reqwest::StatusCode::NOT_FOUND {
+            return Ok((Vec::new(), None));
+        }
+        if !status.is_success() {
+            let body = block_on(resp.text()).unwrap_or_default();
+            return Err(format!("Apple Music {path} returned {status}: {body}").into());
+        }
+        let json = block_on(resp.json::<JsonValue>())
+            .map_err(|e| format!("Failed to parse JSON from {path}: {e}"))?;
+        let items = json["data"].as_array().cloned().unwrap_or_default();
+        let next = extract_next_page_token(
+            json["next"].as_str(),
+            path,
+            items.is_empty(),
+            default_limit,
+        );
+        Ok((items, next))
+    }
+
     fn get_me_paginated_items(
         downloader: &AppleMusicDownloader,
         initial_path: &str,
+        default_limit: usize,
     ) -> MoosyncResult<Vec<JsonValue>> {
-        let token = downloader.media_user_token();
-        if token.is_empty() {
+        if downloader.media_user_token().trim().is_empty() {
             return Err("Not logged in".into());
         }
 
         let mut items = Vec::new();
-        let mut next_path = Some(initial_path.to_string());
+        let mut visited = HashSet::new();
+        let mut next_path = Some(resolve_page_path(initial_path, None, default_limit)?);
         let mut page = 0usize;
 
         while let Some(path) = next_path.take() {
-            if page >= MAX_ME_PAGES {
+            if page >= MAX_ME_PAGES || !visited.insert(path.clone()) {
                 break;
             }
-            let url = format!("{AMP_API_URL}{path}");
-            let resp = block_on(
-                downloader
-                    .client()
-                    .get(&url)
-                    .header(MUSIC_USER_TOKEN_HEADER, token)
-                    .send(),
-            )
-            .map_err(|e| format!("Apple Music request to {path} failed: {e}"))?;
-            let status = resp.status();
-            if page == 0 && status == reqwest::StatusCode::NOT_FOUND {
-                return Ok(Vec::new());
-            }
-            if !status.is_success() {
-                let body = block_on(resp.text()).unwrap_or_default();
-                return Err(format!("Apple Music {path} returned {status}: {body}").into());
-            }
-            let json = block_on(resp.json::<JsonValue>())
-                .map_err(|e| format!("Failed to parse JSON from {path}: {e}"))?;
-            if let Some(data) = json["data"].as_array() {
-                items.extend(data.iter().cloned());
-            }
-            next_path = json["next"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| s.starts_with('/'))
-                .map(ToString::to_string);
+            let (page_items, next) =
+                Self::get_amp_page(downloader, &path, true, page == 0, default_limit)?;
+            items.extend(page_items);
+            next_path = next;
             page += 1;
         }
 
@@ -146,9 +177,48 @@ impl AppleMusicClient {
 
     pub fn get_playlists(&self) -> MoosyncResult<Vec<Playlist>> {
         let downloader = self.downloader.lock().unwrap();
-        let items = Self::get_me_paginated_items(&downloader, "/v1/me/library/playlists?limit=100")?;
+        let items = Self::get_me_paginated_items(
+            &downloader,
+            "/v1/me/library/playlists?limit=100",
+            PLAYLISTS_PAGE_LIMIT,
+        )?;
         let playlists = items.iter().filter_map(library_playlist_from_json).collect();
         Ok(playlists)
+    }
+
+    pub fn search_catalog_songs(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> MoosyncResult<Vec<CatalogTrackCandidate>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("Search query cannot be empty".into());
+        }
+
+        let downloader = self.downloader.lock().unwrap();
+        let endpoint = format!("{AMP_API_URL}/v1/catalog/{}/search", downloader.store_front());
+        let limit_str = limit.to_string();
+        let url = Url::parse_with_params(
+            &endpoint,
+            &[("term", trimmed), ("types", "songs"), ("limit", &limit_str)],
+        )
+        .map_err(|e| format!("Failed to build Apple Music search URL: {e}"))?;
+
+        let resp = block_on(downloader.client().get(url.as_str()).send())
+            .map_err(|e| format!("Apple Music catalog search failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = block_on(resp.text()).unwrap_or_default();
+            return Err(format!("Apple Music search returned {status}: {body}").into());
+        }
+        let json = block_on(resp.json::<JsonValue>())
+            .map_err(|e| format!("Failed to parse Apple Music search response: {e}"))?;
+        let candidates = json["results"]["songs"]["data"]
+            .as_array()
+            .map(|items| items.iter().filter_map(candidate_from_search_json).collect())
+            .unwrap_or_default();
+        Ok(candidates)
     }
 
     pub fn search(&self, query: String) -> MoosyncResult<SearchResult> {
@@ -181,32 +251,70 @@ impl AppleMusicClient {
         }
     }
 
-    pub fn get_album_songs(&self, id: &str) -> MoosyncResult<Vec<Song>> {
+    pub fn get_album_songs(
+        &self,
+        id: &str,
+        page_token: Option<&str>,
+    ) -> MoosyncResult<(Vec<Song>, Option<String>)> {
         let downloader = self.downloader.lock().unwrap();
-        let tracks = block_on(downloader.get_album_tracks(id))
-            .map_err(|e| format!("Failed to fetch album tracks: {:?}", e))?;
-        Ok(tracks.iter().map(song_from_ramdl).collect())
+        let initial_path = format!(
+            "/v1/catalog/{}/albums/{id}/tracks?limit={TRACKS_PAGE_LIMIT}",
+            downloader.store_front()
+        );
+        let path = resolve_page_path(&initial_path, page_token, TRACKS_PAGE_LIMIT)?;
+        let (items, next) =
+            Self::get_amp_page(&downloader, &path, false, false, TRACKS_PAGE_LIMIT)?;
+        let songs = items.iter().filter_map(catalog_song_from_json).collect();
+        Ok((songs, next))
     }
 
-    pub fn get_playlist_songs(&self, id: &str) -> MoosyncResult<Vec<Song>> {
+    pub fn get_playlist_songs(
+        &self,
+        id: &str,
+        page_token: Option<&str>,
+    ) -> MoosyncResult<(Vec<Song>, Option<String>)> {
         let downloader = self.downloader.lock().unwrap();
         if id.starts_with("p.") {
-            let path = format!("/v1/me/library/playlists/{id}/tracks?limit=100");
-            let items = Self::get_me_paginated_items(&downloader, &path)?;
+            let initial_path =
+                format!("/v1/me/library/playlists/{id}/tracks?limit={TRACKS_PAGE_LIMIT}");
+            let path = resolve_page_path(&initial_path, page_token, TRACKS_PAGE_LIMIT)?;
+            let (items, next) = Self::get_amp_page(
+                &downloader,
+                &path,
+                true,
+                page_token.is_none(),
+                TRACKS_PAGE_LIMIT,
+            )?;
             let songs = items.iter().filter_map(library_song_from_json).collect();
-            return Ok(songs);
+            return Ok((songs, next));
         }
 
-        let tracks = block_on(downloader.get_playlist_tracks(id))
-            .map_err(|e| format!("Failed to fetch playlist tracks: {:?}", e))?;
-        Ok(tracks.iter().map(song_from_ramdl).collect())
+        let initial_path = format!(
+            "/v1/catalog/{}/playlists/{id}/tracks?limit={TRACKS_PAGE_LIMIT}",
+            downloader.store_front()
+        );
+        let path = resolve_page_path(&initial_path, page_token, TRACKS_PAGE_LIMIT)?;
+        let (items, next) =
+            Self::get_amp_page(&downloader, &path, false, false, TRACKS_PAGE_LIMIT)?;
+        let songs = items.iter().filter_map(catalog_song_from_json).collect();
+        Ok((songs, next))
     }
 
-    pub fn get_artist_songs(&self, id: &str) -> MoosyncResult<Vec<Song>> {
+    pub fn get_artist_songs(
+        &self,
+        id: &str,
+        page_token: Option<&str>,
+    ) -> MoosyncResult<(Vec<Song>, Option<String>)> {
         let downloader = self.downloader.lock().unwrap();
-        let songs = block_on(downloader.get_artist_top_songs(id))
-            .map_err(|e| format!("Failed to fetch artist top songs: {:?}", e))?;
-        Ok(songs.iter().map(song_from_ramdl).collect())
+        let initial_path = format!(
+            "/v1/catalog/{}/artists/{id}/view/top-songs?limit={ARTIST_SONGS_PAGE_LIMIT}",
+            downloader.store_front()
+        );
+        let path = resolve_page_path(&initial_path, page_token, ARTIST_SONGS_PAGE_LIMIT)?;
+        let (items, next) =
+            Self::get_amp_page(&downloader, &path, false, false, ARTIST_SONGS_PAGE_LIMIT)?;
+        let songs = items.iter().filter_map(catalog_song_from_json).collect();
+        Ok((songs, next))
     }
 
     pub fn get_recommendations(&self) -> MoosyncResult<Vec<Song>> {
@@ -221,6 +329,9 @@ impl AppleMusicClient {
         song_id: &str,
     ) -> MoosyncResult<(String, Option<String>, Option<Duration>)> {
         let downloader = self.downloader.lock().unwrap();
+        if downloader.media_user_token().trim().is_empty() {
+            return Err("Webplayback resolution failed: not logged in".into());
+        }
         info!("Resolving playback details for song: {}", song_id);
 
         let webplayback = block_on(downloader.get_webplayback(song_id))

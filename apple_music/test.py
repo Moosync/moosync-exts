@@ -1,4 +1,4 @@
-# pylint: disable=no-member,unused-import
+# pylint: disable=no-member,unused-import,too-many-lines
 import json
 import os
 import re
@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import pytest
+from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Value
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
@@ -687,6 +688,10 @@ def test_artist_songs(authed_entry: Moounit):
     assert second.song.id == "app.moosync.apple.music:applemusic:310505569"
     assert second.song.title == "They Don't Care About Us"
     assert second.song.duration.seconds == 284
+    assert (
+        ret.requested_artist_songs.next_page_token
+        == "/v1/catalog/in/artists/32940/view/top-songs?offset=50&limit=50"
+    )
 
 
 def test_recommendations(authed_entry: Moounit):
@@ -886,3 +891,328 @@ def test_playback_details_errors_when_song_unavailable(authed_entry: Moounit):
         )
 
     assert "webplayback resolution failed" in str(exc_info.value).lower()
+
+
+def test_manifest_icon(entry: Moounit):
+    assert entry.manifest.icon == "icon.png"
+
+
+def test_artist_songs_pagination(authed_entry: Moounit):
+    page1_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id="applemusic:artist:32940")
+            )
+        )
+    )
+    page1 = page1_ret.requested_artist_songs
+    assert len(page1.songs) == 50
+    assert (
+        page1.next_page_token
+        == "/v1/catalog/in/artists/32940/view/top-songs?offset=50&limit=50"
+    )
+
+    page2_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id="applemusic:artist:32940"),
+                page_token=page1.next_page_token,
+            )
+        )
+    )
+    page2 = page2_ret.requested_artist_songs
+    assert len(page2.songs) == 50
+    assert (
+        page2.next_page_token
+        == "/v1/catalog/in/artists/32940/view/top-songs?offset=100&limit=50"
+    )
+    assert page1.songs[0].song.id == "app.moosync.apple.music:applemusic:269573364"
+    assert page1.songs[0].song.title == "Billie Jean"
+    assert page2.songs[0].song.id == "app.moosync.apple.music:applemusic:850697815"
+    assert page2.songs[0].song.title == "Love Never Felt So Good"
+    assert page2.songs[0].song.duration.seconds == 245
+    assert page2.songs[1].song.id == "app.moosync.apple.music:applemusic:850697803"
+    assert page2.songs[1].song.title == "Slave to the Rhythm"
+    assert page2.songs[1].song.duration.seconds == 255
+    page1_ids = {song.song.id for song in page1.songs}
+    page2_ids = {song.song.id for song in page2.songs}
+    assert page1_ids.isdisjoint(page2_ids)
+
+
+def test_library_playlist_songs_pagination(authed_entry: Moounit):
+    page1_body = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "i.lib1",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Track One",
+                        "artistName": "Artist One",
+                        "albumName": "Album One",
+                        "durationInMillis": 180000,
+                        "playParams": {"catalogId": "100001"},
+                    },
+                }
+            ],
+            "next": "/v1/me/library/playlists/p.page1/tracks?offset=100",
+        }
+    ).encode("utf-8")
+    page2_body = json.dumps(
+        {
+            "data": [
+                {
+                    "id": "i.lib2",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Track Two",
+                        "artistName": "Artist Two",
+                        "albumName": "Album Two",
+                        "durationInMillis": 210000,
+                        "playParams": {"catalogId": "100002"},
+                    },
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url=(
+                            "https://amp-api.music.apple.com"
+                            "/v1/me/library/playlists/p.page1/tracks?limit=100"
+                        ),
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=page1_body,
+                        )
+                    )
+                ]
+            )
+        ),
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url=(
+                            "https://amp-api.music.apple.com"
+                            "/v1/me/library/playlists/p.page1/tracks?offset=100&limit=100"
+                        ),
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=page2_body,
+                        )
+                    )
+                ]
+            )
+        ),
+    )
+
+    page1_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="app.moosync.apple.music:applemusic:playlist:p.page1"
+            )
+        )
+    )
+    page1 = page1_ret.requested_playlist_songs
+    assert len(page1.songs) == 1
+    assert page1.songs[0].song.id == "app.moosync.apple.music:applemusic:100001"
+    assert (
+        page1.next_page_token
+        == "/v1/me/library/playlists/p.page1/tracks?offset=100&limit=100"
+    )
+
+    page2_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id="app.moosync.apple.music:applemusic:playlist:p.page1",
+                page_token=page1.next_page_token,
+            )
+        )
+    )
+    page2 = page2_ret.requested_playlist_songs
+    assert len(page2.songs) == 1
+    assert page2.songs[0].song.id == "app.moosync.apple.music:applemusic:100002"
+    assert not page2.HasField("next_page_token")
+
+
+def test_catalog_playlist_songs_pagination(authed_entry: Moounit):
+    playlist_id = "pl.af4d982795c6472ea48579eb147cd726"
+    page1_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(id=playlist_id)
+        )
+    )
+    page1 = page1_ret.requested_playlist_songs
+    assert len(page1.songs) == 100
+    assert (
+        page1.next_page_token
+        == f"/v1/catalog/in/playlists/{playlist_id}/tracks?offset=100&limit=100"
+    )
+
+    page2_ret = authed_entry.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=playlist_id,
+                page_token=page1.next_page_token,
+            )
+        )
+    )
+    page2 = page2_ret.requested_playlist_songs
+    assert len(page2.songs) == 100
+    assert (
+        page2.next_page_token
+        == f"/v1/catalog/in/playlists/{playlist_id}/tracks?offset=200&limit=100"
+    )
+    assert page1.songs[0].song.id == "app.moosync.apple.music:applemusic:1196728221"
+    assert page1.songs[0].song.title == "Everywhere (2017 Remaster)"
+    assert page1.songs[0].song.duration.seconds == 226
+    assert page2.songs[0].song.id == "app.moosync.apple.music:applemusic:986800860"
+    assert page2.songs[0].song.title == "Sledgehammer"
+    assert page2.songs[0].song.duration.seconds == 311
+    assert page2.songs[1].song.id == "app.moosync.apple.music:applemusic:1440786241"
+    assert page2.songs[1].song.title == "Jack & Diane"
+    assert page2.songs[1].song.duration.seconds == 254
+    page1_ids = {song.song.id for song in page1.songs}
+    page2_ids = {song.song.id for song in page2.songs}
+    assert page1_ids.isdisjoint(page2_ids)
+
+
+def test_playback_details_fallback_resolves_other_extension_song(
+    authed_entry: Moounit,
+):
+    foreign_song = Song(
+        song=InnerSong(
+            id="app.moosync.spotify:spotify:track:5ChkMS8OtdzJeqyybCc9R5",
+            extension="app.moosync.spotify",
+            title="Billie Jean",
+            duration=Duration(seconds=294),
+        ),
+        artists=[Artist(artist_name="Michael Jackson")],
+        album=Album(album_name="Thriller"),
+    )
+
+    ret = authed_entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=foreign_song
+            )
+        )
+    )
+
+    resp = ret.playback_details_requested
+    assert resp.url == (
+        "https://aod-ssl.itunes.apple.com/itunes-assets/Music211/v4/"
+        "46/7a/9b/467a9bcd-c1ed-bcb9-33c0-35d0fac87267/"
+        "mzaf_A273048789.rmhq.aac.wa.mp4"
+    )
+    assert resp.duration.seconds == 294
+    if IS_RECORD_MODE:
+        assert resp.decryption_key
+        assert len(resp.decryption_key) == 32
+        _assert_live_stream_playable_and_seekable(
+            resp.url, resp.decryption_key, resp.duration.seconds
+        )
+
+
+def test_playback_details_fails_fast_when_not_logged_in(entry: Moounit):
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(
+                playback_details_requested=PlaybackDetailsRequestedRequest(
+                    song=Song(song=InnerSong(id="applemusic:269573364"))
+                )
+            )
+        )
+
+    assert "not logged in" in str(exc_info.value).lower()
+
+
+def test_playback_details_fallback_fails_fast_when_not_logged_in(entry: Moounit):
+    foreign_song = Song(
+        song=InnerSong(
+            id="app.moosync.spotify:spotify:track:5ChkMS8OtdzJeqyybCc9R5",
+            extension="app.moosync.spotify",
+            title="Billie Jean",
+        ),
+        artists=[Artist(artist_name="Michael Jackson")],
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(
+                playback_details_requested=PlaybackDetailsRequestedRequest(
+                    song=foreign_song
+                )
+            )
+        )
+
+    assert "not logged in" in str(exc_info.value).lower()
+
+
+def test_playback_details_fallback_fails_fast_without_title(authed_entry: Moounit):
+    foreign_song = Song(
+        song=InnerSong(
+            id="spotify:track:abc",
+            extension="app.moosync.spotify",
+        )
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        authed_entry.send_command(
+            ExtensionCommand(
+                playback_details_requested=PlaybackDetailsRequestedRequest(
+                    song=foreign_song
+                )
+            )
+        )
+
+    assert "title" in str(exc_info.value).lower()
+
+
+def test_playback_details_fallback_no_match_errors(authed_entry: Moounit):
+    foreign_song = Song(
+        song=InnerSong(
+            id="spotify:track:nomatch",
+            extension="app.moosync.spotify",
+            title="Billie Jean",
+        ),
+        artists=[Artist(artist_name="Totally Nonexistent Artist ZZZ999")],
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        authed_entry.send_command(
+            ExtensionCommand(
+                playback_details_requested=PlaybackDetailsRequestedRequest(
+                    song=foreign_song
+                )
+            )
+        )
+
+    assert "no matching apple music" in str(exc_info.value).lower()

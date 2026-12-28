@@ -28,9 +28,12 @@ use moosync_edk::{
 
 mod cache_keys;
 mod client;
+mod matching;
+mod pagination;
 mod utils;
 
 use client::AppleMusicClient;
+use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
 use utils::{
     cast_prefdata, extract_media_user_token, google_struct_to_serde, serde_to_google_value,
     strip_id_prefix,
@@ -282,16 +285,23 @@ impl Provider for AppleMusic {
         req: RequestedPlaylistSongsRequest,
     ) -> MoosyncResult<RequestedPlaylistSongsResponse> {
         let id = strip_id_prefix(&req.id, Some("playlist:"));
+        let page_token = req
+            .page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         info!("Get playlist songs: {}", id);
-        let cache_key = cache_keys::playlist_songs(id, req.page_token.as_deref());
-        if let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key) {
-            return Ok(cached);
+        let cache_key = cache_keys::playlist_songs(id, page_token);
+        if !req.refresh {
+            if let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key) {
+                return Ok(cached);
+            }
         }
 
-        let songs = self.client.get_playlist_songs(id)?;
+        let (songs, next_page_token) = self.client.get_playlist_songs(id, page_token)?;
         let resp = RequestedPlaylistSongsResponse {
             songs,
-            next_page_token: None,
+            next_page_token,
         };
         let _ = set_cache_with_ttl(&cache_key, &resp, Some(3600));
 
@@ -305,16 +315,21 @@ impl Provider for AppleMusic {
         let album = req.album.ok_or("No album provided")?;
         let id = album.album_id.unwrap_or_default();
         let clean_id = strip_id_prefix(&id, Some("album:"));
+        let page_token = req
+            .page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         info!("Get album songs: {}", clean_id);
-        let cache_key = cache_keys::album_songs(clean_id, req.page_token.as_deref());
+        let cache_key = cache_keys::album_songs(clean_id, page_token);
         if let Ok(Some(cached)) = get_cache::<RequestedAlbumSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let songs = self.client.get_album_songs(clean_id)?;
+        let (songs, next_page_token) = self.client.get_album_songs(clean_id, page_token)?;
         let resp = RequestedAlbumSongsResponse {
             songs,
-            next_page_token: None,
+            next_page_token,
         };
         let _ = set_cache(&cache_key, &resp);
 
@@ -328,16 +343,21 @@ impl Provider for AppleMusic {
         let artist = req.artist.ok_or("No artist provided")?;
         let id = artist.artist_id.unwrap_or_default();
         let clean_id = strip_id_prefix(&id, Some("artist:"));
+        let page_token = req
+            .page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         info!("Get artist songs: {}", clean_id);
-        let cache_key = cache_keys::artist_songs(clean_id, req.page_token.as_deref());
+        let cache_key = cache_keys::artist_songs(clean_id, page_token);
         if let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let songs = self.client.get_artist_songs(clean_id)?;
+        let (songs, next_page_token) = self.client.get_artist_songs(clean_id, page_token)?;
         let resp = RequestedArtistSongsResponse {
             songs,
-            next_page_token: None,
+            next_page_token,
         };
         let _ = set_cache_with_ttl(&cache_key, &resp, Some(86400));
 
@@ -367,15 +387,41 @@ impl Provider for AppleMusic {
         &self,
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
+        if !self.client.has_user_token() {
+            return Err("Webplayback resolution failed: not logged in".into());
+        }
+
         let song = req.song.ok_or("No song provided")?;
         let inner = song.song.ok_or("No inner song provided")?;
-        let id = inner.id.unwrap_or_default();
-        let clean_id = strip_id_prefix(&id, None);
-        info!("Get playback details for: {}", clean_id);
+        let catalog_id = if let Some(own_id) = extract_own_catalog_id(
+            inner.id.as_deref(),
+            inner.extension.as_deref(),
+            inner.url.as_deref(),
+        ) {
+            own_id
+        } else {
+            let artists: Vec<&str> = song
+                .artists
+                .iter()
+                .filter_map(|artist| artist.artist_name.as_deref())
+                .collect();
+            let query = build_fallback_search_query(inner.title.as_deref(), &artists)
+                .ok_or("Cannot resolve non-Apple Music song without title")?;
+            let candidates = self.client.search_catalog_songs(&query, 10)?;
+            select_best_fallback_match(
+                inner.title.as_deref().unwrap_or_default(),
+                &artists,
+                song.album.as_ref().and_then(|album| album.album_name.as_deref()),
+                inner.duration.as_ref().map(|duration| duration.seconds),
+                &candidates,
+            )
+            .ok_or("No matching Apple Music track found")?
+        };
+        info!("Get playback details for: {}", catalog_id);
 
-        let (url, drm_key, duration) = self.client.get_playback_details(clean_id)?;
+        let (url, drm_key, duration) = self.client.get_playback_details(&catalog_id)?;
         if drm_key.is_some() {
-            info!("Acquired Widevine DRM decryption key for {}", clean_id);
+            info!("Acquired Widevine DRM decryption key for {}", catalog_id);
         }
 
         Ok(PlaybackDetailsRequestedResponse {

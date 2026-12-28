@@ -14,7 +14,8 @@ use serde_json::Value as JsonValue;
 use std::time::Duration;
 use url::{Url, form_urlencoded};
 
-const EXTENSION_PACKAGE_NAME: &str = "app.moosync.apple.music";
+use crate::matching::{CatalogTrackCandidate, EXTENSION_PACKAGE_NAME};
+
 const TOKEN_PARAM_NAMES: &[&str] = &["media-user-token", "media_user_token", "token"];
 
 pub fn google_value_to_serde(v: ProtoValue) -> JsonValue {
@@ -394,6 +395,54 @@ pub fn library_playlist_from_json(item: &JsonValue) -> Option<Playlist> {
         playlist_desc: desc,
         extension: Some(EXTENSION_PACKAGE_NAME.into()),
         ..Default::default()
+    })
+}
+
+pub fn catalog_song_from_json(item: &JsonValue) -> Option<Song> {
+    if let Ok(song) = serde_json::from_value::<songs::Songs>(item.clone()) {
+        return Some(song_from_ramdl(&song));
+    }
+    let item_type = item.get("type").and_then(JsonValue::as_str);
+    if matches!(item_type, None | Some("songs") | Some("library-songs")) {
+        return library_song_from_json(item);
+    }
+    None
+}
+
+pub fn candidate_from_search_json(item: &JsonValue) -> Option<CatalogTrackCandidate> {
+    let id = item
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let attrs = item.get("attributes")?;
+    let title = attrs
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let artist = attrs
+        .get("artistName")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let album = attrs
+        .get("albumName")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let duration_ms = attrs.get("durationInMillis").and_then(JsonValue::as_u64);
+
+    Some(CatalogTrackCandidate {
+        id,
+        title,
+        artist,
+        album,
+        duration_ms,
     })
 }
 
