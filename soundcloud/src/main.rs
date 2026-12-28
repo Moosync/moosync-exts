@@ -6,7 +6,7 @@ use moosync_edk::{
         self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
         PreferenceEvents, Provider, duration_to_proto,
     },
-    cache::{INFINITE_CACHE_TTL, get_cache, set_cache_with_ttl},
+    cache::{get_cache, set_cache_with_ttl},
     error,
     extensions_proto::{
         struct_proto::google::protobuf::{Struct as ProtoStruct, value::Kind},
@@ -112,7 +112,7 @@ impl SoundcloudExtension {
         if let Err(err) = set_cache_with_ttl(
             &cache_keys::playback_offline(track_id),
             &offline,
-            Some(INFINITE_CACHE_TTL),
+            None,
         ) {
             error!(
                 "Failed to save offline playback cache for track {}: {:?}",

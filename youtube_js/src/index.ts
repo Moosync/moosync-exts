@@ -4,7 +4,6 @@ import {
   ExtensionAccountDetail,
   GetNetworkStatusRequest,
   GetSecureRequest,
-  INFINITE_CACHE_TTL,
   OauthCallbackResponse,
   OpenExternalUrlRequest,
   PerformAccountLoginResponse,
@@ -632,17 +631,9 @@ class YoutubeJsExtension {
       cacheKey: resp.cacheKey,
       duration: resp.duration,
     });
-    await api.setCache(
-      playbackOfflineCacheKey(videoId),
-      offlineResp,
-      INFINITE_CACHE_TTL,
-    );
+    await api.setCache(playbackOfflineCacheKey(videoId), offlineResp);
     if (fallbackQuery) {
-      await api.setCache(
-        fallbackMatchCacheKey(fallbackQuery),
-        offlineResp,
-        INFINITE_CACHE_TTL,
-      );
+      await api.setCache(fallbackMatchCacheKey(fallbackQuery), offlineResp);
     }
   }
 

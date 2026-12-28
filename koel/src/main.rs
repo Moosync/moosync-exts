@@ -5,7 +5,6 @@ use moosync_edk::{
         self, get_cache, set_cache, set_cache_with_ttl, Accounts, ContextMenu, DatabaseEvents,
         Extension, PlayerEvents, PlayerProvider, PreferenceEvents, Provider,
     },
-    cache::INFINITE_CACHE_TTL,
     error,
     handler::register_extension,
     info,
@@ -253,7 +252,7 @@ impl Provider for KoelExtension {
                     expires_at: None,
                 };
                 if let Err(err) =
-                    set_cache_with_ttl(&offline_key, &resp, Some(INFINITE_CACHE_TTL))
+                    set_cache_with_ttl(&offline_key, &resp, None)
                 {
                     error!(
                         "Failed to save offline playback cache for {}: {:?}",

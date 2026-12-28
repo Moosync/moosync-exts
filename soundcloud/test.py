@@ -418,12 +418,7 @@ def test_playback_details(entry: Moounit):
         times=1,
     )
     entry.expect_command(
-        pb.MainCommand(
-            set_cache=pb.SetCacheRequest(
-                key="playback_offline:498655485",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        pb.MainCommand(set_cache=pb.SetCacheRequest(key="playback_offline:498655485")),
         pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
         times=1,
     )

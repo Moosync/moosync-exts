@@ -6,7 +6,7 @@ use moosync_edk::{
         self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
         PreferenceEvents, Provider, duration_to_proto,
     },
-    cache::{get_cache, set_cache, set_cache_with_ttl, INFINITE_CACHE_TTL},
+    cache::{get_cache, set_cache, set_cache_with_ttl},
     error,
     handler::register_extension,
     info,
@@ -115,7 +115,7 @@ impl AppleMusic {
         if let Err(err) = set_cache_with_ttl(
             &cache_keys::playback_offline(catalog_id),
             &offline,
-            Some(INFINITE_CACHE_TTL),
+            None,
         ) {
             error!(
                 "Failed to save offline playback cache for {}: {:?}",
@@ -126,7 +126,7 @@ impl AppleMusic {
             && let Err(err) = set_cache_with_ttl(
                 &cache_keys::fallback_match(query),
                 &offline,
-                Some(INFINITE_CACHE_TTL),
+                None,
             )
         {
             error!(

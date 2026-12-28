@@ -448,10 +448,7 @@ def test_artist_songs_by_id_and_name(logged_in_entry: Moounit):
 def test_playback_details_original(logged_in_entry: Moounit):
     logged_in_entry.expect_command(
         MainCommand(
-            set_cache=SetCacheRequest(
-                key=f"playback_offline:{SONG_ID}:original",
-                ttl_seconds=(1 << 64) - 1,
-            )
+            set_cache=SetCacheRequest(key=f"playback_offline:{SONG_ID}:original")
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
@@ -489,10 +486,7 @@ def test_playback_details_transcoded(moounit: Moounit):
     )
     moounit.expect_command(
         MainCommand(
-            set_cache=SetCacheRequest(
-                key=f"playback_offline:{FLAC_SONG_ID}:192",
-                ttl_seconds=(1 << 64) - 1,
-            )
+            set_cache=SetCacheRequest(key=f"playback_offline:{FLAC_SONG_ID}:192")
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,

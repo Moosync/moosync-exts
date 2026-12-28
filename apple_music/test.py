@@ -769,12 +769,7 @@ def _assert_live_stream_playable_and_seekable(
 
 def test_playback_details(authed_entry: Moounit):
     authed_entry.expect_command(
-        MainCommand(
-            set_cache=SetCacheRequest(
-                key="playback_offline:269573364",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=SetCacheRequest(key="playback_offline:269573364")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
@@ -1136,21 +1131,13 @@ def test_playback_details_fallback_resolves_other_extension_song(
     authed_entry: Moounit,
 ):
     authed_entry.expect_command(
-        MainCommand(
-            set_cache=SetCacheRequest(
-                key="playback_offline:273048789",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=SetCacheRequest(key="playback_offline:273048789")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
     authed_entry.expect_command(
         MainCommand(
-            set_cache=SetCacheRequest(
-                key="fallback_match:billie jean michael jackson",
-                ttl_seconds=(1 << 64) - 1,
-            )
+            set_cache=SetCacheRequest(key="fallback_match:billie jean michael jackson")
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,

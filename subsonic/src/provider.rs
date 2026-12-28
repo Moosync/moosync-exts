@@ -5,7 +5,6 @@ use std::time::Duration;
 use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::{Provider, duration_to_proto, get_cache, set_cache, set_cache_with_ttl, system_time},
-    cache::INFINITE_CACHE_TTL,
     error,
     types::{Album, Artist, CustomRequest, CustomRequestResponse, GetRemoteUrlRequest,
         GetRemoteUrlResponse, Lyrics, PlaybackDetailsRequestedRequest,
@@ -662,7 +661,7 @@ impl Provider for SubsonicExtension {
                         ..Default::default()
                     };
                     if let Err(err) =
-                        set_cache_with_ttl(&offline_key, &resp, Some(INFINITE_CACHE_TTL))
+                        set_cache_with_ttl(&offline_key, &resp, None)
                     {
                         error!(
                             "Failed to save offline playback cache for {}: {:?}",
@@ -734,13 +733,13 @@ impl Provider for SubsonicExtension {
             ..Default::default()
         };
         let own_offline_key = cache_keys::playback_offline(&namespace, &matched.id);
-        if let Err(err) = set_cache_with_ttl(&own_offline_key, &resp, Some(INFINITE_CACHE_TTL)) {
+        if let Err(err) = set_cache_with_ttl(&own_offline_key, &resp, None) {
             error!(
                 "Failed to save offline playback cache for {}: {:?}",
                 matched.id, err
             );
         }
-        if let Err(err) = set_cache_with_ttl(&fallback_key, &resp, Some(INFINITE_CACHE_TTL)) {
+        if let Err(err) = set_cache_with_ttl(&fallback_key, &resp, None) {
             error!(
                 "Failed to save fallback offline playback cache for {}: {:?}",
                 fallback_key, err

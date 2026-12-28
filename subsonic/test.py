@@ -389,8 +389,7 @@ def test_playback_details_requested(logged_in_entry: Moounit):
     logged_in_entry.expect_command(
         MainCommand(
             set_cache=pb.SetCacheRequest(
-                key=f"subsonic:bc69481174474a71:playback_offline:{SONG_1_ID}",
-                ttl_seconds=(1 << 64) - 1,
+                key=f"subsonic:bc69481174474a71:playback_offline:{SONG_1_ID}"
             )
         ),
         MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
@@ -415,8 +414,7 @@ def test_playback_details_fallback_exact_match(logged_in_entry: Moounit):
     logged_in_entry.expect_command(
         MainCommand(
             set_cache=pb.SetCacheRequest(
-                key=f"subsonic:bc69481174474a71:playback_offline:{SONG_3_ID}",
-                ttl_seconds=(1 << 64) - 1,
+                key=f"subsonic:bc69481174474a71:playback_offline:{SONG_3_ID}"
             )
         ),
         MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
@@ -425,8 +423,7 @@ def test_playback_details_fallback_exact_match(logged_in_entry: Moounit):
     logged_in_entry.expect_command(
         MainCommand(
             set_cache=pb.SetCacheRequest(
-                key="subsonic:bc69481174474a71:playback_offline_fallback:echo harbor:second artist",
-                ttl_seconds=(1 << 64) - 1,
+                key="subsonic:bc69481174474a71:playback_offline_fallback:echo harbor:second artist"
             )
         ),
         MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),

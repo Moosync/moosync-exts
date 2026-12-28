@@ -10,7 +10,6 @@ use moosync_edk::{
         get_network_status, get_preference, get_secure, get_top_artists, register_oauth,
         register_user_preference, set_account, set_cache, set_cache_with_ttl, set_secure,
     },
-    cache::INFINITE_CACHE_TTL,
     error,
     handler::register_extension,
     info,
@@ -170,7 +169,7 @@ impl JellyfinExtension {
     }
 
     fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
-        if let Err(err) = set_cache_with_ttl(key, resp, Some(INFINITE_CACHE_TTL)) {
+        if let Err(err) = set_cache_with_ttl(key, resp, None) {
             error!("Failed to save offline playback cache for {}: {:?}", key, err);
         }
     }

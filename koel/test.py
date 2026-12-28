@@ -295,12 +295,7 @@ def test_custom_request(logged_in_entry: Moounit):
 def test_playback_details_requested(logged_in_entry: Moounit):
     song_id = "01a1fced-ebca-719a-b304-867b76bf0b3f"
     logged_in_entry.expect_command(
-        MainCommand(
-            set_cache=pb.SetCacheRequest(
-                key=f"playback_offline:{song_id}",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=pb.SetCacheRequest(key=f"playback_offline:{song_id}")),
         MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
         times=1,
     )

@@ -447,12 +447,7 @@ def test_playback_details(entry: Moounit):
         ignore_fields=["data"],
     )
     entry.expect_command(
-        MainCommand(
-            set_cache=SetCacheRequest(
-                key="playback_offline:dQw4w9WgXcQ",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=SetCacheRequest(key="playback_offline:dQw4w9WgXcQ")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
@@ -867,12 +862,7 @@ def test_playback_details_client_fallback_on_failure(entry: Moounit):
         times=1,
     )
     entry.expect_command(
-        MainCommand(
-            set_cache=SetCacheRequest(
-                key="playback_offline:fallbackV01",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=SetCacheRequest(key="playback_offline:fallbackV01")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
@@ -1557,12 +1547,7 @@ def test_playback_details_web_po_token(moounit: Moounit):
         times=1,
     )
     moounit.expect_command(
-        MainCommand(
-            set_cache=SetCacheRequest(
-                key="playback_offline:webPoVid001",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=SetCacheRequest(key="playback_offline:webPoVid001")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
@@ -1602,12 +1587,7 @@ def test_playback_details_custer(entry: Moounit):
         ignore_fields=["data"],
     )
     entry.expect_command(
-        MainCommand(
-            set_cache=SetCacheRequest(
-                key="playback_offline:3pdVtlBYtrc",
-                ttl_seconds=(1 << 64) - 1,
-            )
-        ),
+        MainCommand(set_cache=SetCacheRequest(key="playback_offline:3pdVtlBYtrc")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )

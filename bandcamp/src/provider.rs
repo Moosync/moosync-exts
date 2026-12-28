@@ -7,7 +7,7 @@ use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
     api::{Provider, duration_to_proto, system_time},
-    cache::{INFINITE_CACHE_TTL, get_cache, set_cache_with_ttl},
+    cache::{get_cache, set_cache_with_ttl},
     error,
     extensions_proto::timestamp_proto::google::protobuf::Timestamp,
     info,
@@ -65,7 +65,7 @@ fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
         expires_at: None,
         cache_key: resp.cache_key.clone(),
     };
-    if let Err(err) = set_cache_with_ttl(key, &offline, Some(INFINITE_CACHE_TTL)) {
+    if let Err(err) = set_cache_with_ttl(key, &offline, None) {
         error!("Failed to save offline playback cache for {key}: {err:?}");
     }
 }
