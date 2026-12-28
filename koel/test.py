@@ -294,6 +294,16 @@ def test_custom_request(logged_in_entry: Moounit):
 
 def test_playback_details_requested(logged_in_entry: Moounit):
     song_id = "01a1fced-ebca-719a-b304-867b76bf0b3f"
+    logged_in_entry.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key=f"playback_offline:{song_id}",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
     ret = logged_in_entry.send_command(
         ExtensionCommand(
             playback_details_requested=PlaybackDetailsRequestedRequest(
@@ -706,3 +716,46 @@ def test_all_songs_respects_meta_last_page(moounit: Moounit):
     ).requested_playlist_songs
     assert len(resp.songs) == 1
     assert resp.next_page_token == ""
+
+
+def test_playback_details_offline_uses_cached_stream_and_sets_cache_key(
+    moounit: Moounit,
+):
+    song_id = "offline-koel-123"
+    _setup_koel_entry(moounit, logged_in=False)
+    cached_json = json.dumps(
+        {
+            "url": f"http://localhost/play/{song_id}?t=saved-tok",
+            "cache_key": f"koel:{song_id}",
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(get_network_status=pb.GetNetworkStatusRequest()),
+        MainCommandResponse(
+            get_network_status=pb.GetNetworkStatusResponse(is_online=False)
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=f"playback_offline:{song_id}")),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+
+    resp = moounit.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id=f"app.moosync.koel:{song_id}",
+                        extension="app.moosync.koel",
+                        playback_url=PlaybackUrl(
+                            url=f"extension://app.moosync.koel/{song_id}"
+                        ),
+                    )
+                )
+            )
+        )
+    ).playback_details_requested
+    assert resp.url == f"http://localhost/play/{song_id}?t=saved-tok"
+    assert resp.cache_key == f"koel:{song_id}"

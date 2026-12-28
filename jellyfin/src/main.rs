@@ -7,16 +7,17 @@ use moosync_edk::{
     api::{
         Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
         PreferenceEvents, Provider, delete_secure, get_cache, get_listening_history,
-        get_preference, get_secure, get_top_artists, register_oauth, register_user_preference,
-        set_account, set_cache, set_cache_with_ttl, set_secure,
+        get_network_status, get_preference, get_secure, get_top_artists, register_oauth,
+        register_user_preference, set_account, set_cache, set_cache_with_ttl, set_secure,
     },
+    cache::INFINITE_CACHE_TTL,
     error,
     handler::register_extension,
     info,
     types::{
         AnalyticsQueryOptions, ContextMenuActionRequest, ContextMenuActionResponse,
         ContextMenuReturnType, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
-        GetListeningHistoryRequest, GetRemoteUrlRequest,
+        GetListeningHistoryRequest, GetNetworkStatusRequest, GetRemoteUrlRequest,
         GetRemoteUrlResponse, GetTopArtistsRequest, Lyrics,
         OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
@@ -143,6 +144,42 @@ impl JellyfinExtension {
             let mut guard = self.jellyfin.lock().unwrap();
             f(&mut guard)
         }
+    }
+
+    fn is_online() -> bool {
+        match get_network_status(GetNetworkStatusRequest {}) {
+            Ok(resp) => resp.is_online,
+            Err(err) => {
+                error!("Failed to query network status: {:?}", err);
+                true
+            }
+        }
+    }
+
+    fn offline_own_key(id: &str, quality: AudioQuality) -> String {
+        format!("playback_offline:{id}:{}", quality.as_key())
+    }
+
+    fn offline_fallback_key(title: &str, artist: &str, quality: AudioQuality) -> String {
+        format!(
+            "playback_offline_fallback:{}:{}:{}",
+            title.trim().to_lowercase(),
+            artist.trim().to_lowercase(),
+            quality.as_key()
+        )
+    }
+
+    fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
+        if let Err(err) = set_cache_with_ttl(key, resp, Some(INFINITE_CACHE_TTL)) {
+            error!("Failed to save offline playback cache for {}: {:?}", key, err);
+        }
+    }
+
+    fn load_offline_playback(key: &str) -> Option<PlaybackDetailsRequestedResponse> {
+        get_cache::<PlaybackDetailsRequestedResponse>(key)
+            .ok()
+            .flatten()
+            .filter(|r| !r.url.is_empty())
     }
 
     fn cache_scope(&self) -> MoosyncResult<String> {
@@ -462,27 +499,70 @@ impl Provider for JellyfinExtension {
         let song = req.song.ok_or("No song provided")?;
         let inner = song.song.as_ref().ok_or("No inner song provided")?;
         let settings = self.settings.lock().unwrap().clone();
+        let quality = settings.audio_quality;
         let is_ours = self.is_own_song(&song);
-        self.with_client(|c| {
-            let (id, duration) = if is_ours {
-                let raw = inner.playback_url.as_ref().map(|p| p.url.as_str()).or(inner.id.as_deref()).ok_or("No song id")?;
-                (strip_item_id(raw), inner.duration.clone())
-            } else if settings.fallback_playback {
-                let title = inner.title.as_deref().unwrap_or("");
-                let artist = song.artists.first().and_then(|a| a.artist_name.as_deref()).unwrap_or("");
-                let found = c.find_song(title, artist)?.ok_or("Track not found on Jellyfin/Emby")?;
-                (found.id.ok_or("Matched item missing id")?, map_duration(opt_val(&found.run_time_ticks).and_then(|t| u64::try_from(t).ok())).or_else(|| inner.duration.clone()))
-            } else {
-                return Err("Not a Jellyfin/Emby song".into());
-            };
-            Ok(PlaybackDetailsRequestedResponse {
+        if is_ours {
+            let raw = inner.playback_url.as_ref().map(|p| p.url.as_str()).or(inner.id.as_deref()).ok_or("No song id")?;
+            let id = strip_item_id(raw);
+            let offline_key = Self::offline_own_key(&id, quality);
+            let stream_res = self.with_client(|c| c.stream_url(&id, quality));
+            match stream_res {
+                Ok(url) => {
+                    let resp = PlaybackDetailsRequestedResponse {
+                        duration: inner.duration.clone(),
+                        url,
+                        decryption_key: None,
+                        expires_at: None,
+                        cache_key: Some(format!("jellyfin:{id}:{}", quality.as_key())),
+                    };
+                    Self::save_offline_playback(&offline_key, &resp);
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if let Some(cached) = Self::load_offline_playback(&offline_key) {
+                        return Ok(cached);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if !settings.fallback_playback {
+            return Err("Not a Jellyfin/Emby song".into());
+        }
+        let title = inner.title.as_deref().unwrap_or("");
+        let artist = song.artists.first().and_then(|a| a.artist_name.as_deref()).unwrap_or("");
+        let fallback_key = Self::offline_fallback_key(title, artist, quality);
+        if !Self::is_online() {
+            return Self::load_offline_playback(&fallback_key)
+                .ok_or_else(|| "Offline and no cached Jellyfin/Emby playback details found".into());
+        }
+
+        let resolved = self.with_client(|c| {
+            let found = c.find_song(title, artist)?.ok_or("Track not found on Jellyfin/Emby")?;
+            let id = found.id.ok_or("Matched item missing id")?;
+            let duration = map_duration(opt_val(&found.run_time_ticks).and_then(|t| u64::try_from(t).ok())).or_else(|| inner.duration.clone());
+            Ok::<_, moosync_edk::MoosyncError>((id.clone(), PlaybackDetailsRequestedResponse {
                 duration,
-                url: c.stream_url(&id, settings.audio_quality)?,
+                url: c.stream_url(&id, quality)?,
                 decryption_key: None,
                 expires_at: None,
-                cache_key: Some(format!("jellyfin:{id}:{}", settings.audio_quality.as_key())),
-            })
-        })
+                cache_key: Some(format!("jellyfin:{id}:{}", quality.as_key())),
+            }))
+        });
+        match resolved {
+            Ok((id, resp)) => {
+                Self::save_offline_playback(&Self::offline_own_key(&id, quality), &resp);
+                Self::save_offline_playback(&fallback_key, &resp);
+                Ok(resp)
+            }
+            Err(err) => {
+                if let Some(cached) = Self::load_offline_playback(&fallback_key) {
+                    return Ok(cached);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {

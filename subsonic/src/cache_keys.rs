@@ -67,3 +67,17 @@ pub fn cover_art(namespace: &str, kind: &str, key: &str) -> String {
         key.trim().to_lowercase()
     )
 }
+
+/// Returns the infinite-TTL offline playback cache key for a Subsonic song ID.
+pub fn playback_offline(namespace: &str, song_id: &str) -> String {
+    format!("subsonic:{namespace}:playback_offline:{song_id}")
+}
+
+/// Returns the infinite-TTL offline playback cache key for a fallback-matched song.
+pub fn fallback_playback(namespace: &str, title: &str, artist: &str) -> String {
+    format!(
+        "subsonic:{namespace}:playback_offline_fallback:{}:{}",
+        title.trim().to_lowercase(),
+        artist.trim().to_lowercase()
+    )
+}

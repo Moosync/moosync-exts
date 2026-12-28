@@ -13,6 +13,8 @@ from core.types.protos.extensions_pb2 import (
     ExtensionProviderScope,
     GetCacheRequest,
     GetCacheResponse,
+    GetNetworkStatusRequest,
+    GetNetworkStatusResponse,
     GetPreferenceRequest,
     GetPreferenceResponse,
     GetRemoteUrlRequest,
@@ -25,6 +27,7 @@ from core.types.protos.extensions_pb2 import (
     MainCommandResponse,
     PerformAccountLoginRequest,
     PlaybackDetailsRequestedRequest,
+    PlaybackDetailsRequestedResponse,
     PlayerState,
     PlayerStateChangedRequest,
     PreferenceData,
@@ -443,6 +446,16 @@ def test_artist_songs_by_id_and_name(logged_in_entry: Moounit):
 
 
 def test_playback_details_original(logged_in_entry: Moounit):
+    logged_in_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key=f"playback_offline:{SONG_ID}:original",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
     ret = logged_in_entry.send_command(
         ExtensionCommand(
             playback_details_requested=PlaybackDetailsRequestedRequest(
@@ -473,6 +486,16 @@ def test_playback_details_transcoded(moounit: Moounit):
                 account_id="jellyfin", login_status=True
             )
         )
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key=f"playback_offline:{FLAC_SONG_ID}:192",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
     )
     ret = moounit.send_command(
         ExtensionCommand(
@@ -927,3 +950,34 @@ def test_search_jellyfin_urls_all_entity_types(moounit: Moounit):
             )
         )
         assert check(ret.requested_search_result), f"Failed for {query}: {ret}"
+
+
+def test_playback_details_offline_uses_cached_own_song(moounit: Moounit):
+    _setup_self_contained_jellyfin_entry(moounit, session_json=None)
+    cached_json = json.dumps(
+        {
+            "url": "https://jf.example/Audio/track-1/stream",
+            "cache_key": "jellyfin:track-1:original",
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playback_offline:track-1:original")),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id=f"{PKG}:track-1",
+                        extension=PKG,
+                    )
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "https://jf.example/Audio/track-1/stream"
+    assert resp.cache_key == "jellyfin:track-1:original"

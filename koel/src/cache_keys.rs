@@ -3,6 +3,7 @@ pub const USER_PLAYLISTS_KEY: &str = "user_playlists";
 pub const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 pub const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
+pub const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
 
 pub fn search(query: &str) -> String {
     format!("{SEARCH_PREFIX}{}", query.trim().to_lowercase())
@@ -31,4 +32,8 @@ pub fn artist_songs(artist_name: &str, page_token: Option<&str>) -> String {
         "{ARTIST_SONGS_PREFIX}{artist_name}:{}",
         page_token.unwrap_or_default()
     )
+}
+
+pub fn playback_offline(track_id: &str) -> String {
+    format!("{PLAYBACK_OFFLINE_PREFIX}{track_id}")
 }

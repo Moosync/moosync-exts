@@ -6,7 +6,7 @@ use moosync_edk::{
         self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
         PreferenceEvents, Provider, duration_to_proto,
     },
-    cache::{get_cache, set_cache_with_ttl},
+    cache::{INFINITE_CACHE_TTL, get_cache, set_cache_with_ttl},
     error,
     extensions_proto::{
         struct_proto::google::protobuf::{Struct as ProtoStruct, value::Kind},
@@ -15,7 +15,8 @@ use moosync_edk::{
     handler::register_extension,
     info,
     types::{
-        ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
+        ExtensionAccountDetail, GetNetworkStatusRequest, OauthCallbackRequest,
+        OauthCallbackResponse,
         PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest, PreferenceData,
         PreferenceItem, PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
@@ -73,6 +74,73 @@ impl SoundcloudExtension {
         Self {
             client: SoundcloudClient::new(oauth_token, refresh_token, widevine_wvd),
         }
+    }
+
+    fn is_online() -> bool {
+        match api::get_network_status(GetNetworkStatusRequest {}) {
+            Ok(resp) => resp.is_online,
+            Err(err) => {
+                error!("Failed to query network status: {:?}", err);
+                true
+            }
+        }
+    }
+
+    fn save_playback_cache(track_id: i64, resp: &PlaybackDetailsRequestedResponse) {
+        let cacheable = PlaybackDetailsRequestedResponse {
+            url: resp.url.clone(),
+            duration: resp.duration.clone(),
+            cache_key: resp.cache_key.clone(),
+            expires_at: resp.expires_at.clone(),
+            decryption_key: None,
+        };
+        if let Err(err) = set_cache_with_ttl(
+            &cache_keys::playback(track_id),
+            &cacheable,
+            Some(PLAYBACK_EXPIRY_SECS as u64),
+        ) {
+            error!(
+                "Failed to save playback cache for track {}: {:?}",
+                track_id, err
+            );
+        }
+
+        let offline = PlaybackDetailsRequestedResponse {
+            expires_at: None,
+            ..cacheable
+        };
+        if let Err(err) = set_cache_with_ttl(
+            &cache_keys::playback_offline(track_id),
+            &offline,
+            Some(INFINITE_CACHE_TTL),
+        ) {
+            error!(
+                "Failed to save offline playback cache for track {}: {:?}",
+                track_id, err
+            );
+        }
+
+        if let Err(err) = Self::set_secure_string(
+            &cache_keys::drm_key_secure(track_id),
+            resp.decryption_key.as_deref(),
+        ) {
+            error!(
+                "Failed to update DRM key in secure storage for track {}: {:?}",
+                track_id, err
+            );
+        }
+    }
+
+    fn load_cached_playback(
+        track_id: i64,
+        key: &str,
+    ) -> Option<PlaybackDetailsRequestedResponse> {
+        let mut resp = get_cache::<PlaybackDetailsRequestedResponse>(key)
+            .ok()
+            .flatten()
+            .filter(|r| !r.url.is_empty())?;
+        resp.decryption_key = Self::get_secure_string(&cache_keys::drm_key_secure(track_id));
+        Some(resp)
     }
 
     fn get_secure_string(key: &str) -> Option<String> {
@@ -340,14 +408,40 @@ impl Provider for SoundcloudExtension {
             .and_then(|inner| inner.id)
             .ok_or_else(|| MoosyncError::String("Missing song id".to_string()))?;
         let track_id = parse_sc_id(&raw_id).map_err(MoosyncError::String)?;
-        let resolved = self.client.resolve_playback(track_id)?;
+
+        if !Self::is_online() {
+            return Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
+                .ok_or_else(|| {
+                    MoosyncError::String(
+                        "Offline and no cached SoundCloud playback details found".to_string(),
+                    )
+                });
+        }
+
+        if let Some(cached) =
+            Self::load_cached_playback(track_id, &cache_keys::playback(track_id))
+        {
+            return Ok(cached);
+        }
+
+        let resolved = match self.client.resolve_playback(track_id) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if let Some(offline) =
+                    Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
+                {
+                    return Ok(offline);
+                }
+                return Err(err);
+            }
+        };
 
         let expires_at = Self::current_unix_secs().map(|now| Timestamp {
             seconds: now + PLAYBACK_EXPIRY_SECS,
             nanos: 0,
         });
 
-        Ok(PlaybackDetailsRequestedResponse {
+        let resp = PlaybackDetailsRequestedResponse {
             duration: Some(duration_to_proto(Duration::from_millis(
                 resolved.duration_ms,
             ))),
@@ -355,7 +449,9 @@ impl Provider for SoundcloudExtension {
             decryption_key: resolved.decryption_key,
             expires_at,
             cache_key: Some(format!("soundcloud:{track_id}")),
-        })
+        };
+        Self::save_playback_cache(track_id, &resp);
+        Ok(resp)
     }
 
     fn requested_playlists(

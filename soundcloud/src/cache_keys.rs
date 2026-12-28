@@ -5,6 +5,9 @@ const LIKED_TRACKS_PREFIX: &str = "liked_tracks:";
 const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
+const PLAYBACK_PREFIX: &str = "playback:";
+const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
+const DRM_KEY_PREFIX: &str = "drm_key:";
 
 pub fn search(query: &str, authenticated: bool) -> String {
     let prefix = if authenticated {
@@ -39,4 +42,16 @@ pub fn artist_songs(id: &str, page_token: Option<&str>) -> String {
         Some(token) => format!("{ARTIST_SONGS_PREFIX}{id}:{token}"),
         None => format!("{ARTIST_SONGS_PREFIX}{id}"),
     }
+}
+
+pub fn playback(track_id: i64) -> String {
+    format!("{PLAYBACK_PREFIX}{track_id}")
+}
+
+pub fn playback_offline(track_id: i64) -> String {
+    format!("{PLAYBACK_OFFLINE_PREFIX}{track_id}")
+}
+
+pub fn drm_key_secure(track_id: i64) -> String {
+    format!("{DRM_KEY_PREFIX}{track_id}")
 }

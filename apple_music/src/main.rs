@@ -6,13 +6,14 @@ use moosync_edk::{
         self, Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
         PreferenceEvents, Provider, duration_to_proto,
     },
-    cache::{get_cache, set_cache, set_cache_with_ttl},
+    cache::{get_cache, set_cache, set_cache_with_ttl, INFINITE_CACHE_TTL},
     error,
     handler::register_extension,
     info,
     types::{
         CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
-        OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
+        GetNetworkStatusRequest, OauthCallbackRequest, OauthCallbackResponse,
+        PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceItem,
         PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
@@ -72,11 +73,108 @@ impl AppleMusic {
         )
     }
 
-    fn get_stored_token() -> Option<String> {
-        api::get_secure::<String>(MEDIA_USER_TOKEN_KEY)
+    fn is_online() -> bool {
+        match api::get_network_status(GetNetworkStatusRequest {}) {
+            Ok(resp) => resp.is_online,
+            Err(err) => {
+                error!("Failed to query network status: {:?}", err);
+                true
+            }
+        }
+    }
+
+    fn get_secure_string(key: &str) -> Option<String> {
+        api::get_secure::<String>(key)
             .ok()
             .flatten()
-            .filter(|t| !t.trim().is_empty())
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    fn set_secure_string(key: &str, value: Option<String>) {
+        let res = match value {
+            Some(v) => api::set_secure(key, &v),
+            None => api::delete_secure(key),
+        };
+        if let Err(err) = res {
+            error!("Failed to update secure storage key {}: {:?}", key, err);
+        }
+    }
+
+    fn save_offline_playback(
+        catalog_id: &str,
+        resp: &PlaybackDetailsRequestedResponse,
+        fallback_query: Option<&str>,
+    ) {
+        let offline = PlaybackDetailsRequestedResponse {
+            url: resp.url.clone(),
+            duration: resp.duration.clone(),
+            cache_key: resp.cache_key.clone(),
+            decryption_key: None,
+            expires_at: None,
+        };
+        if let Err(err) = set_cache_with_ttl(
+            &cache_keys::playback_offline(catalog_id),
+            &offline,
+            Some(INFINITE_CACHE_TTL),
+        ) {
+            error!(
+                "Failed to save offline playback cache for {}: {:?}",
+                catalog_id, err
+            );
+        }
+        if let Some(query) = fallback_query
+            && let Err(err) = set_cache_with_ttl(
+                &cache_keys::fallback_match(query),
+                &offline,
+                Some(INFINITE_CACHE_TTL),
+            )
+        {
+            error!(
+                "Failed to save fallback offline playback cache for {}: {:?}",
+                query, err
+            );
+        }
+        Self::set_secure_string(
+            &cache_keys::drm_key_secure(catalog_id),
+            resp.decryption_key.clone(),
+        );
+    }
+
+    fn load_offline_playback(
+        catalog_id: Option<&str>,
+        fallback_query: Option<&str>,
+    ) -> Option<PlaybackDetailsRequestedResponse> {
+        let mut cached = if let Some(id) = catalog_id {
+            get_cache::<PlaybackDetailsRequestedResponse>(&cache_keys::playback_offline(id))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if cached.is_none()
+            && let Some(query) = fallback_query
+        {
+            cached = get_cache::<PlaybackDetailsRequestedResponse>(&cache_keys::fallback_match(
+                query,
+            ))
+            .ok()
+            .flatten();
+        }
+        let mut resp = cached.filter(|r| !r.url.is_empty())?;
+        let resolved_id = catalog_id
+            .or_else(|| {
+                resp.cache_key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("apple_music:"))
+            });
+        if let Some(id) = resolved_id {
+            resp.decryption_key = Self::get_secure_string(&cache_keys::drm_key_secure(id));
+        }
+        Some(resp)
+    }
+
+    fn get_stored_token() -> Option<String> {
+        Self::get_secure_string(MEDIA_USER_TOKEN_KEY)
     }
 
     fn sync_account(&self, token: Option<&str>) {
@@ -389,49 +487,87 @@ impl Provider for AppleMusic {
         &self,
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
+        let song = req.song.ok_or("No song provided")?;
+        let inner = song.song.ok_or("No inner song provided")?;
+        let own_id = extract_own_catalog_id(
+            inner.id.as_deref(),
+            inner.extension.as_deref(),
+            inner.url.as_deref(),
+        );
+        let artists: Vec<&str> = song
+            .artists
+            .iter()
+            .filter_map(|artist| artist.artist_name.as_deref())
+            .collect();
+        let fallback_query = if own_id.is_none() {
+            build_fallback_search_query(inner.title.as_deref(), &artists)
+        } else {
+            None
+        };
+
+        if !Self::is_online() {
+            return Self::load_offline_playback(own_id.as_deref(), fallback_query.as_deref())
+                .ok_or_else(|| "Offline and no cached Apple Music playback details found".into());
+        }
+
         if !self.client.has_user_token() {
             return Err("Webplayback resolution failed: not logged in".into());
         }
 
-        let song = req.song.ok_or("No song provided")?;
-        let inner = song.song.ok_or("No inner song provided")?;
-        let catalog_id = if let Some(own_id) = extract_own_catalog_id(
-            inner.id.as_deref(),
-            inner.extension.as_deref(),
-            inner.url.as_deref(),
-        ) {
-            own_id
+        let catalog_id = if let Some(id) = own_id {
+            id
         } else {
-            let artists: Vec<&str> = song
-                .artists
-                .iter()
-                .filter_map(|artist| artist.artist_name.as_deref())
-                .collect();
-            let query = build_fallback_search_query(inner.title.as_deref(), &artists)
+            let query = fallback_query
+                .as_deref()
                 .ok_or("Cannot resolve non-Apple Music song without title")?;
-            let candidates = self.client.search_catalog_songs(&query, 10)?;
-            select_best_fallback_match(
+            let candidates = match self.client.search_catalog_songs(query, 10) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(cached) = Self::load_offline_playback(None, Some(query)) {
+                        return Ok(cached);
+                    }
+                    return Err(err);
+                }
+            };
+            match select_best_fallback_match(
                 inner.title.as_deref().unwrap_or_default(),
                 &artists,
                 song.album.as_ref().and_then(|album| album.album_name.as_deref()),
                 inner.duration.as_ref().map(|duration| duration.seconds),
                 &candidates,
-            )
-            .ok_or("No matching Apple Music track found")?
+            ) {
+                Some(id) => id,
+                None => {
+                    return Err("No matching Apple Music track found".into());
+                }
+            }
         };
         info!("Get playback details for: {}", catalog_id);
 
-        let (url, drm_key, duration) = self.client.get_playback_details(&catalog_id)?;
+        let (url, drm_key, duration) = match self.client.get_playback_details(&catalog_id) {
+            Ok(details) => details,
+            Err(err) => {
+                if let Some(cached) =
+                    Self::load_offline_playback(Some(&catalog_id), fallback_query.as_deref())
+                {
+                    return Ok(cached);
+                }
+                return Err(err);
+            }
+        };
         if drm_key.is_some() {
             info!("Acquired Widevine DRM decryption key for {}", catalog_id);
         }
 
-        Ok(PlaybackDetailsRequestedResponse {
+        let resp = PlaybackDetailsRequestedResponse {
             url,
             duration: Some(duration_to_proto(duration.unwrap_or_default())),
             decryption_key: drm_key,
-            ..Default::default()
-        })
+            cache_key: Some(format!("apple_music:{catalog_id}")),
+            expires_at: None,
+        };
+        Self::save_offline_playback(&catalog_id, &resp, fallback_query.as_deref());
+        Ok(resp)
     }
 
     fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {

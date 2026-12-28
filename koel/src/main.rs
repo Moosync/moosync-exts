@@ -5,6 +5,8 @@ use moosync_edk::{
         self, get_cache, set_cache, set_cache_with_ttl, Accounts, ContextMenu, DatabaseEvents,
         Extension, PlayerEvents, PlayerProvider, PreferenceEvents, Provider,
     },
+    cache::INFINITE_CACHE_TTL,
+    error,
     handler::register_extension,
     info,
     types::{
@@ -236,13 +238,43 @@ impl Provider for KoelExtension {
             return Err("Not a Koel song".into());
         }
         let cleaned = id_or_url.replace("app.moosync.koel:", "");
-        let stream_url = self.inner.lock().unwrap().handle_custom_request(cleaned)?;
-        Ok(PlaybackDetailsRequestedResponse {
-            url: stream_url,
-            duration: inner.duration,
-            decryption_key: None,
-            ..Default::default()
-        })
+        let track_id = cleaned.replace("extension://app.moosync.koel/", "");
+        let offline_key = cache_keys::playback_offline(&track_id);
+        let online = koel::is_online();
+
+        let resolved = self.inner.lock().unwrap().handle_custom_request(cleaned);
+        match resolved {
+            Ok(stream_url) => {
+                let resp = PlaybackDetailsRequestedResponse {
+                    url: stream_url,
+                    duration: inner.duration,
+                    decryption_key: None,
+                    cache_key: Some(format!("koel:{track_id}")),
+                    expires_at: None,
+                };
+                if let Err(err) =
+                    set_cache_with_ttl(&offline_key, &resp, Some(INFINITE_CACHE_TTL))
+                {
+                    error!(
+                        "Failed to save offline playback cache for {}: {:?}",
+                        track_id, err
+                    );
+                }
+                Ok(resp)
+            }
+            Err(err) => {
+                if let Ok(Some(cached)) =
+                    get_cache::<PlaybackDetailsRequestedResponse>(&offline_key)
+                    && !cached.url.is_empty()
+                {
+                    return Ok(cached);
+                }
+                if !online {
+                    return Err("Offline and no cached Koel playback details found".into());
+                }
+                Err(err.into())
+            }
+        }
     }
 
     fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {

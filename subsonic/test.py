@@ -386,6 +386,16 @@ def test_song_from_id(logged_in_entry: Moounit):
 
 
 def test_playback_details_requested(logged_in_entry: Moounit):
+    logged_in_entry.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key=f"subsonic:bc69481174474a71:playback_offline:{SONG_1_ID}",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
     ret = logged_in_entry.send_command(
         ExtensionCommand(
             playback_details_requested=PlaybackDetailsRequestedRequest(
@@ -402,6 +412,26 @@ def test_playback_details_requested(logged_in_entry: Moounit):
 
 
 def test_playback_details_fallback_exact_match(logged_in_entry: Moounit):
+    logged_in_entry.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key=f"subsonic:bc69481174474a71:playback_offline:{SONG_3_ID}",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    logged_in_entry.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="subsonic:bc69481174474a71:playback_offline_fallback:echo harbor:second artist",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
     other_song = Song(
         song=InnerSong(
             id="app.moosync.other:999",
@@ -1042,3 +1072,42 @@ def test_artist_songs_exact_album_page_boundary(moounit: Moounit):
     ).requested_artist_songs
     assert len(resp.songs) == 5
     assert resp.next_page_token == ""
+
+
+def test_playback_details_offline_uses_cached_fallback(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=False)
+    cached_json = json.dumps(
+        {
+            "url": "https://sub.example/rest/stream?id=s1",
+            "cache_key": "subsonic:s1:raw",
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(get_network_status=pb.GetNetworkStatusRequest()),
+        MainCommandResponse(
+            get_network_status=pb.GetNetworkStatusResponse(is_online=False)
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key="subsonic:unconfigured:playback_offline_fallback:offline track:offline artist"
+            )
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+
+    resp = moounit.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(title="Offline Track", extension="other.ext"),
+                    artists=[Artist(artist_name="Offline Artist")],
+                )
+            )
+        )
+    ).playback_details_requested
+    assert resp.url == "https://sub.example/rest/stream?id=s1"
+    assert resp.cache_key == "subsonic:s1:raw"

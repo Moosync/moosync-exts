@@ -2,7 +2,9 @@ import {
   Artist,
   Duration,
   ExtensionAccountDetail,
+  GetNetworkStatusRequest,
   GetSecureRequest,
+  INFINITE_CACHE_TTL,
   OauthCallbackResponse,
   OpenExternalUrlRequest,
   PerformAccountLoginResponse,
@@ -52,7 +54,9 @@ import {
 import {
   albumSongsCacheKey,
   artistSongsCacheKey,
+  fallbackMatchCacheKey,
   playbackCacheKey,
+  playbackOfflineCacheKey,
   playlistSongsCacheKey,
   recommendationsCacheKey,
   searchCacheKey,
@@ -559,19 +563,86 @@ class YoutubeJsExtension {
 
       const tokens = await this.load_tokens();
       if (tokens) {
+        this.cachedUsername = await this.load_cached_username();
+        if (!(await this.isOnline())) {
+          await this.sync_account(Boolean(this.cachedUsername));
+          return;
+        }
         try {
           await this.innertube.session.signIn(tokens);
-          this.cachedUsername = await this.load_cached_username();
           await this.sync_account(Boolean(this.cachedUsername));
           return;
         } catch (error_) {
           console.error("failed to signIn with stored tokens", error_);
+          if (!(await this.isOnline())) {
+            await this.sync_account(Boolean(this.cachedUsername));
+            return;
+          }
         }
       }
 
       await this.sync_account(false);
     } catch (e) {
       console.error("failed to create innertube", e);
+    }
+  }
+
+  private async isOnline(): Promise<boolean> {
+    try {
+      const status = await api.getNetworkStatus(new GetNetworkStatusRequest());
+      return status?.isOnline ?? true;
+    } catch (error_) {
+      console.error("failed to query network status", error_);
+      return true;
+    }
+  }
+
+  private async loadOfflinePlayback(
+    videoId: string,
+    fallbackQuery: string,
+  ): Promise<PlaybackDetailsRequestedResponse | undefined> {
+    if (videoId) {
+      const cached = await api.getCache(
+        playbackOfflineCacheKey(videoId),
+        PlaybackDetailsRequestedResponse,
+      );
+      if (cached && cached.url) {
+        return cached;
+      }
+    }
+    if (fallbackQuery) {
+      const cached = await api.getCache(
+        fallbackMatchCacheKey(fallbackQuery),
+        PlaybackDetailsRequestedResponse,
+      );
+      if (cached && cached.url) {
+        return cached;
+      }
+    }
+    return undefined;
+  }
+
+  private async saveOfflinePlayback(
+    videoId: string,
+    resp: PlaybackDetailsRequestedResponse,
+    fallbackQuery: string,
+  ): Promise<void> {
+    const offlineResp = new PlaybackDetailsRequestedResponse({
+      url: resp.url,
+      cacheKey: resp.cacheKey,
+      duration: resp.duration,
+    });
+    await api.setCache(
+      playbackOfflineCacheKey(videoId),
+      offlineResp,
+      INFINITE_CACHE_TTL,
+    );
+    if (fallbackQuery) {
+      await api.setCache(
+        fallbackMatchCacheKey(fallbackQuery),
+        offlineResp,
+        INFINITE_CACHE_TTL,
+      );
     }
   }
 
@@ -1816,34 +1887,53 @@ class YoutubeJsExtension {
     });
 
     api.on("playbackDetailsRequested", async ({ song }) => {
-      await this.ensureReady();
-      if (!this.innertube || !song) {
+      if (!song) {
         return new PlaybackDetailsRequestedResponse();
       }
 
       const rawId =
         song.song?.id ?? song.song?.playbackUrl?.url ?? song.song?.url ?? "";
-      let videoId = isYoutubeSong(song) ? extractVideoId(rawId) : "";
+      const ownVideoId = isYoutubeSong(song) ? extractVideoId(rawId) : "";
+      const fallbackQuery = ownVideoId
+        ? ""
+        : `${song.artists
+            .map((a) => a.artistName ?? "")
+            .filter(Boolean)
+            .join(" ")} ${song.song?.title ?? ""}`.trim();
+      const online = await this.isOnline();
+
+      if (!online) {
+        const offline = await this.loadOfflinePlayback(ownVideoId, fallbackQuery);
+        return offline ?? new PlaybackDetailsRequestedResponse();
+      }
+
+      let videoId = ownVideoId;
       if (!videoId) {
-        const title = song.song?.title ?? "";
-        const artists = song.artists
-          .map((a) => a.artistName ?? "")
-          .filter(Boolean)
-          .join(" ");
-        const searchQuery = `${artists} ${title}`.trim();
-        if (!searchQuery) {
+        if (!fallbackQuery) {
           return new PlaybackDetailsRequestedResponse();
         }
-        const searchRes = await this.innertube.music.search(searchQuery, {
-          type: "song",
-        });
-        const firstSong = searchRes.songs?.contents
-          .map(parseSong)
-          .find((s) => Boolean(s?.song?.id));
-        videoId = extractVideoId(firstSong?.song?.id ?? "");
+        await this.ensureReady();
+        if (!this.innertube) {
+          const offline = await this.loadOfflinePlayback("", fallbackQuery);
+          return offline ?? new PlaybackDetailsRequestedResponse();
+        }
+        try {
+          const searchRes = await this.innertube.music.search(fallbackQuery, {
+            type: "song",
+          });
+          const firstSong = searchRes.songs?.contents
+            .map(parseSong)
+            .find((s) => Boolean(s?.song?.id));
+          videoId = extractVideoId(firstSong?.song?.id ?? "");
+        } catch (error_) {
+          console.error(`Fallback search failed for ${fallbackQuery}`, error_);
+          const offline = await this.loadOfflinePlayback("", fallbackQuery);
+          return offline ?? new PlaybackDetailsRequestedResponse();
+        }
       }
       if (!videoId) {
-        return new PlaybackDetailsRequestedResponse();
+        const offline = await this.loadOfflinePlayback("", fallbackQuery);
+        return offline ?? new PlaybackDetailsRequestedResponse();
       }
 
       const cacheKey = playbackCacheKey(videoId);
@@ -1852,16 +1942,34 @@ class YoutubeJsExtension {
         return cached;
       }
 
+      await this.ensureReady();
+      if (!this.innertube) {
+        const offline = await this.loadOfflinePlayback(videoId, fallbackQuery);
+        return offline ?? new PlaybackDetailsRequestedResponse();
+      }
+
       const fallbackDuration = song.song?.duration?.seconds
         ? Number(song.song.duration.seconds)
         : 0;
 
-      const { streamUrl, durationSeconds, expiresInSeconds } =
-        await this.fetchStreamDetails(videoId, fallbackDuration);
+      let streamUrl = "";
+      let durationSeconds = 0;
+      let expiresInSeconds: number | undefined;
+      try {
+        const details = await this.fetchStreamDetails(videoId, fallbackDuration);
+        streamUrl = details.streamUrl;
+        durationSeconds = details.durationSeconds;
+        expiresInSeconds = details.expiresInSeconds;
+      } catch (error_) {
+        console.error(`Failed to resolve stream for video: ${videoId}`, error_);
+        const offline = await this.loadOfflinePlayback(videoId, fallbackQuery);
+        return offline ?? new PlaybackDetailsRequestedResponse();
+      }
 
       if (!streamUrl) {
         console.error(`No playback stream available for video: ${videoId}`);
-        return new PlaybackDetailsRequestedResponse();
+        const offline = await this.loadOfflinePlayback(videoId, fallbackQuery);
+        return offline ?? new PlaybackDetailsRequestedResponse();
       }
       console.info(
         `[youtube_js][playback] Resolved ${videoId} via ${streamUrl.startsWith("sabr://") ? "SABR" : "direct/HLS"}`,
@@ -1888,6 +1996,7 @@ class YoutubeJsExtension {
       if (expiresInSeconds && expiresInSeconds > 60) {
         await api.setCache(cacheKey, resp, expiresInSeconds - 60);
       }
+      await this.saveOfflinePlayback(videoId, resp, fallbackQuery);
 
       return resp;
     });

@@ -18,6 +18,8 @@ from core.types.protos.extensions_pb2 import (
     ExtensionProviderScope,
     GetCacheRequest,
     GetCacheResponse,
+    GetNetworkStatusRequest,
+    GetNetworkStatusResponse,
     GetSecureRequest,
     GetSecureResponse,
     HttpRequest,
@@ -28,6 +30,7 @@ from core.types.protos.extensions_pb2 import (
     OauthCallbackRequest,
     PerformAccountLoginRequest,
     PlaybackDetailsRequestedRequest,
+    PlaybackDetailsRequestedResponse,
     PreferenceData,
     RegisterOauthRequest,
     RegisterOauthResponse,
@@ -44,6 +47,8 @@ from core.types.protos.extensions_pb2 import (
     SetAccountResponse,
     SetCacheRequest,
     SetCacheResponse,
+    SetSecureRequest,
+    SetSecureResponse,
     WebviewKeySelector,
     WebviewStorageKind,
 )
@@ -763,6 +768,23 @@ def _assert_live_stream_playable_and_seekable(
 
 
 def test_playback_details(authed_entry: Moounit):
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="playback_offline:269573364",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_secure=SetSecureRequest(data=PreferenceData(key="drm_key:269573364"))
+        ),
+        MainCommandResponse(set_secure=SetSecureResponse(success=True)),
+        times=1,
+    )
     ret = authed_entry.send_command(
         ExtensionCommand(
             playback_details_requested=PlaybackDetailsRequestedRequest(
@@ -882,6 +904,11 @@ def test_playback_details_errors_when_webplayback_fails(entry: Moounit):
 
 
 def test_playback_details_errors_when_song_unavailable(authed_entry: Moounit):
+    authed_entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playback_offline:999999999999")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
     with pytest.raises(Exception) as exc_info:
         authed_entry.send_command(
             ExtensionCommand(
@@ -1108,6 +1135,33 @@ def test_catalog_playlist_songs_pagination(authed_entry: Moounit):
 def test_playback_details_fallback_resolves_other_extension_song(
     authed_entry: Moounit,
 ):
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="playback_offline:273048789",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="fallback_match:billie jean michael jackson",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_secure=SetSecureRequest(data=PreferenceData(key="drm_key:273048789"))
+        ),
+        MainCommandResponse(set_secure=SetSecureResponse(success=True)),
+        times=1,
+    )
     foreign_song = Song(
         song=InnerSong(
             id="app.moosync.spotify:spotify:track:5ChkMS8OtdzJeqyybCc9R5",
@@ -1439,3 +1493,58 @@ def test_search_apple_music_urls_resolved_and_cached(moounit: Moounit):
             )
         )
         assert check(ret.requested_search_result), f"Failed for {query}: {ret}"
+
+
+def test_playback_details_offline_hydrates_drm_key_from_secure(moounit: Moounit):
+    _setup_self_contained_apple_music_entry(moounit)
+    cached_json = json.dumps(
+        {
+            "url": "https://example.com/apple_track.m3u8",
+            "cache_key": "apple_music:123456789",
+            "duration": {"seconds": 210, "nanos": 0},
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(get_network_status=GetNetworkStatusRequest()),
+        MainCommandResponse(
+            get_network_status=GetNetworkStatusResponse(is_online=False)
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playback_offline:123456789")),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="drm_key:123456789"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="drm_key:123456789",
+                    value=Value(string_value="deadbeef01234567"),
+                )
+            )
+        ),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.apple.music:applemusic:123456789",
+                        extension="app.moosync.apple.music",
+                    )
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "https://example.com/apple_track.m3u8"
+    assert resp.cache_key == "apple_music:123456789"
+    assert resp.decryption_key == "deadbeef01234567"
+    assert resp.duration.seconds == 210

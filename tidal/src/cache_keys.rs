@@ -72,3 +72,15 @@ pub fn cover_artist(name: &str) -> String {
 pub fn oauth_client_credentials() -> String {
     "tidal:oauth_client_credentials".to_string()
 }
+
+pub fn playback_offline(track_id: u64) -> String {
+    format!("tidal:playback_offline:{track_id}")
+}
+
+pub fn fallback_playback(title: &str, artist: &str) -> String {
+    format!(
+        "tidal:playback_offline_fallback:{}:{}",
+        title.trim().to_lowercase(),
+        artist.trim().to_lowercase()
+    )
+}

@@ -407,6 +407,35 @@ def test_search(entry: Moounit):
 
 
 def test_playback_details(entry: Moounit):
+    entry.expect_command(
+        pb.MainCommand(get_cache=pb.GetCacheRequest(key="playback:498655485")),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(set_cache=pb.SetCacheRequest(key="playback:498655485")),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="playback_offline:498655485",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_secure=pb.SetSecureRequest(
+                data=pb.PreferenceData(key="drm_key:498655485")
+            )
+        ),
+        pb.MainCommandResponse(set_secure=pb.SetSecureResponse(success=True)),
+        times=1,
+    )
     ret = entry.send_command(
         pb.ExtensionCommand(
             playback_details_requested=pb.PlaybackDetailsRequestedRequest(
@@ -430,6 +459,16 @@ def test_playback_details(entry: Moounit):
 
 
 def test_playback_details_snip_rejected(entry: Moounit):
+    entry.expect_command(
+        pb.MainCommand(get_cache=pb.GetCacheRequest(key="playback:254112221")),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(get_cache=pb.GetCacheRequest(key="playback_offline:254112221")),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
     with pytest.raises(Exception) as exc_info:
         entry.send_command(
             pb.ExtensionCommand(
@@ -770,3 +809,55 @@ def test_search_soundcloud_url_resolve(entry: Moounit):
             )
         )
         assert check(ret.requested_search_result), f"Failed for {sc_url}: {ret}"
+
+
+def test_playback_details_offline_hydrates_drm_key_from_secure(entry: Moounit):
+    cached_json = json.dumps(
+        {
+            "url": "https://example.com/sc_track.m3u8",
+            "cache_key": "soundcloud:987654",
+        }
+    ).encode("utf-8")
+    entry.expect_command(
+        pb.MainCommand(get_network_status=pb.GetNetworkStatusRequest()),
+        pb.MainCommandResponse(
+            get_network_status=pb.GetNetworkStatusResponse(is_online=False)
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(get_cache=pb.GetCacheRequest(key="playback_offline:987654")),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_secure=pb.GetSecureRequest(data=pb.PreferenceData(key="drm_key:987654"))
+        ),
+        pb.MainCommandResponse(
+            get_secure=pb.GetSecureResponse(
+                data=pb.PreferenceData(
+                    key="drm_key:987654",
+                    value=Value(string_value="cafebabe00112233"),
+                )
+            )
+        ),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            playback_details_requested=pb.PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.soundcloud:987654",
+                        extension="app.moosync.soundcloud",
+                    )
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "https://example.com/sc_track.m3u8"
+    assert resp.cache_key == "soundcloud:987654"
+    assert resp.decryption_key == "cafebabe00112233"

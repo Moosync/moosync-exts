@@ -18,6 +18,8 @@ from core.types.protos.extensions_pb2 import (
     ExtensionProviderScope,
     GetCacheRequest,
     GetCacheResponse,
+    GetNetworkStatusRequest,
+    GetNetworkStatusResponse,
     GetProviderScopesRequest,
     GetSecureRequest,
     GetSecureResponse,
@@ -444,6 +446,16 @@ def test_playback_details(entry: Moounit):
         request=SetCacheRequest(),
         ignore_fields=["data"],
     )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="playback_offline:dQw4w9WgXcQ",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
     ret = entry.send_command(
         ExtensionCommand(
             playback_details_requested=PlaybackDetailsRequestedRequest(
@@ -756,6 +768,11 @@ def test_requested_playlists_unauthenticated(entry: Moounit):
 def test_playback_details_broken_network(entry: Moounit):
     entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
     entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playback_offline:brokenVid01")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
         MainCommand(batch_http_request=BatchHttpRequest()),
         MainCommandResponse(
             batch_http_request=BatchHttpResponse(
@@ -804,6 +821,24 @@ def test_playback_details_client_fallback_on_failure(entry: Moounit):
                         response=HttpResponse(
                             status_code=200,
                             body=json.dumps(
+                                {"responseContext": {"visitorData": "fresh-visitor"}}
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
                                 {
                                     "playabilityStatus": {"status": "OK"},
                                     "videoDetails": {"lengthSeconds": "195"},
@@ -828,6 +863,16 @@ def test_playback_details_client_fallback_on_failure(entry: Moounit):
     entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
     entry.expect_command(
         MainCommand(set_cache=SetCacheRequest(key="playback:fallbackV01")),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="playback_offline:fallbackV01",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
@@ -1263,6 +1308,13 @@ def test_artist_songs_broken_network(moounit: Moounit):
     _setup_unauthenticated(moounit)
     moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
     moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="artist_songs:UC38IQsAvIsxxjztdMZQtwHA")
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
         MainCommand(batch_http_request=BatchHttpRequest()),
         MainCommandResponse(
             batch_http_request=BatchHttpResponse(
@@ -1287,6 +1339,11 @@ def test_artist_songs_broken_network(moounit: Moounit):
 def test_album_songs_broken_network(moounit: Moounit):
     _setup_unauthenticated(moounit)
     moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="album_songs:MPREb_4684684684684")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
     moounit.expect_command(
         MainCommand(batch_http_request=BatchHttpRequest()),
         MainCommandResponse(
@@ -1499,6 +1556,16 @@ def test_playback_details_web_po_token(moounit: Moounit):
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
     )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="playback_offline:webPoVid001",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
 
     moounit.call_entry()
     ret = moounit.send_command(
@@ -1533,6 +1600,16 @@ def test_playback_details_custer(entry: Moounit):
     entry.replay_ignore(
         request=SetCacheRequest(),
         ignore_fields=["data"],
+    )
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="playback_offline:3pdVtlBYtrc",
+                ttl_seconds=(1 << 64) - 1,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
     )
     ret = entry.send_command(
         ExtensionCommand(
@@ -2163,3 +2240,44 @@ def test_album_songs_pagination(moounit: Moounit):
     assert len(page2.songs) == 1
     assert page2.songs[0].song.id == "app.moosync.youtube.js:youtube:albVid2bbbb"
     assert page2.next_page_token == ""
+
+
+def test_playback_details_offline_returns_cached_without_http(moounit: Moounit):
+    _setup_unauthenticated(moounit)
+    moounit.call_entry()
+    cached = PlaybackDetailsRequestedResponse(
+        url="https://example.com/cached_yt.webm",
+        cache_key="youtube:offVid1aaaa",
+        duration=Duration(seconds=195),
+    )
+    moounit.expect_command(
+        MainCommand(get_network_status=GetNetworkStatusRequest()),
+        MainCommandResponse(
+            get_network_status=GetNetworkStatusResponse(is_online=False)
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="playback_offline:offVid1aaaa")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.youtube.js:youtube:offVid1aaaa",
+                        extension="app.moosync.youtube.js",
+                    )
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "https://example.com/cached_yt.webm"
+    assert resp.cache_key == "youtube:offVid1aaaa"
+    assert resp.duration.seconds == 195

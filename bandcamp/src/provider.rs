@@ -7,7 +7,8 @@ use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
     api::{Provider, duration_to_proto, system_time},
-    cache::{get_cache, set_cache_with_ttl},
+    cache::{INFINITE_CACHE_TTL, get_cache, set_cache_with_ttl},
+    error,
     extensions_proto::timestamp_proto::google::protobuf::Timestamp,
     info,
     types::{
@@ -55,6 +56,26 @@ use crate::url_parser::{BandcampQuery, classify_query};
 const DEFAULT_DISCOVER_TAGS: &[&str] = &["electronic", "ambient", "indie-rock"];
 const DEFAULT_STREAM_EXPIRY_SECS: i64 = 3600;
 const MAX_ARTIST_DISCOGRAPHY_RELEASES: usize = 8;
+
+fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
+    let offline = PlaybackDetailsRequestedResponse {
+        url: resp.url.clone(),
+        duration: resp.duration.clone(),
+        decryption_key: None,
+        expires_at: None,
+        cache_key: resp.cache_key.clone(),
+    };
+    if let Err(err) = set_cache_with_ttl(key, &offline, Some(INFINITE_CACHE_TTL)) {
+        error!("Failed to save offline playback cache for {key}: {err:?}");
+    }
+}
+
+fn load_offline_playback(key: &str) -> Option<PlaybackDetailsRequestedResponse> {
+    get_cache::<PlaybackDetailsRequestedResponse>(key)
+        .ok()
+        .flatten()
+        .filter(|r| !r.url.is_empty())
+}
 
 impl BandcampExtension {
     fn current_unix_secs() -> i64 {
@@ -602,6 +623,35 @@ impl Provider for BandcampExtension {
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
         let song = req.song.ok_or("Missing song")?;
+        let own_track_id = song
+            .song
+            .as_ref()
+            .and_then(|s| s.id.as_deref())
+            .and_then(parse_track_id)
+            .map(|track_ref| track_ref.track_id.to_string());
+        let title = song
+            .song
+            .as_ref()
+            .and_then(|s| s.title.as_deref())
+            .unwrap_or("");
+        let artist = song
+            .artists
+            .first()
+            .and_then(|a| a.artist_name.as_deref())
+            .unwrap_or("");
+        let fallback_key = cache_keys::fallback_playback(title, artist);
+        let online = Self::is_online();
+        let offline_lookup_key = own_track_id
+            .as_deref()
+            .map(cache_keys::playback_offline)
+            .unwrap_or_else(|| fallback_key.clone());
+
+        if !online {
+            return load_offline_playback(&offline_lookup_key)
+                .ok_or_else(|| "Offline and no cached Bandcamp playback details found".into());
+        }
+
+        let is_own = own_track_id.is_some();
         let track_ref = match self.resolve_track_ref_for_song(&song) {
             Ok(r) => r,
             Err(_) if fallback_playback_enabled() => self
@@ -609,11 +659,22 @@ impl Provider for BandcampExtension {
                 .ok_or("No matching Bandcamp track found")?,
             Err(err) => return Err(err),
         };
-        let album = self.fetch_tralbum(
+        let track_offline_key = cache_keys::playback_offline(&track_ref.track_id.to_string());
+        let album = match self.fetch_tralbum(
             track_ref.band_id,
             track_ref.tralbum_type,
             track_ref.tralbum_id,
-        )?;
+        ) {
+            Ok(album) => album,
+            Err(err) => {
+                if let Some(cached) = load_offline_playback(&track_offline_key)
+                    .or_else(|| (!is_own).then(|| load_offline_playback(&fallback_key)).flatten())
+                {
+                    return Ok(cached);
+                }
+                return Err(err);
+            }
+        };
         let track = album
             .tracks
             .iter()
@@ -628,13 +689,18 @@ impl Provider for BandcampExtension {
             .ok_or("No playable stream URL available for this Bandcamp track")?;
         let duration_secs = track.duration.unwrap_or(0.0).max(0.0) as f64;
         let expires_at = Self::parse_stream_expiry(&stream_url);
-        Ok(PlaybackDetailsRequestedResponse {
+        let resp = PlaybackDetailsRequestedResponse {
             url: stream_url,
             duration: Some(duration_to_proto(Duration::from_secs_f64(duration_secs))),
             decryption_key: None,
             expires_at,
             cache_key: Some(format!("bandcamp:{}", track.id)),
-        })
+        };
+        save_offline_playback(&cache_keys::playback_offline(&track.id.to_string()), &resp);
+        if !is_own {
+            save_offline_playback(&fallback_key, &resp);
+        }
+        Ok(resp)
     }
 
     fn requested_cover_art(

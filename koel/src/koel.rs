@@ -1,8 +1,9 @@
 use moosync_edk::{
-    api, info,
+    api, error, info,
     types::{
-        Album, Artist, ExtensionAccountDetail, Genre, InnerSong, PlaybackUrl, Playlist,
-        RequestedPlaylistSongsResponse, SearchResult, SetAccountRequest, Song,
+        Album, Artist, ExtensionAccountDetail, Genre, GetNetworkStatusRequest, InnerSong,
+        PlaybackUrl, Playlist, RequestedPlaylistSongsResponse, SearchResult, SetAccountRequest,
+        Song,
     },
 };
 use serde_json::{Value, json};
@@ -18,6 +19,16 @@ use crate::utils::{
 };
 
 const MAX_PAGED_SONG_LISTS: usize = 4;
+
+pub(crate) fn is_online() -> bool {
+    match api::get_network_status(GetNetworkStatusRequest {}) {
+        Ok(resp) => resp.is_online,
+        Err(err) => {
+            error!("Failed to query network status: {:?}", err);
+            true
+        }
+    }
+}
 
 pub struct KoelClient {
     pub token: Option<String>,
@@ -131,8 +142,10 @@ impl KoelClient {
             koel_url,
             paged_song_lists: Vec::new(),
         };
-        if let Err(e) = s.login_and_get_token() {
-            info!("Error getting token {}", e);
+        if is_online() {
+            if let Err(e) = s.login_and_get_token() {
+                info!("Error getting token {}", e);
+            }
         }
         s
     }
@@ -466,6 +479,9 @@ impl KoelClient {
     }
 
     pub fn sync_account(&self) -> Result<(), KoelError> {
+        if self.token.is_none() && !is_online() {
+            return Ok(());
+        }
         let _ = api::set_account(SetAccountRequest {
             account: Some(ExtensionAccountDetail {
                 id: "koel".into(),

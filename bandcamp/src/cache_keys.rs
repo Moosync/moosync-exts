@@ -67,3 +67,15 @@ pub fn cover_album(name: &str, artist: &str) -> String {
 pub fn cover_artist(name: &str) -> String {
     format!("bc:cover:artist:{}", name.trim().to_lowercase())
 }
+
+pub fn playback_offline(track_id: &str) -> String {
+    format!("bc:playback_offline:{track_id}")
+}
+
+pub fn fallback_playback(title: &str, artist: &str) -> String {
+    format!(
+        "bc:playback_offline_fallback:{}:{}",
+        title.trim().to_lowercase(),
+        artist.trim().to_lowercase()
+    )
+}

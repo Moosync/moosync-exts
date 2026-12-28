@@ -1,5 +1,7 @@
 export const SEARCH_PREFIX = "search:";
 export const PLAYBACK_PREFIX = "playback:";
+export const PLAYBACK_OFFLINE_PREFIX = "playback_offline:";
+export const FALLBACK_MATCH_PREFIX = "fallback_match:";
 export const PLAYLIST_SONGS_PREFIX = "playlist_songs:";
 export const ARTIST_SONGS_PREFIX = "artist_songs:";
 export const ALBUM_SONGS_PREFIX = "album_songs:";
@@ -12,6 +14,14 @@ export function searchCacheKey(query: string): string {
 
 export function playbackCacheKey(videoId: string): string {
   return `${PLAYBACK_PREFIX}${videoId}`;
+}
+
+export function playbackOfflineCacheKey(videoId: string): string {
+  return `${PLAYBACK_OFFLINE_PREFIX}${videoId}`;
+}
+
+export function fallbackMatchCacheKey(query: string): string {
+  return `${FALLBACK_MATCH_PREFIX}${query.trim().toLowerCase()}`;
 }
 
 function paginatedKey(prefix: string, id: string, pageToken?: string): string {

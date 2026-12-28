@@ -5,6 +5,9 @@ pub const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 pub const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 pub const RECOMMENDATIONS_KEY: &str = "recommendations";
+pub const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
+pub const FALLBACK_MATCH_PREFIX: &str = "fallback_match:";
+pub const DRM_KEY_PREFIX: &str = "drm_key:";
 
 pub fn search(query: &str) -> String {
     format!("{SEARCH_PREFIX}{}", query.trim().to_lowercase())
@@ -38,4 +41,16 @@ pub fn artist_songs(id: &str, page_token: Option<&str>) -> String {
 
 pub fn recommendations() -> String {
     RECOMMENDATIONS_KEY.to_string()
+}
+
+pub fn playback_offline(catalog_id: &str) -> String {
+    format!("{PLAYBACK_OFFLINE_PREFIX}{catalog_id}")
+}
+
+pub fn fallback_match(query: &str) -> String {
+    format!("{FALLBACK_MATCH_PREFIX}{}", query.trim().to_lowercase())
+}
+
+pub fn drm_key_secure(catalog_id: &str) -> String {
+    format!("{DRM_KEY_PREFIX}{catalog_id}")
 }

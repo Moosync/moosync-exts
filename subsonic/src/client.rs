@@ -144,6 +144,43 @@ impl SubsonicSession {
         self.status = ConnectionStatus::Unconfigured(UNCONFIGURED_MSG.into());
     }
 
+    /// Returns whether valid server credentials are loaded (even when offline).
+    pub fn has_config(&self) -> bool {
+        self.config.is_some()
+    }
+
+    /// Loads saved preferences and builds the local client without pinging the server.
+    pub fn load_offline(&mut self) -> Result<(), ConnectError> {
+        let cfg = match load_config() {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => {
+                self.disconnect();
+                return Err(ConnectError::Unconfigured);
+            }
+            Err(err) => {
+                let msg = format!("Failed to load Subsonic settings: {err}");
+                self.status = ConnectionStatus::Error(msg.clone());
+                return Err(ConnectError::Failed(msg));
+            }
+        };
+
+        let (auth, configured_username) = build_client_auth(&cfg.auth);
+        let client = Client::new(&cfg.server_url, auth)
+            .map_err(|err| {
+                let msg = format!("Invalid server URL: {err}");
+                self.status = ConnectionStatus::Error(msg.clone());
+                ConnectError::Failed(msg)
+            })?
+            .with_client_name(CLIENT_NAME);
+
+        self.username = configured_username;
+        self.config = Some(cfg);
+        self.client = Some(client);
+        self.connected = false;
+        self.status = ConnectionStatus::Error("Offline".into());
+        Ok(())
+    }
+
     /// Loads preferences, pings the server, and detects OpenSubsonic capabilities.
     ///
     /// # Examples
@@ -226,7 +263,10 @@ impl SubsonicSession {
 
     /// Builds an authenticated streaming URL for `song_id` using current transcode settings.
     pub fn stream_url(&self, song_id: &str) -> Result<String, String> {
-        let client = self.require_client()?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| "Not connected to a Subsonic server".to_owned())?;
         let opts = self.stream_options();
         client
             .stream_url(song_id, &opts)

@@ -5,8 +5,9 @@ use std::time::Duration;
 use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::{Provider, duration_to_proto, get_cache, set_cache, set_cache_with_ttl, system_time},
-    types::{
-        Album, Artist, CustomRequest, CustomRequestResponse, GetRemoteUrlRequest,
+    cache::INFINITE_CACHE_TTL,
+    error,
+    types::{Album, Artist, CustomRequest, CustomRequestResponse, GetRemoteUrlRequest,
         GetRemoteUrlResponse, Lyrics, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, Playlist, RequestedAlbumSongsRequest,
         RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
@@ -24,7 +25,7 @@ use opensubsonic::{
     data::{AlbumId3, Child},
 };
 
-use crate::SubsonicExtension;
+use crate::{SubsonicExtension, is_online};
 use crate::cache_keys::{
     self, ALBUM_CACHE_TTL_SECS, ARTIST_CACHE_TTL_SECS, PLAYLIST_CACHE_TTL_SECS,
     RECS_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS, SONG_CACHE_TTL_SECS,
@@ -643,25 +644,79 @@ impl Provider for SubsonicExtension {
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
         let song = req.song.ok_or("No song provided")?;
+        let online = is_online();
         let session = self.session.lock().unwrap();
-        if !session.is_connected() {
-            return Err("Not connected to a Subsonic server".into());
-        }
+        let namespace = session.cache_namespace();
 
         if is_subsonic_song(&song) {
             let raw_id = song_raw_id(&song).ok_or("Subsonic song is missing ID")?;
-            let url = session.stream_url(&raw_id).map_err(MoosyncError::String)?;
-            let cache_key = session.stream_cache_key(&raw_id);
-            let duration = song.song.and_then(|inner| inner.duration);
-            return Ok(PlaybackDetailsRequestedResponse {
-                url,
-                duration,
-                cache_key: Some(cache_key),
-                ..Default::default()
-            });
+            let offline_key = cache_keys::playback_offline(&namespace, &raw_id);
+            match session.stream_url(&raw_id) {
+                Ok(url) => {
+                    let cache_key = session.stream_cache_key(&raw_id);
+                    let duration = song.song.and_then(|inner| inner.duration);
+                    let resp = PlaybackDetailsRequestedResponse {
+                        url,
+                        duration,
+                        cache_key: Some(cache_key),
+                        ..Default::default()
+                    };
+                    if let Err(err) =
+                        set_cache_with_ttl(&offline_key, &resp, Some(INFINITE_CACHE_TTL))
+                    {
+                        error!(
+                            "Failed to save offline playback cache for {}: {:?}",
+                            raw_id, err
+                        );
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if let Ok(Some(cached)) =
+                        get_cache::<PlaybackDetailsRequestedResponse>(&offline_key)
+                        && !cached.url.is_empty()
+                    {
+                        return Ok(cached);
+                    }
+                    return Err(MoosyncError::String(err));
+                }
+            }
         }
 
-        let matched = find_exact_song(&session, &song).ok_or("No exact Subsonic match found")?;
+        let title = song
+            .song
+            .as_ref()
+            .and_then(|inner| inner.title.as_deref())
+            .unwrap_or("");
+        let artist = song
+            .artists
+            .first()
+            .and_then(|a| a.artist_name.as_deref())
+            .unwrap_or("");
+        let fallback_key = cache_keys::fallback_playback(&namespace, title, artist);
+        if !online {
+            return get_cache::<PlaybackDetailsRequestedResponse>(&fallback_key)
+                .ok()
+                .flatten()
+                .filter(|r| !r.url.is_empty())
+                .ok_or_else(|| {
+                    "Offline and no cached Subsonic playback details found".into()
+                });
+        }
+
+        if !session.is_connected() {
+            if let Ok(Some(cached)) =
+                get_cache::<PlaybackDetailsRequestedResponse>(&fallback_key)
+                && !cached.url.is_empty()
+            {
+                return Ok(cached);
+            }
+            return Err("Not connected to a Subsonic server".into());
+        }
+
+        let Some(matched) = find_exact_song(&session, &song) else {
+            return Err("No exact Subsonic match found".into());
+        };
         let url = session
             .stream_url(&matched.id)
             .map_err(MoosyncError::String)?;
@@ -672,12 +727,26 @@ impl Provider for SubsonicExtension {
             .map(|secs| duration_to_proto(Duration::from_secs(secs as u64)))
             .or_else(|| song.song.and_then(|inner| inner.duration));
 
-        Ok(PlaybackDetailsRequestedResponse {
+        let resp = PlaybackDetailsRequestedResponse {
             url,
             duration,
             cache_key: Some(cache_key),
             ..Default::default()
-        })
+        };
+        let own_offline_key = cache_keys::playback_offline(&namespace, &matched.id);
+        if let Err(err) = set_cache_with_ttl(&own_offline_key, &resp, Some(INFINITE_CACHE_TTL)) {
+            error!(
+                "Failed to save offline playback cache for {}: {:?}",
+                matched.id, err
+            );
+        }
+        if let Err(err) = set_cache_with_ttl(&fallback_key, &resp, Some(INFINITE_CACHE_TTL)) {
+            error!(
+                "Failed to save fallback offline playback cache for {}: {:?}",
+                fallback_key, err
+            );
+        }
+        Ok(resp)
     }
 
     /// Resolves `extension://app.moosync.subsonic/...` stream and cover requests to redirect URLs.
