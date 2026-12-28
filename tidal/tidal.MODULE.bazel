@@ -1,0 +1,17 @@
+tidal_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+tidal_crate.annotation(
+    crate = "reqwest",
+    patch_args = ["-p1"],
+    patches = [
+        "//patches:reqwest_extism_0.13_lib.patch",
+        "//patches:reqwest_extism_0.13_multipart.patch",
+    ],
+    repositories = ["tidal_crates"],
+)
+tidal_crate.from_cargo(
+    name = "tidal_crates",
+    cargo_lockfile = "//tidal:Cargo.lock",
+    lockfile = "//tidal:Cargo.Bazel.lock",
+    manifests = ["//tidal:Cargo.toml"],
+)
+use_repo(tidal_crate, "tidal_crates")

@@ -1,10 +1,12 @@
 # Project-specific dependencies split into individual packages
+include("//bandcamp:bandcamp.MODULE.bazel")
 include("//discord:discord.MODULE.bazel")
 include("//koel:koel.MODULE.bazel")
 include("//lastfm:lastfm.MODULE.bazel")
 include("//radio:radio.MODULE.bazel")
 include("//spotify:spotify.MODULE.bazel")
 include("//soundcloud:soundcloud.MODULE.bazel")
+include("//tidal:tidal.MODULE.bazel")
 include("//youtube_js:youtube_js.MODULE.bazel")
 include("//apple_music:apple_music.MODULE.bazel")
 include("//lyrics:lyrics.MODULE.bazel")

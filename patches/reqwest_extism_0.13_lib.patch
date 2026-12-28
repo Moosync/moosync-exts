@@ -1,0 +1,9 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -412,5 +412,5 @@
+     pub use self::wasi::{Body, Client, ClientBuilder, Request, RequestBuilder, Response, Proxy};
+ 
+     #[cfg(feature = "multipart")]
+-    pub use self::wasm::multipart;
++    pub use self::wasi::multipart;
+ }

@@ -1,0 +1,69 @@
+//! Cache key builders and TTL constants for TIDAL.
+
+pub const SEARCH_CACHE_TTL_SECS: u64 = 7200;
+pub const LIST_CACHE_TTL_SECS: u64 = 3600;
+pub const ARTIST_CACHE_TTL_SECS: u64 = 86400;
+pub const RECOMMENDATIONS_CACHE_TTL_SECS: u64 = 3600;
+pub const LYRICS_CACHE_TTL_SECS: u64 = 86400;
+pub const COVER_ART_CACHE_TTL_SECS: u64 = 86400;
+
+pub fn search(query: &str) -> String {
+    format!("tidal:search:{}", query.trim().to_lowercase())
+}
+
+pub fn song(id: u64) -> String {
+    format!("tidal:song:{id}")
+}
+
+pub fn album_songs(id: u64, page_token: Option<&str>) -> String {
+    match page_token {
+        Some(token) if !token.is_empty() => format!("tidal:album_songs:{id}:{token}"),
+        _ => format!("tidal:album_songs:{id}"),
+    }
+}
+
+pub fn artist_songs(id: u64, page_token: Option<&str>) -> String {
+    match page_token {
+        Some(token) if !token.is_empty() => format!("tidal:artist_songs:{id}:{token}"),
+        _ => format!("tidal:artist_songs:{id}"),
+    }
+}
+
+pub fn playlists(user_id: u64) -> String {
+    format!("tidal:playlists:{user_id}")
+}
+
+pub fn playlist_songs(id: &str, page_token: Option<&str>) -> String {
+    match page_token {
+        Some(token) if !token.is_empty() => format!("tidal:playlist_songs:{id}:{token}"),
+        _ => format!("tidal:playlist_songs:{id}"),
+    }
+}
+
+pub fn recommendations() -> String {
+    "tidal:recommendations".to_string()
+}
+
+pub fn lyrics(track_id: u64) -> String {
+    format!("tidal:lyrics:{track_id}")
+}
+
+pub fn cover_song(title: &str, artist: &str) -> String {
+    format!(
+        "tidal:cover:song:{}:{}",
+        title.trim().to_lowercase(),
+        artist.trim().to_lowercase()
+    )
+}
+
+pub fn cover_album(name: &str, artist: &str) -> String {
+    format!(
+        "tidal:cover:album:{}:{}",
+        name.trim().to_lowercase(),
+        artist.trim().to_lowercase()
+    )
+}
+
+pub fn cover_artist(name: &str) -> String {
+    format!("tidal:cover:artist:{}", name.trim().to_lowercase())
+}

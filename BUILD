@@ -8,6 +8,7 @@ exports_files(glob(["*.asc"], allow_empty = True))
 filegroup(
     name = "all",
     srcs = [
+        "//bandcamp",
         "//cover_art",
         "//discord",
         "//jellyfin",
@@ -18,6 +19,7 @@ filegroup(
         "//soundcloud",
         "//spotify",
         "//subsonic",
+        "//tidal",
         "//youtube_js",
     ],
 )
@@ -31,6 +33,7 @@ registry_manifest(
 dev_registry(
     name = "dev_registry",
     extensions = [
+        "//bandcamp",
         "//cover_art",
         "//discord",
         "//jellyfin",
@@ -41,6 +44,7 @@ dev_registry(
         "//soundcloud",
         "//spotify",
         "//subsonic",
+        "//tidal",
         "//youtube_js",
     ],
 )

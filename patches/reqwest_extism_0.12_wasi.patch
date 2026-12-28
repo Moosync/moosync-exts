@@ -1,0 +1,26 @@
+--- a/src/wasi/client.rs
++++ b/src/wasi/client.rs
+@@ -252,6 +252,11 @@
+         self
+     }
+ 
++    /// no-op (TLS is handled by the host)
++    pub fn use_rustls_tls(self) -> ClientBuilder {
++        self
++    }
++
+     /// Enable a persistent cookie store for the client.
+     ///
+     /// Cookies received in responses will be preserved and included in
+@@ -311,9 +316,8 @@
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         let mut build = f.debug_struct("Config");
+ 
+-        if cfg!(feature = "cookies") {
+-            build.field("cookie_store", &self.cookie_store.is_some());
+-        }
++        #[cfg(feature = "cookies")]
++        build.field("cookie_store", &self.cookie_store.is_some());
+ 
+         build.field("headers", &self.headers).finish()
+     }

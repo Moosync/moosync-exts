@@ -1,0 +1,14 @@
+bandcamp_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+bandcamp_crate.annotation(
+    crate = "reqwest",
+    patch_args = ["-p1"],
+    patches = ["//patches:reqwest_extism_0.12_wasi.patch"],
+    repositories = ["bandcamp_crates"],
+)
+bandcamp_crate.from_cargo(
+    name = "bandcamp_crates",
+    cargo_lockfile = "//bandcamp:Cargo.lock",
+    lockfile = "//bandcamp:Cargo.Bazel.lock",
+    manifests = ["//bandcamp:Cargo.toml"],
+)
+use_repo(bandcamp_crate, "bandcamp_crates")
