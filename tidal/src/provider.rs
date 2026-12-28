@@ -77,10 +77,9 @@ impl TidalExtension {
     fn active_token_and_country(&self) -> Option<(String, String)> {
         let session = self.session.lock().unwrap().clone()?;
         let cc = session
-            .authz
             .country_code
             .unwrap_or_else(|| "US".to_string());
-        Some((session.authz.access_token, cc))
+        Some((session.access_token, cc))
     }
 
     fn find_matching_track_id(&self, song: &Song) -> Option<u64> {
@@ -300,7 +299,7 @@ impl Provider for TidalExtension {
         let Some(session) = self.session.lock().unwrap().clone() else {
             return Err("Not logged in to TIDAL".into());
         };
-        let Some(user_id) = session.authz.user_id else {
+        let Some(user_id) = session.user_id else {
             return Err("TIDAL session missing user id".into());
         };
         let cache_key = cache_keys::playlists(user_id);
@@ -333,12 +332,11 @@ impl Provider for TidalExtension {
         }
 
         let country = session
-            .authz
             .country_code
             .unwrap_or_else(|| "US".to_string());
         if let Ok(fav_playlists) = fetch_favorite_playlists(
             &self.http_client,
-            &session.authz.access_token,
+            &session.access_token,
             &country,
             user_id,
             50,

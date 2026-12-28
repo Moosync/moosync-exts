@@ -1,5 +1,5 @@
 {
-  "checksum": "9ef30dac44446e00afd6df438037a2a30a48cbfa6d4e8d88c0f91e86ca465791",
+  "checksum": "97b1dd423902b52cdb96fe0123933576e72b6dfef2aa1ef0160f01c23c54d738",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -5405,15 +5405,8 @@
       "repository": {
         "Git": {
           "commitish": {
-            "Rev": "fc4a426c3469e3c1f9b084bca967e587bbc849c6"
+            "Rev": "a3d813e03c01fffcb61a08aa80bcd60faac7baf7"
           },
-          "patch_args": [
-            "-p1"
-          ],
-          "patches": [
-            "@@//patches:reqwest_extism_0.13_lib.patch",
-            "@@//patches:reqwest_extism_0.13_multipart.patch"
-          ],
           "remote": "https://github.com/Ovenoboyo/reqwest_extism"
         }
       },

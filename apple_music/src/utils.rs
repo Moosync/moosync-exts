@@ -1,15 +1,10 @@
 use moosync_edk::{
-    MoosyncError, MoosyncResult,
+    MoosyncResult,
     api::duration_to_proto,
-    extensions_proto::struct_proto::google::protobuf::value::Kind,
-    extensions_proto::struct_proto::google::protobuf::{
-        ListValue, Struct as ProtoStruct, Value as ProtoValue,
-    },
-    types::{Album, Artist, InnerSong, Playlist, PreferenceData, Song, SongType},
+    types::{Album, Artist, InnerSong, Playlist, Song, SongType},
 };
 use m3u8_rs::{ByteRange, Map, parse_media_playlist_res};
 use ramdl::api::{search, songs};
-use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use std::time::Duration;
 use url::{Url, form_urlencoded};
@@ -17,60 +12,6 @@ use url::{Url, form_urlencoded};
 use crate::matching::{CatalogTrackCandidate, EXTENSION_PACKAGE_NAME};
 
 const TOKEN_PARAM_NAMES: &[&str] = &["media-user-token", "media_user_token", "token"];
-
-pub fn google_value_to_serde(v: ProtoValue) -> JsonValue {
-    match v.kind {
-        Some(Kind::NullValue(_)) => JsonValue::Null,
-        Some(Kind::NumberValue(n)) => JsonValue::Number(
-            serde_json::Number::from_f64(n).unwrap_or(serde_json::Number::from(0)),
-        ),
-        Some(Kind::StringValue(s)) => JsonValue::String(s),
-        Some(Kind::BoolValue(b)) => JsonValue::Bool(b),
-        Some(Kind::StructValue(s)) => google_struct_to_serde(s),
-        Some(Kind::ListValue(l)) => {
-            JsonValue::Array(l.values.into_iter().map(google_value_to_serde).collect())
-        }
-        None => JsonValue::Null,
-    }
-}
-
-pub fn google_struct_to_serde(s: ProtoStruct) -> JsonValue {
-    let mut map = serde_json::Map::new();
-    for (k, v) in s.fields {
-        map.insert(k, google_value_to_serde(v));
-    }
-    JsonValue::Object(map)
-}
-
-pub fn serde_to_google_value(v: JsonValue) -> ProtoValue {
-    let kind = match v {
-        JsonValue::Null => Some(Kind::NullValue(0)),
-        JsonValue::Bool(b) => Some(Kind::BoolValue(b)),
-        JsonValue::Number(n) => Some(Kind::NumberValue(n.as_f64().unwrap_or(0.0))),
-        JsonValue::String(s) => Some(Kind::StringValue(s)),
-        JsonValue::Array(a) => Some(Kind::ListValue(ListValue {
-            values: a.into_iter().map(serde_to_google_value).collect(),
-        })),
-        JsonValue::Object(o) => {
-            let fields = o
-                .into_iter()
-                .map(|(k, v)| (k, serde_to_google_value(v)))
-                .collect();
-            Some(Kind::StructValue(ProtoStruct { fields }))
-        }
-    };
-    ProtoValue { kind }
-}
-
-pub fn cast_prefdata<T: DeserializeOwned>(prefs: PreferenceData) -> MoosyncResult<Option<T>> {
-    let value = prefs
-        .value
-        .map(google_value_to_serde)
-        .unwrap_or(JsonValue::Null);
-    let res: Option<T> =
-        serde_json::from_value(value).map_err(|e| MoosyncError::String(e.to_string()))?;
-    Ok(res)
-}
 
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();

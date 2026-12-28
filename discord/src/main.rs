@@ -3,7 +3,7 @@ use std::{path::Path, sync::Mutex};
 use bytes::BytesMut;
 use moosync_edk::{
     api::{
-        self, get_preference, host_get_cache, host_set_cache, register_user_preference, Accounts,
+        self, get_cache, get_preference, register_user_preference, set_cache_with_ttl, Accounts,
         ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider, PreferenceEvents,
         Provider,
     },
@@ -12,10 +12,9 @@ use moosync_edk::{
     http, info,
     socket::SocketClient,
     types::{
-        GetCacheRequest, GetCurrentSongRequest, GetPlayerStateRequest, GetPreferenceRequest,
-        GetTimeRequest, PlayerState, PlayerStateChangedRequest, PreferenceData, PreferenceItem,
-        PreferenceType, RegisterUserPreferenceRequest, SeekedRequest, SetCacheRequest, Song,
-        SongChangedRequest, SongType, value::Kind as PreferenceValueKind,
+        GetCurrentSongRequest, GetPlayerStateRequest, GetTimeRequest, PlayerState,
+        PlayerStateChangedRequest, PreferenceItem, PreferenceType, RegisterUserPreferenceRequest,
+        SeekedRequest, Song, SongChangedRequest, SongType,
     },
     MoosyncError, MoosyncResult,
 };
@@ -292,21 +291,11 @@ fn read_local_thumbnail(song: &Song) -> Option<(String, Vec<u8>)> {
 }
 
 fn get_imgbb_api_key() -> String {
-    get_preference(GetPreferenceRequest {
-        data: Some(PreferenceData {
-            key: "imgbb_api_key".into(),
-            ..Default::default()
-        }),
-    })
-    .ok()
-    .and_then(|res| res.data)
-    .and_then(|data| data.value)
-    .and_then(|val| val.kind)
-    .and_then(|v| match v {
-        PreferenceValueKind::StringValue(s) => Some(s.trim().to_string()),
-        _ => None,
-    })
-    .unwrap_or_default()
+    get_preference::<String>("imgbb_api_key")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn upload_to_imgbb(api_key: &str, bytes: &[u8]) -> Option<String> {
@@ -367,15 +356,9 @@ fn upload_to_litterbox(filename: &str, bytes: &[u8]) -> Option<String> {
 fn upload_local_cover_art(song: &Song) -> Option<String> {
     let (filename, bytes) = read_local_thumbnail(song)?;
     let cache_key = format!("discord_upload:{filename}");
-    if let Ok(resp) = host_get_cache(GetCacheRequest {
-        key: cache_key.clone(),
-    }) {
-        if let Some(cached_bytes) = resp.data {
-            if let Ok(url) = String::from_utf8(cached_bytes) {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    return Some(url);
-                }
-            }
+    if let Ok(Some(url)) = get_cache::<String>(&cache_key) {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Some(url);
         }
     }
 
@@ -386,11 +369,7 @@ fn upload_local_cover_art(song: &Song) -> Option<String> {
         upload_to_litterbox(&filename, &bytes)
     }?;
 
-    let _ = host_set_cache(SetCacheRequest {
-        key: cache_key,
-        data: uploaded_url.as_bytes().to_vec(),
-        ttl_seconds: Some(82800),
-    });
+    let _ = set_cache_with_ttl(&cache_key, &uploaded_url, Some(82800));
 
     Some(uploaded_url)
 }
@@ -439,15 +418,9 @@ fn fetch_local_cover_art(song: &Song) -> Option<String> {
     };
 
     let cache_key = format!("discord_cover:{}", query.to_lowercase());
-    if let Ok(resp) = host_get_cache(GetCacheRequest {
-        key: cache_key.clone(),
-    }) {
-        if let Some(bytes) = resp.data {
-            if let Ok(url) = String::from_utf8(bytes) {
-                if !url.is_empty() {
-                    return Some(url);
-                }
-            }
+    if let Ok(Some(url)) = get_cache::<String>(&cache_key) {
+        if !url.is_empty() {
+            return Some(url);
         }
     }
 
@@ -471,11 +444,7 @@ fn fetch_local_cover_art(song: &Song) -> Option<String> {
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?
         .to_string();
 
-    let _ = host_set_cache(SetCacheRequest {
-        key: cache_key,
-        data: cover_url.as_bytes().to_vec(),
-        ttl_seconds: Some(86400),
-    });
+    let _ = set_cache_with_ttl(&cache_key, &cover_url, Some(86400));
 
     Some(cover_url)
 }

@@ -14,29 +14,54 @@ use tidalrs::TidalClient;
 
 use crate::TidalExtension;
 use crate::config::{
-    ACCOUNT_COLOR, ACCOUNT_ID, ACCOUNT_NAME, StoredSession, device_client_id,
-    device_client_secret, load_pending_device_code, save_pending_device_code, save_session,
+    ACCOUNT_COLOR, ACCOUNT_ID, ACCOUNT_NAME, StoredSession, load_or_fetch_credentials,
+    load_pending_device_code, save_pending_device_code, save_session,
 };
+use crate::credentials::OAuthClientCredentials;
 use crate::matching::PACKAGE_NAME;
 
-pub fn build_client() -> TidalClient {
-    let client_id = device_client_id();
-    let client_secret = device_client_secret();
-    TidalClient::new(client_id)
-        .with_client_secret(client_secret)
-        .with_authz_refresh_callback(|new_authz| {
-            save_session(Some(&StoredSession {
-                authz: new_authz.clone(),
-                username: None,
-            }));
+pub fn build_client(creds: &OAuthClientCredentials) -> TidalClient {
+    let client_id = creds.client_id.clone();
+    let client_secret = creds.client_secret.clone();
+    TidalClient::new(client_id.clone())
+        .with_client_secret(client_secret.clone())
+        .with_authz_refresh_callback(move |new_authz| {
+            save_session(Some(&StoredSession::from_authz(
+                &new_authz,
+                None,
+                Some(client_id.clone()),
+                Some(client_secret.clone()),
+            )));
         })
 }
 
 impl TidalExtension {
+    pub(crate) fn resolve_credentials(&self, force_refresh: bool) -> OAuthClientCredentials {
+        let fetched = load_or_fetch_credentials(&self.http_client, force_refresh);
+        let changed = {
+            let mut current = self.credentials.lock().unwrap();
+            if *current != fetched {
+                *current = fetched.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let current_authz = self.session.lock().unwrap().as_ref().map(StoredSession::to_authz);
+            let new_client = match current_authz {
+                Some(authz) => build_client(&fetched).with_authz(authz),
+                None => build_client(&fetched),
+            };
+            *self.client.lock().unwrap() = new_client;
+        }
+        fetched
+    }
+
     pub(crate) fn sync_account(&self) {
         let session = self.session.lock().unwrap().clone();
         let (logged_in, username) = match session {
-            Some(ref s) if s.authz.user_id.is_some() => (
+            Some(ref s) if s.user_id.is_some() => (
                 true,
                 s.username.clone().or_else(|| Some("TIDAL User".into())),
             ),
@@ -61,8 +86,16 @@ impl TidalExtension {
         if self.session.lock().unwrap().is_some() {
             return;
         }
-        let client = self.client.lock().unwrap();
-        let _ = block_on(client.client_credentials());
+        self.resolve_credentials(false);
+        let first_err = {
+            let client = self.client.lock().unwrap();
+            block_on(client.client_credentials()).err()
+        };
+        if first_err.is_some() {
+            self.resolve_credentials(true);
+            let client = self.client.lock().unwrap();
+            let _ = block_on(client.client_credentials());
+        }
     }
 }
 
@@ -72,10 +105,19 @@ impl Accounts for TidalExtension {
         args: PerformAccountLoginRequest,
     ) -> MoosyncResult<PerformAccountLoginResponse> {
         if args.login_status {
-            let resp = {
+            self.resolve_credentials(false);
+            let first = {
                 let client = self.client.lock().unwrap();
                 block_on(client.device_authorization())
-                    .map_err(|e| format!("TIDAL device authorization failed: {e}"))?
+            };
+            let resp = match first {
+                Ok(resp) => resp,
+                Err(_) => {
+                    self.resolve_credentials(true);
+                    let client = self.client.lock().unwrap();
+                    block_on(client.device_authorization())
+                        .map_err(|e| format!("TIDAL device authorization failed: {e}"))?
+                }
             };
             *self.pending_device_code.lock().unwrap() = Some(resp.device_code.clone());
             save_pending_device_code(Some(&resp.device_code));
@@ -92,7 +134,8 @@ impl Accounts for TidalExtension {
         *self.session.lock().unwrap() = None;
         *self.pending_device_code.lock().unwrap() = None;
         self.favorite_ids.lock().unwrap().clear();
-        *self.client.lock().unwrap() = build_client();
+        let creds = self.credentials.lock().unwrap().clone();
+        *self.client.lock().unwrap() = build_client(&creds);
         self.sync_account();
         Ok(PerformAccountLoginResponse::default())
     }
@@ -110,16 +153,18 @@ impl Accounts for TidalExtension {
             })
             .ok_or("No pending TIDAL device authorization found")?;
 
-        let secret = device_client_secret();
+        let creds = self.credentials.lock().unwrap().clone();
         let authz_token = {
             let client = self.client.lock().unwrap();
-            block_on(client.authorize(&device_code, &secret))
+            block_on(client.authorize(&device_code, &creds.client_secret))
                 .map_err(|e| format!("TIDAL device authorization exchange failed: {e}"))?
         };
-        let session = StoredSession {
-            authz: authz_token.authz(),
-            username: Some(authz_token.user.username.clone()).filter(|u| !u.is_empty()),
-        };
+        let session = StoredSession::from_authz(
+            &authz_token.authz(),
+            Some(authz_token.user.username.clone()).filter(|u| !u.is_empty()),
+            Some(creds.client_id),
+            Some(creds.client_secret),
+        );
         save_session(Some(&session));
         save_pending_device_code(None);
         *self.pending_device_code.lock().unwrap() = None;

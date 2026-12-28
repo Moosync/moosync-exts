@@ -46,9 +46,7 @@ impl SpotApi {
             *guard = Some(session.clone());
         }
         let ttl_secs = ((session.expires_at_ms - now_ms) / 1000).max(60) as u64;
-        if let Ok(serialized) = serde_json::to_string(session) {
-            let _ = set_cache_with_ttl(WEB_SESSION_CACHE_KEY, &serialized, Some(ttl_secs));
-        }
+        let _ = set_cache_with_ttl(WEB_SESSION_CACHE_KEY, session, Some(ttl_secs));
     }
 
     pub(super) async fn ensure_session(&self) -> Result<WebPlayerSession, SpotApiError> {
@@ -60,8 +58,7 @@ impl SpotApi {
             return Ok(cached.clone());
         }
 
-        if let Ok(Some(cached_json)) = get_cache::<String>(WEB_SESSION_CACHE_KEY)
-            && let Ok(cached) = serde_json::from_str::<WebPlayerSession>(&cached_json)
+        if let Ok(Some(cached)) = get_cache::<WebPlayerSession>(WEB_SESSION_CACHE_KEY)
             && cached.expires_at_ms > now_ms + 30_000
         {
             if let Ok(mut guard) = self.session.lock() {

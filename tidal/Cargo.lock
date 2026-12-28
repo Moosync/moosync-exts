@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "reqwest"
 version = "0.13.5"
-source = "git+https://github.com/Ovenoboyo/reqwest_extism?branch=master#fc4a426c3469e3c1f9b084bca967e587bbc849c6"
+source = "git+https://github.com/Ovenoboyo/reqwest_extism?branch=master#a3d813e03c01fffcb61a08aa80bcd60faac7baf7"
 dependencies = [
  "base64 0.23.1",
  "bytes",

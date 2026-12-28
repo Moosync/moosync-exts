@@ -250,7 +250,8 @@ impl Provider for KoelExtension {
         let url = req
             .payload
             .and_then(|payload| {
-                utils::google_struct_to_serde(payload)
+                moosync_edk::api::from_proto_struct::<moosync_edk::serde_json::Value>(payload)
+                    .ok()?
                     .get("url")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())

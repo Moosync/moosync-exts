@@ -2,8 +2,7 @@ use moosync_edk::{
     api, info,
     types::{
         Album, Artist, ExtensionAccountDetail, Genre, InnerSong, PlaybackUrl, Playlist,
-        PreferenceData, RequestedPlaylistSongsResponse, SearchResult, SetAccountRequest,
-        SetPreferenceRequest, SetSecureRequest, Song, GetPreferenceRequest, GetSecureRequest,
+        RequestedPlaylistSongsResponse, SearchResult, SetAccountRequest, Song,
     },
 };
 use serde_json::{Value, json};
@@ -122,15 +121,10 @@ impl KoelClient {
         }
     }
     pub fn new() -> Self {
-        let koel_url = api::get_preference(GetPreferenceRequest {
-            data: Some(PreferenceData {
-                key: "koel_instance_url".to_string(),
-                value: None,
-            }),
-        })
-        .ok()
-        .and_then(|resp| resp.data.and_then(|v| v.value.and_then(crate::utils::google_value_to_string)))
-        .unwrap_or("http://localhost:8000".into());
+        let koel_url = api::get_preference::<String>("koel_instance_url")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "http://localhost:8000".into());
         let mut s = Self {
             token: None,
             username: None,
@@ -148,50 +142,16 @@ impl KoelClient {
             info!("Token already exists. Skipping...");
             return Ok(());
         }
-        if let Some(url) = api::get_preference(GetPreferenceRequest {
-            data: Some(PreferenceData {
-                key: "koel_instance_url".to_string(),
-                value: None,
-            }),
-        })
-        .ok()
-        .and_then(|resp| {
-            resp.data
-                .and_then(|v| v.value.and_then(crate::utils::google_value_to_string))
-        }) {
-            if !url.is_empty() {
-                self.koel_url = url;
-            }
+        if let Ok(Some(url)) = api::get_preference::<String>("koel_instance_url")
+            && !url.is_empty()
+        {
+            self.koel_url = url;
         }
-        let email = api::get_preference(GetPreferenceRequest {
-            data: Some(PreferenceData {
-                key: "koel_username".to_string(),
-                value: None,
-            }),
-        })
-        .ok()
-        .and_then(|resp| resp.data.and_then(|v| v.value.and_then(crate::utils::google_value_to_string)));
-        let password = api::get_secure(GetSecureRequest {
-            data: Some(PreferenceData {
-                key: "koel_password".to_string(),
-                value: None,
-            }),
-        })
-        .ok()
-        .and_then(|resp| resp.data.and_then(|v| v.value.and_then(crate::utils::google_value_to_string)))
-        .or_else(|| {
-            api::get_preference(GetPreferenceRequest {
-                data: Some(PreferenceData {
-                    key: "koel_password".to_string(),
-                    value: None,
-                }),
-            })
+        let email = api::get_preference::<String>("koel_username").ok().flatten();
+        let password = api::get_secure::<String>("koel_password")
             .ok()
-            .and_then(|resp| {
-                resp.data
-                    .and_then(|v| v.value.and_then(crate::utils::google_value_to_string))
-            })
-        });
+            .flatten()
+            .or_else(|| api::get_preference::<String>("koel_password").ok().flatten());
 
         info!("Logging in {:?}", email);
         if email.is_none() || password.is_none() {
@@ -526,18 +486,8 @@ impl KoelClient {
 
     pub fn perform_account_login(&mut self, login_status: bool) -> Result<String, KoelError> {
         if !login_status {
-            let _ = api::set_preference(SetPreferenceRequest {
-                data: Some(PreferenceData {
-                    key: "koel_username".to_string(),
-                    value: None,
-                }),
-            });
-            let _ = api::set_secure(SetSecureRequest {
-                data: Some(PreferenceData {
-                    key: "koel_password".to_string(),
-                    value: None,
-                }),
-            });
+            let _ = api::delete_preference("koel_username");
+            let _ = api::delete_secure("koel_password");
             self.token = None;
             self.paged_song_lists.clear();
             self.sync_account()?;

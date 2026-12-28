@@ -1,32 +1,30 @@
 //! TIDAL v1 Device Code configuration, secure session storage, and user preferences.
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::executor::block_on;
 use moosync_edk::{
-    MoosyncError, MoosyncResult,
-    api::{get_preference, get_secure, register_user_preference, set_secure},
+    MoosyncResult,
+    api::{delete_secure, get_preference, get_secure, register_user_preference, set_secure},
+    cache::{get_cache, set_cache_with_ttl},
     error,
-    extensions_proto::struct_proto::google::protobuf::{
-        Value as ProtoValue, value::Kind,
-    },
     types::{
-        GetPreferenceRequest, GetSecureRequest, PreferenceData, PreferenceItem, PreferenceOption,
-        PreferenceType, PreferenceValue, RegisterUserPreferenceRequest, SetSecureRequest,
-        preference_value,
+        PreferenceItem, PreferenceOption, PreferenceType, PreferenceValue,
+        RegisterUserPreferenceRequest, preference_value,
     },
+    warn,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Map, Number, Value as JsonValue};
+use serde::{Deserialize, Serialize};
 use tidalrs::{AudioQuality, Authz};
+
+use crate::cache_keys::{self, CREDENTIALS_CACHE_TTL_SECS};
+use crate::credentials::{
+    OAuthClientCredentials, PYTHON_TIDAL_SESSION_URL, bundled_credentials,
+    parse_python_tidal_session,
+};
 
 pub const ACCOUNT_ID: &str = "tidal";
 pub const ACCOUNT_NAME: &str = "TIDAL";
 pub const ACCOUNT_COLOR: &str = "#000000";
 pub const TIDAL_OAUTH_ROUTE: &str = "tidal";
-
-const CLIENT_ID_PART_A: &str = "WmxneVNuaGtiVzUw";
-const CLIENT_ID_PART_B: &str = "V2xkTE1HbDRWQT09";
-const CLIENT_SECRET_PART_A: &str = "TVU1dU9VRm1SRUZxZUhKblNrWktZa3RPVjB4bFFY";
-const CLIENT_SECRET_PART_B: &str = "bExSMVpIYlVsT2RWaFFVRXhJVmxoQmRuaEJaejA9";
 
 const SECURE_SESSION_KEY: &str = "tidal_session";
 const SECURE_DEVICE_CODE_KEY: &str = "tidal_pending_device_code";
@@ -37,25 +35,103 @@ pub const PREF_FALLBACK_PLAYBACK: &str = "tidal_fallback_playback";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
-    pub authz: Authz,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub expires_timestamp: Option<u64>,
+    #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
 }
 
-fn decode_two_stage(part_a: &str, part_b: &str) -> String {
-    let first = STANDARD.decode(part_a).unwrap_or_default();
-    let second = STANDARD.decode(part_b).unwrap_or_default();
-    let mut combined = first;
-    combined.extend_from_slice(&second);
-    let decoded = STANDARD.decode(combined).unwrap_or_default();
-    String::from_utf8(decoded).unwrap_or_default()
+impl StoredSession {
+    pub fn from_authz(
+        authz: &Authz,
+        username: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+    ) -> Self {
+        Self {
+            access_token: authz.access_token.clone(),
+            refresh_token: authz.refresh_token.clone(),
+            user_id: authz.user_id,
+            country_code: authz.country_code.clone(),
+            expires_timestamp: authz.expires_timestamp,
+            username,
+            client_id,
+            client_secret,
+        }
+    }
+
+    pub fn to_authz(&self) -> Authz {
+        Authz::new(
+            self.access_token.clone(),
+            self.refresh_token.clone(),
+            self.user_id,
+            self.country_code.clone(),
+            self.expires_timestamp,
+        )
+    }
 }
 
-pub fn device_client_id() -> String {
-    decode_two_stage(CLIENT_ID_PART_A, CLIENT_ID_PART_B)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedCredentials {
+    client_id: String,
+    client_secret: String,
 }
 
-pub fn device_client_secret() -> String {
-    decode_two_stage(CLIENT_SECRET_PART_A, CLIENT_SECRET_PART_B)
+pub fn load_or_fetch_credentials(
+    http_client: &reqwest::Client,
+    force_refresh: bool,
+) -> OAuthClientCredentials {
+    let cache_key = cache_keys::oauth_client_credentials();
+    if !force_refresh
+        && let Ok(Some(cached)) = get_cache::<CachedCredentials>(&cache_key)
+    {
+        let creds = OAuthClientCredentials {
+            client_id: cached.client_id,
+            client_secret: cached.client_secret,
+        };
+        if creds.is_valid() {
+            return creds;
+        }
+    }
+
+    match block_on(http_client.get(PYTHON_TIDAL_SESSION_URL).send()) {
+        Ok(resp) => match block_on(resp.text()) {
+            Ok(body) => {
+                if let Some(parsed) = parse_python_tidal_session(&body) {
+                    let cached = CachedCredentials {
+                        client_id: parsed.client_id.clone(),
+                        client_secret: parsed.client_secret.clone(),
+                    };
+                    let _ = set_cache_with_ttl(
+                        &cache_key,
+                        &cached,
+                        Some(CREDENTIALS_CACHE_TTL_SECS),
+                    );
+                    return parsed;
+                }
+                warn!("Failed to parse TIDAL client credentials from upstream session.py; using bundled fallback");
+            }
+            Err(err) => {
+                warn!("Failed to read TIDAL client credentials response body: {err}; using bundled fallback");
+            }
+        },
+        Err(err) => {
+            warn!("Failed to fetch TIDAL client credentials: {err}; using bundled fallback");
+        }
+    }
+
+    bundled_credentials()
 }
 
 pub fn register_prefs() -> MoosyncResult<()> {
@@ -91,7 +167,10 @@ pub fn register_prefs() -> MoosyncResult<()> {
 }
 
 pub fn load_audio_quality() -> AudioQuality {
-    let raw = get_typed_pref::<String>(PREF_AUDIO_QUALITY).unwrap_or_else(|| "LOSSLESS".into());
+    let raw = get_preference::<String>(PREF_AUDIO_QUALITY)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "LOSSLESS".into());
     match raw.trim().to_ascii_uppercase().as_str() {
         "HI_RES_LOSSLESS" => AudioQuality::HiResLossless,
         "HIGH" => AudioQuality::High,
@@ -110,66 +189,48 @@ pub fn audio_quality_label(quality: AudioQuality) -> &'static str {
 }
 
 pub fn cross_provider_metadata_enabled() -> bool {
-    get_typed_pref::<bool>(PREF_CROSS_PROVIDER_METADATA).unwrap_or(true)
+    get_preference::<bool>(PREF_CROSS_PROVIDER_METADATA)
+        .ok()
+        .flatten()
+        .unwrap_or(true)
 }
 
 pub fn fallback_playback_enabled() -> bool {
-    get_typed_pref::<bool>(PREF_FALLBACK_PLAYBACK).unwrap_or(false)
+    get_preference::<bool>(PREF_FALLBACK_PLAYBACK)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 pub fn load_session() -> Option<StoredSession> {
-    let resp = get_secure(GetSecureRequest {
-        data: Some(PreferenceData {
-            key: SECURE_SESSION_KEY.into(),
-            value: None,
-        }),
-    })
-    .ok()?;
-    let json = resp
-        .data
-        .and_then(|d| cast_prefdata::<String>(d).ok().flatten())?;
-    serde_json::from_str(&json).ok()
+    get_secure::<StoredSession>(SECURE_SESSION_KEY)
+        .ok()
+        .flatten()
 }
 
 pub fn save_session(session: Option<&StoredSession>) {
-    let value = session.and_then(|s| serde_json::to_string(s).ok()).map(|raw| {
-        ProtoValue {
-            kind: Some(Kind::StringValue(raw)),
-        }
-    });
-    if let Err(err) = set_secure(SetSecureRequest {
-        data: Some(PreferenceData {
-            key: SECURE_SESSION_KEY.into(),
-            value,
-        }),
-    }) {
+    let res = match session {
+        Some(s) => set_secure(SECURE_SESSION_KEY, s),
+        None => delete_secure(SECURE_SESSION_KEY),
+    };
+    if let Err(err) = res {
         error!("Failed to persist TIDAL session: {err}");
     }
 }
 
 pub fn load_pending_device_code() -> Option<String> {
-    let resp = get_secure(GetSecureRequest {
-        data: Some(PreferenceData {
-            key: SECURE_DEVICE_CODE_KEY.into(),
-            value: None,
-        }),
-    })
-    .ok()?;
-    resp.data
-        .and_then(|d| cast_prefdata::<String>(d).ok().flatten())
+    get_secure::<String>(SECURE_DEVICE_CODE_KEY)
+        .ok()
+        .flatten()
         .filter(|s| !s.trim().is_empty())
 }
 
 pub fn save_pending_device_code(device_code: Option<&str>) {
-    let value = device_code.map(|code| ProtoValue {
-        kind: Some(Kind::StringValue(code.to_string())),
-    });
-    if let Err(err) = set_secure(SetSecureRequest {
-        data: Some(PreferenceData {
-            key: SECURE_DEVICE_CODE_KEY.into(),
-            value,
-        }),
-    }) {
+    let res = match device_code {
+        Some(code) => set_secure(SECURE_DEVICE_CODE_KEY, &code),
+        None => delete_secure(SECURE_DEVICE_CODE_KEY),
+    };
+    if let Err(err) = res {
         error!("Failed to persist pending TIDAL device code: {err}");
     }
 }
@@ -215,59 +276,4 @@ fn dropdown_pref(
             .collect(),
         ..Default::default()
     }
-}
-
-fn get_typed_pref<T: DeserializeOwned>(key: &str) -> Option<T> {
-    let resp = get_preference(GetPreferenceRequest {
-        data: Some(PreferenceData {
-            key: key.into(),
-            value: None,
-        }),
-    })
-    .ok()?;
-    resp.data
-        .and_then(|data| cast_prefdata::<T>(data).ok().flatten())
-}
-
-fn google_value_to_serde(value: ProtoValue) -> JsonValue {
-    match value.kind {
-        Some(Kind::NullValue(_)) | None => JsonValue::Null,
-        Some(Kind::NumberValue(n)) => {
-            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
-                JsonValue::Number(Number::from(n as i64))
-            } else {
-                JsonValue::Number(Number::from_f64(n).unwrap_or_else(|| Number::from(0)))
-            }
-        }
-        Some(Kind::StringValue(s)) => JsonValue::String(s),
-        Some(Kind::BoolValue(b)) => JsonValue::Bool(b),
-        Some(Kind::StructValue(s)) => {
-            if s.fields.len() == 1 {
-                for wrapper_key in ["stringValue", "numberValue", "boolValue"] {
-                    if let Some(inner) = s.fields.get(wrapper_key) {
-                        return google_value_to_serde(inner.clone());
-                    }
-                }
-            }
-            let mut map = Map::new();
-            for (k, v) in s.fields {
-                map.insert(k, google_value_to_serde(v));
-            }
-            JsonValue::Object(map)
-        }
-        Some(Kind::ListValue(list)) => {
-            JsonValue::Array(list.values.into_iter().map(google_value_to_serde).collect())
-        }
-    }
-}
-
-fn cast_prefdata<T: DeserializeOwned>(prefs: PreferenceData) -> MoosyncResult<Option<T>> {
-    let value = prefs
-        .value
-        .map(google_value_to_serde)
-        .unwrap_or(JsonValue::Null);
-    if value.is_null() {
-        return Ok(None);
-    }
-    serde_json::from_value(value).map_err(|e| MoosyncError::String(e.to_string()))
 }

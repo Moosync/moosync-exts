@@ -9,13 +9,13 @@ use moosync_edk::{
     cache::{get_cache, set_cache_with_ttl},
     error,
     extensions_proto::{
-        struct_proto::google::protobuf::{Struct as ProtoStruct, Value as ProtoValue, value::Kind},
+        struct_proto::google::protobuf::{Struct as ProtoStruct, value::Kind},
         timestamp_proto::google::protobuf::Timestamp,
     },
     handler::register_extension,
     info,
     types::{
-        ExtensionAccountDetail, GetSecureRequest, OauthCallbackRequest, OauthCallbackResponse,
+        ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
         PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest, PreferenceData,
         PreferenceItem, PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
@@ -23,8 +23,7 @@ use moosync_edk::{
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest,
-        SetSecureRequest, SystemTimeRequest, WebviewKeySelector, WebviewLoginConfig,
-        WebviewStorageKind,
+        SystemTimeRequest, WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
     },
     warn,
 };
@@ -77,39 +76,18 @@ impl SoundcloudExtension {
     }
 
     fn get_secure_string(key: &str) -> Option<String> {
-        let resp = api::get_secure(GetSecureRequest {
-            data: Some(PreferenceData {
-                key: key.to_string(),
-                ..Default::default()
-            }),
-        })
-        .ok()?;
-        let value = resp.data?.value?;
-        match value.kind {
-            Some(Kind::StringValue(s)) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-            _ => None,
-        }
+        api::get_secure::<String>(key)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn set_secure_string(key: &str, value: Option<&str>) -> MoosyncResult<()> {
-        let proto_value = value.map(|v| ProtoValue {
-            kind: Some(Kind::StringValue(v.to_string())),
-        });
-        api::set_secure(SetSecureRequest {
-            data: Some(PreferenceData {
-                key: key.to_string(),
-                value: proto_value,
-                ..Default::default()
-            }),
-        })?;
-        Ok(())
+        match value {
+            Some(v) => api::set_secure(key, &v),
+            None => api::delete_secure(key),
+        }
     }
 
     fn current_unix_secs() -> Option<i64> {

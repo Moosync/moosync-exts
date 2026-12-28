@@ -30,7 +30,7 @@ use crate::cache_keys::{
     RECS_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS, SONG_CACHE_TTL_SECS,
 };
 use crate::client::SubsonicSession;
-use crate::config::google_struct_to_serde;
+use moosync_edk::{api::from_proto_struct, serde_json::Value as JsonValue};
 use crate::mapper::{COVER_SIZE_HIGH, is_exact_song_match, is_subsonic_song, song_raw_id};
 use crate::matching::{
     EXT_COVER_URL_PREFIX, PACKAGE_NAME, VIRTUAL_ALL_SONGS, VIRTUAL_FREQUENT, VIRTUAL_HIGHEST,
@@ -690,7 +690,8 @@ impl Provider for SubsonicExtension {
         let target = req
             .payload
             .and_then(|payload| {
-                google_struct_to_serde(payload)
+                from_proto_struct::<JsonValue>(payload)
+                    .ok()?
                     .get("url")
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned)

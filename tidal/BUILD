@@ -15,6 +15,7 @@ rust_extension(
         "api.tidal.com": "Search catalog, fetch tracks/albums/artists/playlists, lyrics, recommendations, and stream manifests",
         "listen.tidal.com": "Resolve TIDAL web URLs and fallback endpoints",
         "resources.tidal.com": "Fetch high-resolution TIDAL cover art and artist imagery",
+        "raw.githubusercontent.com": "Fetch up-to-date TIDAL v1 OAuth Device Code client credentials",
     },
     display_name = "TIDAL",
     edition = "2024",
@@ -90,9 +91,26 @@ rust_test(
     edition = "2024",
 )
 
+rust_library(
+    name = "credentials_lib",
+    srcs = ["src/credentials.rs"],
+    edition = "2024",
+    deps = [
+        "@tidal_crates//:base64",
+    ],
+)
+
+rust_test(
+    name = "credentials_test",
+    srcs = ["tests/credentials_test.rs"],
+    edition = "2024",
+    deps = [":credentials_lib"],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
+        ":credentials_test",
         ":matching_test",
         ":pagination_test",
         ":recommendations_helper_test",

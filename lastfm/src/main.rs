@@ -10,10 +10,9 @@ use moosync_edk::{
     handler::register_extension,
     info,
     types::{
-        ExtensionAccountDetail, GetCurrentSongRequest, GetSecureRequest, OauthCallbackRequest,
-        OauthCallbackResponse, OpenExternalUrlRequest, PerformAccountLoginRequest,
-        PerformAccountLoginResponse, PreferenceData, RegisterOauthRequest, ScrobbleRequest,
-        SetAccountRequest, SetSecureRequest, SongChangedRequest,
+        ExtensionAccountDetail, GetCurrentSongRequest, OauthCallbackRequest,
+        OauthCallbackResponse, PerformAccountLoginRequest, PerformAccountLoginResponse,
+        RegisterOauthRequest, ScrobbleRequest, SetAccountRequest, SongChangedRequest,
     },
     warn, MoosyncResult,
 };
@@ -42,27 +41,16 @@ impl LastFMExtension {
     }
 
     fn fetch_session(&self) -> MoosyncResult<()> {
-        if let Ok(resp) = api::get_secure(GetSecureRequest {
-            data: Some(PreferenceData {
-                key: "session".to_string(),
-                value: None,
-            }),
-        }) {
-            if let Some(session) = resp.data.and_then(|d| d.value) {
-                if let Some(moosync_edk::extensions_proto::struct_proto::google::protobuf::value::Kind::StringValue(session_str)) = session.kind {
-                     if let Ok(parsed_session) = serde_json::from_str(&session_str) {
-                         {
-                             let mut client = self.client.lock().unwrap();
-                             client.set_session(parsed_session);
-                         }
-                         self.sync_account();
-                     } else {
-                         error!("Failed to parse existing sessions {:?}", session_str);
-                     }
-                 }
-            } else {
-                warn!("Session could not be retrieved");
+        match api::get_secure::<client::Session>("session") {
+            Ok(Some(parsed_session)) => {
+                {
+                    let mut client = self.client.lock().unwrap();
+                    client.set_session(parsed_session);
+                }
+                self.sync_account();
             }
+            Ok(None) => warn!("Session could not be retrieved"),
+            Err(err) => error!("Failed to parse existing session: {err}"),
         }
 
         Ok(())
@@ -123,23 +111,20 @@ impl Accounts for LastFMExtension {
                 url: res,
                 device_code: None,
                 extra_content: None,
+                webview: None,
             })
         } else {
             {
                 let mut client = self.client.lock().unwrap();
                 client.logout();
             }
-            api::set_secure(SetSecureRequest {
-                data: Some(PreferenceData {
-                    key: "session".to_string(),
-                    value: None,
-                }),
-            })?;
+            api::delete_secure("session")?;
             self.sync_account();
             Ok(PerformAccountLoginResponse {
                 url: String::new(),
                 device_code: None,
                 extra_content: None,
+                webview: None,
             })
         }
     }
@@ -150,14 +135,7 @@ impl Accounts for LastFMExtension {
             let mut client = self.client.lock().unwrap();
             match client.authorize(req.callback_uri) {
                 Ok(s) => {
-                    if let Err(e) = api::set_secure(SetSecureRequest {
-                        data: Some(PreferenceData {
-                            key: "session".to_string(),
-                            value: Some(moosync_edk::extensions_proto::struct_proto::google::protobuf::Value {
-                                 kind: Some(moosync_edk::extensions_proto::struct_proto::google::protobuf::value::Kind::StringValue(serde_json::to_string(&s).unwrap())),
-                            }),
-                        }),
-                    }) {
+                    if let Err(e) = api::set_secure("session", &s) {
                         error!("Failed to set lastfm token in secure store {}", e);
                     }
                 }

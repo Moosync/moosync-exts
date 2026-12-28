@@ -601,60 +601,24 @@ class YoutubeJsExtension {
   }
 
   private async save_tokens(tokens: OAuth2Tokens): Promise<void> {
-    const json = JSON.stringify(tokens);
-    await api.setSecure(
-      new SetSecureRequest({
-        data: new PreferenceData({
-          key: "youtube_oauth_tokens",
-          value: { kind: { case: "stringValue", value: json } },
-        }),
-      }),
-    );
+    await api.setSecure("youtube_oauth_tokens", tokens);
   }
 
   private async load_tokens(): Promise<OAuth2Tokens | undefined> {
-    const res = await api.getSecure(
-      new GetSecureRequest({
-        data: new PreferenceData({ key: "youtube_oauth_tokens" }),
-      }),
-    );
-    const text =
-      res?.data?.value?.kind.case === "stringValue"
-        ? res.data.value.kind.value
-        : undefined;
-    if (text) {
-      try {
-        return JSON.parse(text);
-      } catch (e) {
-        console.error("failed to parse stored oauth tokens", e);
-      }
-    }
-    return undefined;
+    return api.getSecure<OAuth2Tokens>("youtube_oauth_tokens");
   }
 
   private async save_cached_username(username?: string): Promise<void> {
     this.cachedUsername = username;
-    await api.setSecure(
-      new SetSecureRequest({
-        data: new PreferenceData({
-          key: "youtube_account_username",
-          value: username
-            ? { kind: { case: "stringValue", value: username } }
-            : undefined,
-        }),
-      }),
-    );
+    if (username) {
+      await api.setSecure("youtube_account_username", username);
+    } else {
+      await api.deleteSecure("youtube_account_username");
+    }
   }
 
   private async load_cached_username(): Promise<string | undefined> {
-    const res = await api.getSecure(
-      new GetSecureRequest({
-        data: new PreferenceData({ key: "youtube_account_username" }),
-      }),
-    );
-    return res?.data?.value?.kind.case === "stringValue"
-      ? res.data.value.kind.value
-      : undefined;
+    return api.getSecure<string>("youtube_account_username");
   }
 
   private async sync_account(useCachedUsername = false): Promise<void> {
@@ -1547,11 +1511,7 @@ class YoutubeJsExtension {
       this.currentDeviceCode = undefined;
       try {
         await this.innertube.session.signOut();
-        await api.setSecure(
-          new SetSecureRequest({
-            data: new PreferenceData({ key: "youtube_oauth_tokens" }),
-          }),
-        );
+        await api.deleteSecure("youtube_oauth_tokens");
         await this.save_cached_username(undefined);
       } catch (e) {
         console.error("failed to signOut", e);

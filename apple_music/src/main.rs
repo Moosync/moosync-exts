@@ -12,16 +12,16 @@ use moosync_edk::{
     info,
     types::{
         CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
-        GetSecureRequest, OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
+        OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceData, PreferenceItem,
+        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceItem,
         PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
         RequestedRecommendationsRequest, RequestedRecommendationsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
-        RequestedSongFromIdResponse, SearchResult, SetAccountRequest, SetSecureRequest, Song,
+        RequestedSongFromIdResponse, SearchResult, SetAccountRequest, Song,
         WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
     },
 };
@@ -36,10 +36,8 @@ mod utils;
 use client::AppleMusicClient;
 use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
 use url_parser::{AppleMusicQuery, classify_query};
-use utils::{
-    cast_prefdata, extract_media_user_token, google_struct_to_serde, serde_to_google_value,
-    strip_id_prefix,
-};
+use moosync_edk::{api::from_proto_struct, serde_json::Value as JsonValue};
+use utils::{extract_media_user_token, strip_id_prefix};
 
 const MEDIA_USER_TOKEN_KEY: &str = "media_user_token";
 const MEDIA_USER_TOKEN_COOKIE: &str = "media-user-token";
@@ -75,15 +73,7 @@ impl AppleMusic {
     }
 
     fn get_stored_token() -> Option<String> {
-        let resp = api::get_secure(GetSecureRequest {
-            data: Some(PreferenceData {
-                key: MEDIA_USER_TOKEN_KEY.into(),
-                ..Default::default()
-            }),
-        })
-        .ok()?;
-        let pref = resp.data?;
-        cast_prefdata::<String>(pref)
+        api::get_secure::<String>(MEDIA_USER_TOKEN_KEY)
             .ok()
             .flatten()
             .filter(|t| !t.trim().is_empty())
@@ -116,15 +106,7 @@ impl AppleMusic {
     fn apply_user_token(&self, raw_input: &str) -> MoosyncResult<()> {
         let token = extract_media_user_token(raw_input)
             .ok_or("No valid media-user-token found in input")?;
-        api::set_secure(SetSecureRequest {
-            data: Some(PreferenceData {
-                key: MEDIA_USER_TOKEN_KEY.into(),
-                value: Some(serde_to_google_value(serde_json::Value::String(
-                    token.clone(),
-                ))),
-                ..Default::default()
-            }),
-        })?;
+        api::set_secure(MEDIA_USER_TOKEN_KEY, &token)?;
         self.client.set_user_token(&token)?;
         self.sync_account(Some(&token));
         Ok(())
@@ -148,7 +130,9 @@ impl PreferenceEvents for AppleMusic {
         let Some(st) = pref_args.value else {
             return Ok(());
         };
-        let val = google_struct_to_serde(st);
+        let Ok(val) = from_proto_struct::<JsonValue>(st) else {
+            return Ok(());
+        };
         let token = val
             .get("value")
             .or_else(|| val.get(MEDIA_USER_TOKEN_KEY))
@@ -187,13 +171,7 @@ impl Accounts for AppleMusic {
             });
         }
 
-        if let Err(e) = api::set_secure(SetSecureRequest {
-            data: Some(PreferenceData {
-                key: MEDIA_USER_TOKEN_KEY.into(),
-                value: None,
-                ..Default::default()
-            }),
-        }) {
+        if let Err(e) = api::delete_secure(MEDIA_USER_TOKEN_KEY) {
             error!("Failed to clear Apple Music token: {:?}", e);
         }
         self.client.set_user_token("")?;
@@ -459,15 +437,16 @@ impl Provider for AppleMusic {
     fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
         if req.request_id == "get_drm_key" {
             if let Some(ref payload) = req.payload {
-                let val = google_struct_to_serde(payload.clone());
-                if let Some(song_id) = val.get("song_id").and_then(|v| v.as_str()) {
-                    let clean_id = strip_id_prefix(song_id, None);
-                    let (_url, drm_key, _duration) = self.client.get_playback_details(clean_id)?;
-                    return Ok(CustomRequestResponse {
-                        mime_type: Some("text/plain".into()),
-                        data: drm_key.map(|k| k.into_bytes()),
-                        redirect_url: None,
-                    });
+                if let Ok(val) = from_proto_struct::<JsonValue>(payload.clone()) {
+                    if let Some(song_id) = val.get("song_id").and_then(|v| v.as_str()) {
+                        let clean_id = strip_id_prefix(song_id, None);
+                        let (_url, drm_key, _duration) = self.client.get_playback_details(clean_id)?;
+                        return Ok(CustomRequestResponse {
+                            mime_type: Some("text/plain".into()),
+                            data: drm_key.map(|k| k.into_bytes()),
+                            redirect_url: None,
+                        });
+                    }
                 }
             }
         }

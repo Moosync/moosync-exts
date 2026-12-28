@@ -6,23 +6,22 @@ use moosync_edk::{
     MoosyncResult,
     api::{
         Accounts, ContextMenu, DatabaseEvents, Extension, PlayerEvents, PlayerProvider,
-        PreferenceEvents, Provider, get_cache, get_listening_history, get_preference, get_secure,
-        get_top_artists, register_oauth, register_user_preference, set_account, set_cache,
-        set_cache_with_ttl, set_secure,
+        PreferenceEvents, Provider, delete_secure, get_cache, get_listening_history,
+        get_preference, get_secure, get_top_artists, register_oauth, register_user_preference,
+        set_account, set_cache, set_cache_with_ttl, set_secure,
     },
     error,
-    extensions_proto::struct_proto::google::protobuf::{Value as ProtoValue, value::Kind},
     handler::register_extension,
     info,
     types::{
         AnalyticsQueryOptions, ContextMenuActionRequest, ContextMenuActionResponse,
         ContextMenuReturnType, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
-        GetListeningHistoryRequest, GetPreferenceRequest, GetRemoteUrlRequest,
-        GetRemoteUrlResponse, GetSecureRequest, GetTopArtistsRequest, Lyrics,
+        GetListeningHistoryRequest, GetRemoteUrlRequest,
+        GetRemoteUrlResponse, GetTopArtistsRequest, Lyrics,
         OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, PlayerState, PlayerStateChangedRequest,
-        PreferenceChangedRequest, PreferenceData, PreferenceItem, PreferenceOption, PreferenceType,
+        PreferenceChangedRequest, PreferenceItem, PreferenceOption, PreferenceType,
         PreferenceValue, RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedCoverArtRequest, RequestedCoverArtResponse,
@@ -33,13 +32,12 @@ use moosync_edk::{
         RequestedSearchResultRequest, RequestedSearchResultResponse,
         RequestedSongContextMenuRequest, RequestedSongContextMenuResponse,
         RequestedSongFromIdRequest, RequestedSongFromIdResponse, ScrobbleRequest, SearchResult,
-        SeekedRequest, SetAccountRequest, SetSecureRequest, Song, SongChangedRequest, StatusDot,
+        SeekedRequest, SetAccountRequest, Song, SongChangedRequest, StatusDot,
         StatusDotColor, StatusDotList, preference_value,
         requested_cover_art_request::Item as CoverItem,
     },
     warn,
 };
-use serde_json::{Map, Number, Value as JsonValue};
 
 mod emby_client;
 mod jellyfin_client;
@@ -638,7 +636,7 @@ impl ContextMenu for JellyfinExtension {
         } else if let Some(id) = action.strip_prefix("refresh_playlist:") {
             if let Ok(scope) = self.cache_scope() {
                 let next = playlist_epoch(&scope, id) + 1;
-                let _ = set_cache(&format!("{scope}:pl_epoch:{id}"), &next.to_le_bytes().to_vec());
+                let _ = set_cache(&format!("{scope}:pl_epoch:{id}"), &next);
             }
         }
         Ok(ContextMenuActionResponse {})
@@ -727,11 +725,9 @@ fn cache_scope(server_url: &str, user_id: &str) -> String {
 }
 
 fn playlist_epoch(scope: &str, playlist_id: &str) -> u64 {
-    get_cache::<Vec<u8>>(&format!("{scope}:pl_epoch:{playlist_id}"))
+    get_cache::<u64>(&format!("{scope}:pl_epoch:{playlist_id}"))
         .ok()
         .flatten()
-        .filter(|b| b.len() == 8)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .unwrap_or(0)
 }
 
@@ -840,49 +836,26 @@ fn register_prefs(status: PreferenceItem, libs: &[(String, String)]) -> MoosyncR
     Ok(())
 }
 
-fn proto_to_json(value: ProtoValue) -> JsonValue {
-    match value.kind {
-        Some(Kind::NullValue(_)) | None => JsonValue::Null,
-        Some(Kind::NumberValue(n)) if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 => JsonValue::Number(Number::from(n as i64)),
-        Some(Kind::NumberValue(n)) => JsonValue::Number(Number::from_f64(n).unwrap_or_else(|| Number::from(0))),
-        Some(Kind::StringValue(s)) => JsonValue::String(s),
-        Some(Kind::BoolValue(b)) => JsonValue::Bool(b),
-        Some(Kind::StructValue(s)) => {
-            if s.fields.len() == 1 {
-                for k in ["stringValue", "numberValue", "boolValue"] {
-                    if let Some(inner) = s.fields.get(k) { return proto_to_json(inner.clone()); }
-                }
-            }
-            let mut map = Map::new();
-            for (k, v) in s.fields { map.insert(k, proto_to_json(v)); }
-            JsonValue::Object(map)
-        }
-        Some(Kind::ListValue(l)) => JsonValue::Array(l.values.into_iter().map(proto_to_json).collect()),
-    }
-}
-
-fn pref_json(key: &str) -> Option<JsonValue> {
-    get_preference(GetPreferenceRequest { data: Some(PreferenceData { key: key.to_string(), value: None }) })
-        .ok()?.data?.value.map(proto_to_json)
-}
-
 fn secure_str(key: &str) -> Option<String> {
-    get_secure(GetSecureRequest { data: Some(PreferenceData { key: key.to_string(), value: None }) })
-        .ok()?.data?.value.map(proto_to_json)?.as_str().map(str::to_string).filter(|s| !s.is_empty())
+    get_secure::<String>(key).ok().flatten().filter(|s| !s.is_empty())
 }
 
 fn pref_str(key: &str) -> String {
-    pref_json(key).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    get_preference::<String>(key).ok().flatten().unwrap_or_default()
 }
 
 fn pref_bool(key: &str, default: bool) -> bool {
-    match pref_json(key) {
-        Some(JsonValue::Bool(b)) => b,
-        Some(JsonValue::String(s)) => match s.to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => true,
-            "false" | "0" | "no" => false,
-            _ => default,
-        },
+    if let Ok(Some(b)) = get_preference::<bool>(key) {
+        return b;
+    }
+    match get_preference::<String>(key)
+        .ok()
+        .flatten()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("true" | "1" | "yes") => true,
+        Some("false" | "0" | "no") => false,
         _ => default,
     }
 }
@@ -908,19 +881,18 @@ fn load_settings() -> Settings {
 }
 
 fn load_session() -> Option<SavedSession> {
-    let raw = secure_str(SECURE_SESSION_KEY)?;
-    match serde_json::from_str(&raw) {
-        Ok(s) => Some(s),
+    match get_secure::<SavedSession>(SECURE_SESSION_KEY) {
+        Ok(s) => s,
         Err(err) => { error!("Failed to parse saved session: {err}"); None }
     }
 }
 
 fn save_session(session: Option<&SavedSession>) {
-    let value = session.and_then(|s| match serde_json::to_string(s) {
-        Ok(json) => Some(ProtoValue { kind: Some(Kind::StringValue(json)) }),
-        Err(err) => { error!("Failed to serialize session: {err}"); None }
-    });
-    if let Err(err) = set_secure(SetSecureRequest { data: Some(PreferenceData { key: SECURE_SESSION_KEY.to_string(), value }) }) {
+    let res = match session {
+        Some(s) => set_secure(SECURE_SESSION_KEY, s),
+        None => delete_secure(SECURE_SESSION_KEY),
+    };
+    if let Err(err) = res {
         error!("Failed to save session: {err}");
     }
 }

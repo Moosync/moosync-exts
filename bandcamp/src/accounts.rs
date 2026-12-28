@@ -12,10 +12,11 @@ use moosync_edk::{
 };
 
 use crate::BandcampExtension;
+use moosync_edk::{api::from_proto_struct, serde_json::Value as JsonValue};
 use crate::config::{
     ACCOUNT_COLOR, ACCOUNT_ID, ACCOUNT_NAME, BANDCAMP_LOGIN_URL, BANDCAMP_ORIGIN,
-    IDENTITY_COOKIE_NAME, PREF_IDENTITY_COOKIE, clear_identity_cookie, google_struct_to_serde,
-    is_pref_key, save_identity_cookie,
+    IDENTITY_COOKIE_NAME, PREF_IDENTITY_COOKIE, clear_identity_cookie, is_pref_key,
+    save_identity_cookie,
 };
 use crate::fan_api::verify_identity;
 use crate::matching::PACKAGE_NAME;
@@ -78,7 +79,9 @@ impl PreferenceEvents for BandcampExtension {
         let Some(st) = pref.value else {
             return Ok(());
         };
-        let value = google_struct_to_serde(st);
+        let Ok(value) = from_proto_struct::<JsonValue>(st) else {
+            return Ok(());
+        };
         let raw_cookie = value
             .get("value")
             .or_else(|| value.get(PREF_IDENTITY_COOKIE))

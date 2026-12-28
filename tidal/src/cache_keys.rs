@@ -6,6 +6,7 @@ pub const ARTIST_CACHE_TTL_SECS: u64 = 86400;
 pub const RECOMMENDATIONS_CACHE_TTL_SECS: u64 = 3600;
 pub const LYRICS_CACHE_TTL_SECS: u64 = 86400;
 pub const COVER_ART_CACHE_TTL_SECS: u64 = 86400;
+pub const CREDENTIALS_CACHE_TTL_SECS: u64 = 86400;
 
 pub fn search(query: &str) -> String {
     format!("tidal:search:{}", query.trim().to_lowercase())
@@ -66,4 +67,8 @@ pub fn cover_album(name: &str, artist: &str) -> String {
 
 pub fn cover_artist(name: &str) -> String {
     format!("tidal:cover:artist:{}", name.trim().to_lowercase())
+}
+
+pub fn oauth_client_credentials() -> String {
+    "tidal:oauth_client_credentials".to_string()
 }

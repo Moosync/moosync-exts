@@ -1206,7 +1206,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reqwest"
 version = "0.12.23"
-source = "git+https://github.com/Ovenoboyo/reqwest_extism?branch=0.12.x#81282326ea29cca28f14819cca1eef153ad45e1a"
+source = "git+https://github.com/Ovenoboyo/reqwest_extism?branch=0.12.x#0cc74ca30ef913d4036d43df81a950233c0a025a"
 dependencies = [
  "base64 0.22.1",
  "bytes",

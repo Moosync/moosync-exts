@@ -1,5 +1,5 @@
 use moosync_edk::types::{
-    Album, Artist, InnerSong, LyricLine, Lyrics, PlaybackUrl, Playlist, Value as ProtoValue,
+    Album, Artist, InnerSong, LyricLine, Lyrics, PlaybackUrl, Playlist,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -140,39 +140,4 @@ pub fn f64_to_duration(secs: Option<f64>) -> Option<moosync_edk::types::Duration
     secs.map(|s| {
         moosync_edk::api::duration_to_proto(std::time::Duration::from_secs_f64(s))
     })
-}
-
-pub fn google_value_to_serde(v: ProtoValue) -> serde_json::Value {
-    use moosync_edk::extensions_proto::struct_proto::google::protobuf::value::Kind;
-    match v.kind {
-        Some(Kind::NullValue(_)) => serde_json::Value::Null,
-        Some(Kind::NumberValue(n)) => serde_json::Value::Number(
-            serde_json::Number::from_f64(n).unwrap_or(serde_json::Number::from(0)),
-        ),
-        Some(Kind::StringValue(s)) => serde_json::Value::String(s),
-        Some(Kind::BoolValue(b)) => serde_json::Value::Bool(b),
-        Some(Kind::StructValue(s)) => google_struct_to_serde(s),
-        Some(Kind::ListValue(l)) => {
-            serde_json::Value::Array(l.values.into_iter().map(google_value_to_serde).collect())
-        }
-        None => serde_json::Value::Null,
-    }
-}
-
-pub fn google_value_to_string(val: ProtoValue) -> Option<String> {
-    use moosync_edk::extensions_proto::struct_proto::google::protobuf::value::Kind;
-    match val.kind {
-        Some(Kind::StringValue(s)) => Some(s),
-        _ => None,
-    }
-}
-
-pub fn google_struct_to_serde(
-    s: moosync_edk::extensions_proto::struct_proto::google::protobuf::Struct,
-) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (k, v) in s.fields {
-        map.insert(k, google_value_to_serde(v));
-    }
-    serde_json::Value::Object(map)
 }

@@ -2,19 +2,13 @@
 
 use moosync_edk::{
     MoosyncError, MoosyncResult,
-    api::{get_preference, get_secure, register_user_preference, set_secure},
+    api::{delete_secure, get_preference, get_secure, register_user_preference},
     error,
-    extensions_proto::struct_proto::google::protobuf::{
-        Struct as ProtoStruct, Value as ProtoValue, value::Kind,
-    },
     types::{
-        GetPreferenceRequest, GetSecureRequest, PreferenceData, PreferenceItem, PreferenceOption,
-        PreferenceType, PreferenceValue, RegisterUserPreferenceRequest, SetSecureRequest,
-        StatusDot, StatusDotColor, StatusDotList, preference_value,
+        PreferenceItem, PreferenceOption, PreferenceType, PreferenceValue,
+        RegisterUserPreferenceRequest, StatusDot, StatusDotColor, StatusDotList, preference_value,
     },
 };
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Number, Value as JsonValue};
 
 use crate::matching::normalize_server_url;
 
@@ -219,7 +213,11 @@ pub fn load_config() -> MoosyncResult<Option<SubsonicConfig>> {
         if username.is_empty() || password.is_empty() {
             return Ok(None);
         }
-        if get_typed_pref::<bool>(PREF_LEGACY_AUTH).unwrap_or(false) {
+        if get_preference::<bool>(PREF_LEGACY_AUTH)
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+        {
             AuthMode::Plain { username, password }
         } else {
             AuthMode::Token { username, password }
@@ -244,9 +242,14 @@ pub fn load_behavior_settings() -> BehaviorSettings {
     let max_bitrate = get_trimmed_string_pref(PREF_MAX_BITRATE)
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|rate| *rate > 0);
-    let scrobble_enabled = get_typed_pref::<bool>(PREF_SCROBBLE_ENABLED).unwrap_or(true);
-    let show_virtual_playlists =
-        get_typed_pref::<bool>(PREF_SHOW_VIRTUAL_PLAYLISTS).unwrap_or(true);
+    let scrobble_enabled = get_preference::<bool>(PREF_SCROBBLE_ENABLED)
+        .ok()
+        .flatten()
+        .unwrap_or(true);
+    let show_virtual_playlists = get_preference::<bool>(PREF_SHOW_VIRTUAL_PLAYLISTS)
+        .ok()
+        .flatten()
+        .unwrap_or(true);
     BehaviorSettings {
         transcode_format,
         max_bitrate,
@@ -258,53 +261,10 @@ pub fn load_behavior_settings() -> BehaviorSettings {
 /// Clears stored Subsonic password and API key from Moosync's secure store.
 pub fn clear_credentials() {
     for key in [PREF_PASSWORD, PREF_API_KEY] {
-        if let Err(err) = set_secure(SetSecureRequest {
-            data: Some(PreferenceData {
-                key: key.into(),
-                value: None,
-            }),
-        }) {
+        if let Err(err) = delete_secure(key) {
             error!("Failed to clear {key} from secure storage: {err}");
         }
     }
-}
-
-/// Converts a protobuf `Value` into a `serde_json::Value`, unwrapping typed wrapper structs.
-pub fn google_value_to_serde(value: ProtoValue) -> JsonValue {
-    match value.kind {
-        Some(Kind::NullValue(_)) | None => JsonValue::Null,
-        Some(Kind::NumberValue(n)) => {
-            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
-                JsonValue::Number(Number::from(n as i64))
-            } else {
-                JsonValue::Number(Number::from_f64(n).unwrap_or_else(|| Number::from(0)))
-            }
-        }
-        Some(Kind::StringValue(s)) => JsonValue::String(s),
-        Some(Kind::BoolValue(b)) => JsonValue::Bool(b),
-        Some(Kind::StructValue(s)) => {
-            if s.fields.len() == 1 {
-                for wrapper_key in ["stringValue", "numberValue", "boolValue"] {
-                    if let Some(inner) = s.fields.get(wrapper_key) {
-                        return google_value_to_serde(inner.clone());
-                    }
-                }
-            }
-            google_struct_to_serde(s)
-        }
-        Some(Kind::ListValue(list)) => {
-            JsonValue::Array(list.values.into_iter().map(google_value_to_serde).collect())
-        }
-    }
-}
-
-/// Converts a protobuf `Struct` into a JSON object value.
-pub fn google_struct_to_serde(proto: ProtoStruct) -> JsonValue {
-    let mut map = Map::new();
-    for (key, value) in proto.fields {
-        map.insert(key, google_value_to_serde(value));
-    }
-    JsonValue::Object(map)
 }
 
 /// Constructs a text input preference definition.
@@ -364,50 +324,21 @@ fn dropdown_pref(
     }
 }
 
-/// Reads and deserializes a non-secure preference value by `key`.
-fn get_typed_pref<T: DeserializeOwned>(key: &str) -> Option<T> {
-    let resp = get_preference(GetPreferenceRequest {
-        data: Some(PreferenceData {
-            key: key.into(),
-            value: None,
-        }),
-    })
-    .ok()?;
-    resp.data
-        .and_then(|data| cast_prefdata::<T>(data).ok().flatten())
-}
-
 /// Reads a string preference value and trims surrounding whitespace.
 fn get_trimmed_string_pref(key: &str) -> Option<String> {
-    get_typed_pref::<String>(key).map(|value| value.trim().to_owned())
+    get_preference::<String>(key)
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_owned())
 }
 
 /// Reads a credential from secure storage, falling back to regular preferences when absent.
 fn get_secure_or_pref(key: &str) -> Option<String> {
-    if let Ok(resp) = get_secure(GetSecureRequest {
-        data: Some(PreferenceData {
-            key: key.into(),
-            value: None,
-        }),
-    }) && let Some(val) = resp
-        .data
-        .and_then(|data| cast_prefdata::<String>(data).ok().flatten())
-        .map(|s| s.trim().to_owned())
-        && !val.is_empty()
-    {
-        return Some(val);
+    if let Ok(Some(val)) = get_secure::<String>(key) {
+        let trimmed = val.trim().to_owned();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
     }
     get_trimmed_string_pref(key).filter(|val| !val.is_empty())
-}
-
-/// Deserializes a protobuf `PreferenceData` payload into `T`.
-fn cast_prefdata<T: DeserializeOwned>(prefs: PreferenceData) -> MoosyncResult<Option<T>> {
-    let value = prefs
-        .value
-        .map(google_value_to_serde)
-        .unwrap_or(JsonValue::Null);
-    if value.is_null() {
-        return Ok(None);
-    }
-    serde_json::from_value(value).map_err(|e| MoosyncError::String(e.to_string()))
 }

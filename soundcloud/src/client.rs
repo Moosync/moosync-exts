@@ -4,9 +4,7 @@ use std::sync::{LazyLock, Mutex};
 use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::{self},
-    extensions_proto::struct_proto::google::protobuf::{Value as ProtoValue, value::Kind},
     http::{self, HttpRequest, HttpResponse},
-    types::{PreferenceData, SetSecureRequest},
     warn,
 };
 use regex::Regex;
@@ -806,16 +804,11 @@ fn clean_opt(value: Option<String>) -> Option<String> {
 }
 
 fn persist_secure_string(key: &str, value: Option<&str>) {
-    let proto_value = value.map(|v| ProtoValue {
-        kind: Some(Kind::StringValue(v.to_string())),
-    });
-    if let Err(err) = api::set_secure(SetSecureRequest {
-        data: Some(PreferenceData {
-            key: key.to_string(),
-            value: proto_value,
-            ..Default::default()
-        }),
-    }) {
+    let res = match value {
+        Some(v) => api::set_secure(key, &v),
+        None => api::delete_secure(key),
+    };
+    if let Err(err) = res {
         warn!("Failed to persist secure SoundCloud key '{key}': {err:?}");
     }
 }
