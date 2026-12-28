@@ -14,7 +14,10 @@ use moosync_edk::{
 use crate::SubsonicExtension;
 use crate::cache_keys::{self, PLAYLIST_CACHE_TTL_SECS};
 use crate::mapper::{is_subsonic_song, song_raw_id};
-use crate::matching::{VIRTUAL_PREFIX, extract_subsonic_entity_id, strip_package_prefix};
+use crate::matching::{
+    VIRTUAL_PREFIX, extract_subsonic_entity_id, paginate_slice, strip_package_prefix,
+};
+use crate::provider::SONG_PAGE_SIZE;
 
 const ACTION_STAR_PREFIX: &str = "star:";
 const ACTION_UNSTAR_PREFIX: &str = "unstar:";
@@ -109,15 +112,17 @@ impl ContextMenu for SubsonicExtension {
             return Ok(ContextMenuActionResponse {});
         }
         if let Some(playlist_id) = action_id.strip_prefix(ACTION_REFRESH_PLAYLIST_PREFIX) {
-            let session = self.session.lock().unwrap();
+            let mut session = self.session.lock().unwrap();
             let songs = session
                 .fetch_playlist_songs(playlist_id)
                 .map_err(MoosyncError::String)?;
+            session.put_cached_song_list(format!("playlist:{playlist_id}"), songs.clone());
+            let (page, next_page_token) = paginate_slice(songs, 0, SONG_PAGE_SIZE);
             let cache_key =
                 cache_keys::playlist_songs(&session.cache_namespace(), playlist_id, None);
             let resp = RequestedPlaylistSongsResponse {
-                songs,
-                next_page_token: None,
+                songs: page,
+                next_page_token,
             };
             let _ = set_cache_with_ttl(&cache_key, &resp, Some(PLAYLIST_CACHE_TTL_SECS));
             return Ok(ContextMenuActionResponse {});

@@ -52,3 +52,13 @@ rust_test(
     edition = "2024",
     deps = [":url_parser"],
 )
+
+rust_test(
+    name = "pagination_test",
+    srcs = ["src/pagination.rs"],
+    edition = "2024",
+    deps = [
+        "@koel_crates//:serde",
+        "@koel_crates//:serde_json",
+    ],
+)

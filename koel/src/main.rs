@@ -22,6 +22,7 @@ use moosync_edk::{
 mod cache_keys;
 mod error;
 mod koel;
+mod pagination;
 mod url_parser;
 mod utils;
 
@@ -132,12 +133,14 @@ impl Provider for KoelExtension {
     ) -> MoosyncResult<RequestedPlaylistSongsResponse> {
         let id = req.id.replace("app.moosync.koel:", "");
         let cache_key = cache_keys::playlist_songs(&id, req.page_token.as_deref());
-        if let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key) {
+        if !req.refresh
+            && let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key)
+        {
             return Ok(cached);
         }
 
         let mut inner = self.inner.lock().unwrap();
-        let res = inner.get_playlist_content(&id, req.page_token)?;
+        let res = inner.get_playlist_content(&id, req.page_token, req.refresh)?;
         let resp = RequestedPlaylistSongsResponse {
             songs: res.songs,
             next_page_token: res.next_page_token,

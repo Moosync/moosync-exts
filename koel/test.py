@@ -1,4 +1,6 @@
 # pylint: disable=no-member,unused-import
+import json
+
 import core.types.protos.extensions_pb2 as pb
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
@@ -524,3 +526,183 @@ def test_search_koel_song_url_cache_miss(moounit: Moounit):
     assert len(ret.requested_search_result.songs) == 1
     assert ret.requested_search_result.songs[0].song.title == "Resolved Koel Song"
     assert ret.requested_search_result.songs[0].song.id == f"app.moosync.koel:{song_id}"
+
+
+def _make_koel_song_json(idx: int) -> dict:
+    return {
+        "id": f"song-{idx}",
+        "title": f"Koel Track {idx}",
+        "album_id": "alb-1",
+        "album_name": "Koel Album",
+        "artist_id": "art-1",
+        "artist_name": "Koel Artist",
+        "length": 180.0,
+    }
+
+
+def _mock_koel_get(moounit: Moounit, path: str, body_obj):
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[pb.HttpRequest(url=f"http://localhost/{path}", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=json.dumps(body_obj).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+
+def _mock_koel_cache_miss_and_set(moounit: Moounit, key: str):
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=key)),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(set_cache=pb.SetCacheRequest(key=key)),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+
+def test_playlist_songs_flat_pagination(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    playlist_id = "pl-big-1"
+    _mock_koel_cache_miss_and_set(moounit, f"playlist_songs:{playlist_id}:")
+    _mock_koel_cache_miss_and_set(moounit, f"playlist_songs:{playlist_id}:offset:100")
+    _mock_koel_get(
+        moounit,
+        f"api/playlists/{playlist_id}/songs",
+        [_make_koel_song_json(i) for i in range(105)],
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(id=playlist_id)
+        )
+    ).requested_playlist_songs
+    assert len(page1.songs) == 100
+    assert page1.songs[0].song.id == "app.moosync.koel:song-0"
+    assert page1.songs[99].song.id == "app.moosync.koel:song-99"
+    assert page1.next_page_token == "offset:100"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=playlist_id, page_token=page1.next_page_token
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page2.songs) == 5
+    assert page2.songs[0].song.id == "app.moosync.koel:song-100"
+    assert page2.next_page_token == ""
+
+
+def test_album_songs_flat_single_page_stops(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    album_id = "alb-flat-1"
+    _mock_koel_cache_miss_and_set(moounit, f"album_songs:{album_id}:")
+    _mock_koel_get(
+        moounit,
+        f"api/albums/{album_id}/songs?page=1",
+        [_make_koel_song_json(0), _make_koel_song_json(1)],
+    )
+
+    resp = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id=f"app.moosync.koel:{album_id}")
+            )
+        )
+    ).requested_album_songs
+    assert len(resp.songs) == 2
+    assert resp.next_page_token == ""
+
+
+def test_artist_songs_paginated_envelope(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    artist_id = "art-paged-1"
+    _mock_koel_cache_miss_and_set(moounit, f"artist_songs:{artist_id}:")
+    _mock_koel_cache_miss_and_set(moounit, f"artist_songs:{artist_id}:page:2")
+    _mock_koel_get(
+        moounit,
+        f"api/artists/{artist_id}/songs?page=1",
+        {
+            "data": [_make_koel_song_json(0), _make_koel_song_json(1)],
+            "meta": {"current_page": 1, "last_page": 2},
+        },
+    )
+    _mock_koel_get(
+        moounit,
+        f"api/artists/{artist_id}/songs?page=2",
+        {
+            "data": [_make_koel_song_json(2)],
+            "meta": {"current_page": 2, "last_page": 2},
+        },
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id=f"app.moosync.koel:{artist_id}")
+            )
+        )
+    ).requested_artist_songs
+    assert len(page1.songs) == 2
+    assert page1.next_page_token == "page:2"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id=f"app.moosync.koel:{artist_id}"),
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_artist_songs
+    assert len(page2.songs) == 1
+    assert page2.songs[0].song.id == "app.moosync.koel:song-2"
+    assert page2.next_page_token == ""
+
+
+def test_all_songs_respects_meta_last_page(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    _mock_koel_cache_miss_and_set(moounit, "playlist_songs:all_songs:")
+    _mock_koel_get(
+        moounit,
+        "api/songs?page=1",
+        {
+            "data": [_make_koel_song_json(0)],
+            "meta": {"current_page": 1, "last_page": 1},
+        },
+    )
+
+    resp = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(id="all_songs")
+        )
+    ).requested_playlist_songs
+    assert len(resp.songs) == 1
+    assert resp.next_page_token == ""

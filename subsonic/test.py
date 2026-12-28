@@ -1,4 +1,6 @@
-# pylint: disable=no-member,unused-import
+# pylint: disable=no-member,unused-import,too-many-lines
+import json
+
 import core.types.protos.extensions_pb2 as pb
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
@@ -757,3 +759,286 @@ def test_search_subsonic_url_cache_hit(moounit: Moounit):
     )
     assert len(ret.requested_search_result.albums) == 1
     assert ret.requested_search_result.albums[0].album_id == f"{PKG}:{ALBUM_1_ID}"
+
+
+def _mock_subsonic_get(
+    moounit: Moounit, endpoint: str, payload: dict, extra_query: str = ""
+):
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url=(
+                            f"{SERVER_URL}/rest/{endpoint}"
+                            f"?u=moosync&t=dummy&s=dummy&v=1.16.1&c=Moosync&f=json{extra_query}"
+                        ),
+                        method="GET",
+                        body=b"",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=json.dumps({"subsonic-response": payload}).encode(
+                                "utf-8"
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+
+def _mock_cache_miss_and_set(moounit: Moounit, key: str):
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=key)),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(set_cache=pb.SetCacheRequest(key=key)),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+
+def _make_subsonic_song_json(idx: int) -> dict:
+    return {
+        "id": f"s-{idx}",
+        "title": f"Track {idx}",
+        "artist": "Page Artist",
+        "album": "Page Album",
+        "duration": 180,
+        "isDir": False,
+        "track": idx + 1,
+    }
+
+
+def test_playlist_songs_pagination(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    playlist_id = "pl-paged-1"
+    ns = "bc69481174474a71"
+    _mock_cache_miss_and_set(moounit, f"subsonic:{ns}:playlist:{playlist_id}")
+    _mock_cache_miss_and_set(moounit, f"subsonic:{ns}:playlist:{playlist_id}:p:100")
+    _mock_subsonic_get(
+        moounit,
+        "getPlaylist",
+        {
+            "status": "ok",
+            "version": "1.16.1",
+            "playlist": {
+                "id": playlist_id,
+                "name": "Big Playlist",
+                "songCount": 105,
+                "entry": [_make_subsonic_song_json(i) for i in range(105)],
+            },
+        },
+        extra_query=f"&id={playlist_id}",
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"{PKG}:{playlist_id}"
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page1.songs) == 100
+    assert page1.songs[0].song.id == f"{PKG}:s-0"
+    assert page1.songs[99].song.id == f"{PKG}:s-99"
+    assert page1.next_page_token == "100"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"{PKG}:{playlist_id}",
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page2.songs) == 5
+    assert page2.songs[0].song.id == f"{PKG}:s-100"
+    assert page2.songs[4].song.id == f"{PKG}:s-104"
+    assert page2.next_page_token == ""
+
+
+def test_virtual_starred_pagination(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    ns = "bc69481174474a71"
+    _mock_cache_miss_and_set(moounit, f"subsonic:{ns}:playlist:__virtual__:starred")
+    _mock_cache_miss_and_set(
+        moounit, f"subsonic:{ns}:playlist:__virtual__:starred:p:100"
+    )
+    _mock_subsonic_get(
+        moounit,
+        "getStarred2",
+        {
+            "status": "ok",
+            "version": "1.16.1",
+            "starred2": {"song": [_make_subsonic_song_json(i) for i in range(103)]},
+        },
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"{PKG}:__virtual__:starred"
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page1.songs) == 100
+    assert page1.next_page_token == "100"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"{PKG}:__virtual__:starred",
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page2.songs) == 3
+    assert page2.next_page_token == ""
+
+
+def test_virtual_random_bounded_pagination(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=True)
+    for page_idx in range(4):
+        _mock_subsonic_get(
+            moounit,
+            "getRandomSongs",
+            {
+                "status": "ok",
+                "version": "1.16.1",
+                "randomSongs": {
+                    "song": [
+                        _make_subsonic_song_json(page_idx * 50 + i) for i in range(50)
+                    ]
+                },
+            },
+            extra_query="&size=50",
+        )
+
+    token = ""
+    expected_tokens = ["1", "2", "3", ""]
+    for expected_next in expected_tokens:
+        resp = moounit.send_command(
+            ExtensionCommand(
+                requested_playlist_songs=RequestedPlaylistSongsRequest(
+                    id=f"{PKG}:__virtual__:random",
+                    page_token=token if token else None,
+                )
+            )
+        ).requested_playlist_songs
+        assert len(resp.songs) == 50
+        assert resp.next_page_token == expected_next
+        token = resp.next_page_token
+
+
+def test_album_songs_pagination(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    album_id = "alb-paged-1"
+    ns = "bc69481174474a71"
+    _mock_cache_miss_and_set(moounit, f"subsonic:{ns}:album:{PKG}:{album_id}")
+    _mock_cache_miss_and_set(moounit, f"subsonic:{ns}:album:{PKG}:{album_id}:p:100")
+    _mock_subsonic_get(
+        moounit,
+        "getAlbum",
+        {
+            "status": "ok",
+            "version": "1.16.1",
+            "album": {
+                "id": album_id,
+                "name": "Big Album",
+                "song": [_make_subsonic_song_json(i) for i in range(102)],
+            },
+        },
+        extra_query=f"&id={album_id}",
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id=f"{PKG}:{album_id}", extension=PKG)
+            )
+        )
+    ).requested_album_songs
+    assert len(page1.songs) == 100
+    assert page1.next_page_token == "100"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id=f"{PKG}:{album_id}", extension=PKG),
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_album_songs
+    assert len(page2.songs) == 2
+    assert page2.next_page_token == ""
+
+
+def test_artist_songs_exact_album_page_boundary(moounit: Moounit):
+    _setup_self_contained_subsonic_entry(moounit, configured=True)
+    moounit.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    artist_id = "art-boundary-1"
+    ns = "bc69481174474a71"
+    _mock_cache_miss_and_set(moounit, f"subsonic:{ns}:artist:{PKG}:{artist_id}")
+    _mock_subsonic_get(
+        moounit,
+        "getArtist",
+        {
+            "status": "ok",
+            "version": "1.16.1",
+            "artist": {
+                "id": artist_id,
+                "name": "Five Album Artist",
+                "album": [{"id": f"alb-{i}", "name": f"Album {i}"} for i in range(5)],
+            },
+        },
+        extra_query=f"&id={artist_id}",
+    )
+    for i in range(5):
+        _mock_subsonic_get(
+            moounit,
+            "getAlbum",
+            {
+                "status": "ok",
+                "version": "1.16.1",
+                "album": {
+                    "id": f"alb-{i}",
+                    "name": f"Album {i}",
+                    "song": [_make_subsonic_song_json(i)],
+                },
+            },
+            extra_query=f"&id=alb-{i}",
+        )
+
+    resp = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id=f"{PKG}:{artist_id}", extension=PKG)
+            )
+        )
+    ).requested_artist_songs
+    assert len(resp.songs) == 5
+    assert resp.next_page_token == ""

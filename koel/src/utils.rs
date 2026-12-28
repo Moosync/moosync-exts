@@ -20,23 +20,6 @@ pub struct KoelSong {
     pub year: Option<serde_json::Value>,
 }
 
-/// Parse next_page_token from Option<String>, with a default value if parsing fails.
-pub fn parse_next_page_token(token: &Option<String>, default: u64) -> u64 {
-    token
-        .as_ref()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
-/// Generate a next_page_token as String, or None if there are no more pages.
-pub fn make_next_page_token(page: u64, has_more: bool) -> Option<String> {
-    if has_more {
-        Some((page + 1).to_string())
-    } else {
-        None
-    }
-}
-
 /// Parse a vector of Album from a serde_json::Value (usually from API response)
 pub fn parse_albums(value: &Value) -> Vec<Album> {
     value

@@ -180,6 +180,28 @@ pub fn next_offset_token(offset: usize, returned_count: usize, page_size: usize)
     }
 }
 
+/// Returns the next offset token when `offset + returned_count < total`.
+pub fn next_slice_token(offset: usize, returned_count: usize, total: usize) -> Option<String> {
+    let next = offset + returned_count;
+    (returned_count > 0 && next < total).then(|| next.to_string())
+}
+
+/// Slices a page out of `items` and returns the next offset token if more items remain.
+pub fn paginate_slice<T>(
+    mut items: Vec<T>,
+    offset: usize,
+    page_size: usize,
+) -> (Vec<T>, Option<String>) {
+    let total = items.len();
+    if page_size == 0 || offset >= total {
+        return (Vec::new(), None);
+    }
+    let end = (offset + page_size).min(total);
+    let page: Vec<T> = items.drain(offset..end).collect();
+    let next = next_slice_token(offset, page.len(), total);
+    (page, next)
+}
+
 /// Builds a deterministic audio-cache key independent of per-request Subsonic auth salts.
 pub fn build_stream_cache_key(
     song_id: &str,
@@ -338,6 +360,38 @@ mod tests {
         assert_eq!(parse_offset_token(Some("bad")), 0);
         assert_eq!(next_offset_token(0, 10, 10), Some("10".into()));
         assert_eq!(next_offset_token(10, 4, 10), None);
+    }
+
+    #[test]
+    fn next_slice_token_handles_exact_boundaries() {
+        assert_eq!(next_slice_token(0, 5, 5), None);
+        assert_eq!(next_slice_token(0, 5, 6), Some("5".into()));
+        assert_eq!(next_slice_token(5, 0, 10), None);
+        assert_eq!(next_slice_token(5, 5, 10), None);
+    }
+
+    #[test]
+    fn paginate_slice_splits_pages_accurately() {
+        assert_eq!(paginate_slice::<usize>(vec![], 0, 2), (vec![], None));
+        assert_eq!(paginate_slice(vec![1], 0, 2), (vec![1], None));
+        assert_eq!(paginate_slice(vec![1, 2], 0, 2), (vec![1, 2], None));
+
+        let items: Vec<usize> = (0..5).collect();
+        let (p1, t1) = paginate_slice(items.clone(), 0, 2);
+        assert_eq!(p1, vec![0, 1]);
+        assert_eq!(t1.as_deref(), Some("2"));
+
+        let (p2, t2) = paginate_slice(items.clone(), 2, 2);
+        assert_eq!(p2, vec![2, 3]);
+        assert_eq!(t2.as_deref(), Some("4"));
+
+        let (p3, t3) = paginate_slice(items.clone(), 4, 2);
+        assert_eq!(p3, vec![4]);
+        assert_eq!(t3, None);
+
+        let (oob, t_oob) = paginate_slice(items, 5, 2);
+        assert!(oob.is_empty());
+        assert_eq!(t_oob, None);
     }
 
     #[test]

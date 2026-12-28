@@ -14,16 +14,30 @@ export function playbackCacheKey(videoId: string): string {
   return `${PLAYBACK_PREFIX}${videoId}`;
 }
 
-export function playlistSongsCacheKey(playlistId: string): string {
-  return `${PLAYLIST_SONGS_PREFIX}${playlistId}`;
+function paginatedKey(prefix: string, id: string, pageToken?: string): string {
+  const trimmed = pageToken?.trim();
+  return trimmed ? `${prefix}${id}:p:${trimmed}` : `${prefix}${id}`;
 }
 
-export function artistSongsCacheKey(artistId: string): string {
-  return `${ARTIST_SONGS_PREFIX}${artistId}`;
+export function playlistSongsCacheKey(
+  playlistId: string,
+  pageToken?: string,
+): string {
+  return paginatedKey(PLAYLIST_SONGS_PREFIX, playlistId, pageToken);
 }
 
-export function albumSongsCacheKey(albumId: string): string {
-  return `${ALBUM_SONGS_PREFIX}${albumId}`;
+export function artistSongsCacheKey(
+  artistId: string,
+  pageToken?: string,
+): string {
+  return paginatedKey(ARTIST_SONGS_PREFIX, artistId, pageToken);
+}
+
+export function albumSongsCacheKey(
+  albumId: string,
+  pageToken?: string,
+): string {
+  return paginatedKey(ALBUM_SONGS_PREFIX, albumId, pageToken);
 }
 
 export function userPlaylistsCacheKey(): string {

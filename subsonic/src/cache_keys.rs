@@ -36,12 +36,10 @@ pub fn artist_songs(namespace: &str, artist_key: &str, page_token: Option<&str>)
     paginated_key(namespace, "artist", &normalized, page_token)
 }
 
-/// Returns the cache key for an album's tracks within `namespace`.
-pub fn album_songs(namespace: &str, album_key: &str) -> String {
-    format!(
-        "subsonic:{namespace}:album:{}",
-        album_key.trim().to_lowercase()
-    )
+/// Returns the cache key for an album's tracks within `namespace`, optionally scoped by `page_token`.
+pub fn album_songs(namespace: &str, album_key: &str, page_token: Option<&str>) -> String {
+    let normalized = album_key.trim().to_lowercase();
+    paginated_key(namespace, "album", &normalized, page_token)
 }
 
 /// Returns the cache key for a single song lookup by raw ID.

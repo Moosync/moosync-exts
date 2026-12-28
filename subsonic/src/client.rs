@@ -23,6 +23,7 @@ use crate::mapper::{
 use crate::matching::{build_stream_cache_key, fnv1a_hex};
 
 const UNCONFIGURED_MSG: &str = "Configure Server URL and credentials in extension settings";
+const MAX_PAGED_SONG_LISTS: usize = 4;
 
 pub struct SearchBundle {
     pub songs: Vec<Song>,
@@ -44,6 +45,7 @@ pub struct SubsonicSession {
     supports_song_lyrics: Option<bool>,
     pub status: ConnectionStatus,
     starred_ids: Option<HashSet<String>>,
+    paged_song_lists: Vec<(String, Vec<Song>)>,
 }
 
 impl SubsonicSession {
@@ -57,6 +59,26 @@ impl SubsonicSession {
             supports_song_lyrics: None,
             status: ConnectionStatus::Unconfigured(UNCONFIGURED_MSG.into()),
             starred_ids: None,
+            paged_song_lists: Vec::new(),
+        }
+    }
+
+    /// Returns a cached full song list used to slice subsequent offset pages.
+    pub fn get_cached_song_list(&self, key: &str) -> Option<&[Song]> {
+        self.paged_song_lists
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, songs)| songs.as_slice())
+    }
+
+    /// Stores a full song list in the bounded in-memory page cache.
+    pub fn put_cached_song_list(&mut self, key: String, songs: Vec<Song>) {
+        if let Some(pos) = self.paged_song_lists.iter().position(|(k, _)| k == &key) {
+            self.paged_song_lists.remove(pos);
+        }
+        self.paged_song_lists.push((key, songs));
+        if self.paged_song_lists.len() > MAX_PAGED_SONG_LISTS {
+            self.paged_song_lists.remove(0);
         }
     }
 
@@ -118,6 +140,7 @@ impl SubsonicSession {
         self.username = None;
         self.supports_song_lyrics = None;
         self.starred_ids = None;
+        self.paged_song_lists.clear();
         self.status = ConnectionStatus::Unconfigured(UNCONFIGURED_MSG.into());
     }
 
@@ -364,23 +387,24 @@ impl SubsonicSession {
         Ok(self.map_song_children(&children))
     }
 
-    /// Fetches a paginated slice of an artist's discography tracks and the album count fetched.
+    /// Fetches a paginated slice of an artist's discography tracks, fetched album count, and total albums.
     pub fn fetch_artist_songs_page(
         &self,
         artist_id: &str,
         offset: usize,
         page_size: usize,
-    ) -> Result<(Vec<Song>, usize), String> {
+    ) -> Result<(Vec<Song>, usize, usize), String> {
         let client = self.require_client()?;
         let artist = block_on(client.get_artist(artist_id))
             .map_err(|e| format_subsonic_error(&e))?;
-        let slice_end = (offset + page_size).min(artist.album.len());
+        let total_albums = artist.album.len();
+        let slice_end = (offset + page_size).min(total_albums);
         if offset >= slice_end {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, total_albums));
         }
         let slice = &artist.album[offset..slice_end];
         let songs = self.fetch_songs_for_albums(slice, &format!("artist {artist_id}"));
-        Ok((songs, slice.len()))
+        Ok((songs, slice.len(), total_albums))
     }
 
     /// Fetches top songs for an artist name.

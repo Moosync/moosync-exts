@@ -41,6 +41,15 @@ import {
 } from "./model";
 import { classifyQuery, YoutubeUrlTarget } from "./url_parser";
 import {
+  decodePageToken,
+  extractAlbumNextToken,
+  extractArtistShelfNextToken,
+  extractMusicPlaylistNextToken,
+  extractYtmBrowseContinuation,
+  extractYtPlaylistContinuation,
+  extractYtPlaylistNextToken,
+} from "./pagination";
+import {
   albumSongsCacheKey,
   artistSongsCacheKey,
   playbackCacheKey,
@@ -836,33 +845,113 @@ class YoutubeJsExtension {
     }
   }
 
-  private async fetchPlaylistFromUrl(playlistId: string): Promise<Song[]> {
-    if (!this.innertube) return [];
+  private async fetchYtmContinuationPage(
+    rawToken: string,
+  ): Promise<{ songs: Song[]; nextPageToken?: string }> {
+    if (!this.innertube) return { songs: [] };
+    const page = await this.innertube.actions.execute("/browse", {
+      client: "YTMUSIC",
+      continuation: rawToken,
+      parse: true,
+    });
+    const { items, nextPageToken } = extractYtmBrowseContinuation(page);
+    return {
+      songs: extractMusicPlaylistSongs(items),
+      nextPageToken,
+    };
+  }
+
+  private async fetchYtContinuationPage(
+    rawToken: string,
+  ): Promise<{ songs: Song[]; nextPageToken?: string }> {
+    if (!this.innertube) return { songs: [] };
+    const page = await this.innertube.actions.execute("/browse", {
+      continuation: rawToken,
+      parse: true,
+    });
+    const { items, nextPageToken } = extractYtPlaylistContinuation(page);
+    return {
+      songs: extractYtPlaylistSongs(items),
+      nextPageToken,
+    };
+  }
+
+  private async fetchPlaylistPage(
+    playlistId: string,
+    pageToken?: string,
+  ): Promise<{ songs: Song[]; nextPageToken?: string }> {
+    if (!this.innertube) return { songs: [] };
+    if (pageToken) {
+      const decoded = decodePageToken(pageToken);
+      if (!decoded) return { songs: [] };
+      return decoded.kind === "ytm"
+        ? this.fetchYtmContinuationPage(decoded.token)
+        : this.fetchYtContinuationPage(decoded.token);
+    }
     try {
       const musicPlaylist = await this.innertube.music.getPlaylist(playlistId);
-      return extractMusicPlaylistSongs(musicPlaylist.items);
+      return {
+        songs: extractMusicPlaylistSongs(musicPlaylist.items),
+        nextPageToken: extractMusicPlaylistNextToken(musicPlaylist),
+      };
     } catch {
       try {
         const ytPlaylist = await this.innertube.getPlaylist(playlistId);
-        return extractYtPlaylistSongs(ytPlaylist.items);
+        return {
+          songs: extractYtPlaylistSongs(ytPlaylist.items),
+          nextPageToken: extractYtPlaylistNextToken(ytPlaylist),
+        };
       } catch {
-        return [];
+        return { songs: [] };
       }
     }
   }
 
-  private async fetchArtistSongs(artistId: string): Promise<Song[]> {
-    if (!this.innertube) return [];
+  private async fetchArtistSongsPage(
+    artistId: string,
+    pageToken?: string,
+  ): Promise<{ songs: Song[]; nextPageToken?: string }> {
+    if (!this.innertube) return { songs: [] };
+    if (pageToken) {
+      const decoded = decodePageToken(pageToken);
+      if (decoded?.kind !== "ytm") return { songs: [] };
+      return this.fetchYtmContinuationPage(decoded.token);
+    }
     const ytArtist = await this.innertube.music.getArtist(artistId);
     try {
       const songsShelf = await ytArtist.getAllSongs();
       if (songsShelf) {
-        return extractShelfSongs(songsShelf.contents);
+        return {
+          songs: extractShelfSongs(songsShelf.contents),
+          nextPageToken: extractArtistShelfNextToken(songsShelf),
+        };
       }
     } catch {
       // Fall through to sections
     }
-    return extractArtistSectionSongs(ytArtist.sections);
+    return { songs: extractArtistSectionSongs(ytArtist.sections) };
+  }
+
+  private async fetchAlbumSongsPage(
+    albumId: string,
+    pageToken?: string,
+  ): Promise<{ songs: Song[]; nextPageToken?: string }> {
+    if (!this.innertube) return { songs: [] };
+    if (pageToken) {
+      const decoded = decodePageToken(pageToken);
+      if (decoded?.kind !== "ytm") return { songs: [] };
+      return this.fetchYtmContinuationPage(decoded.token);
+    }
+    const ytAlbum = await this.innertube.music.getAlbum(albumId);
+    const songs: Song[] = [];
+    for (const item of ytAlbum.contents) {
+      const parsed = parseSong(item);
+      if (parsed) songs.push(parsed);
+    }
+    return {
+      songs,
+      nextPageToken: extractAlbumNextToken(ytAlbum),
+    };
   }
 
   private async getHomeFeedRecommendations(): Promise<Song[]> {
@@ -1531,13 +1620,14 @@ class YoutubeJsExtension {
       return new OauthCallbackResponse();
     });
 
-    api.on("requestedPlaylistSongs", async ({ id, refresh }) => {
+    api.on("requestedPlaylistSongs", async ({ id, pageToken, refresh }) => {
       await this.ensureReady();
       if (!this.innertube || !id) {
         return new RequestedPlaylistSongsResponse();
       }
       const playlistId = extractPlaylistId(id);
-      const cacheKey = playlistSongsCacheKey(playlistId);
+      const normalizedToken = pageToken?.trim() || undefined;
+      const cacheKey = playlistSongsCacheKey(playlistId, normalizedToken);
       if (!refresh) {
         const cached = await api.getCache(
           cacheKey,
@@ -1548,9 +1638,13 @@ class YoutubeJsExtension {
         }
       }
       try {
-        const songs = await this.fetchPlaylistFromUrl(playlistId);
+        const { songs, nextPageToken } = await this.fetchPlaylistPage(
+          playlistId,
+          normalizedToken,
+        );
         const resp = new RequestedPlaylistSongsResponse({
           songs,
+          nextPageToken,
         });
         if (songs.length > 0) {
           await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
@@ -1562,21 +1656,26 @@ class YoutubeJsExtension {
       }
     });
 
-    api.on("requestedArtistSongs", async ({ artist }) => {
+    api.on("requestedArtistSongs", async ({ artist, pageToken }) => {
       await this.ensureReady();
       if (!this.innertube || !artist?.artistId) {
         return new RequestedArtistSongsResponse();
       }
       const artistId = sanitizeId(artist.artistId);
-      const cacheKey = artistSongsCacheKey(artistId);
+      const normalizedToken = pageToken?.trim() || undefined;
+      const cacheKey = artistSongsCacheKey(artistId, normalizedToken);
       const cached = await api.getCache(cacheKey, RequestedArtistSongsResponse);
       if (cached) {
         return cached;
       }
       try {
-        const songs = await this.fetchArtistSongs(artistId);
+        const { songs, nextPageToken } = await this.fetchArtistSongsPage(
+          artistId,
+          normalizedToken,
+        );
         const resp = new RequestedArtistSongsResponse({
           songs,
+          nextPageToken,
         });
         if (songs.length > 0) {
           await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
@@ -1588,21 +1687,24 @@ class YoutubeJsExtension {
       }
     });
 
-    api.on("requestedAlbumSongs", async ({ album }) => {
+    api.on("requestedAlbumSongs", async ({ album, pageToken }) => {
       await this.ensureReady();
       if (!this.innertube || !album?.albumId) {
         return new RequestedAlbumSongsResponse();
       }
       const albumId = sanitizeId(album.albumId);
-      const cacheKey = albumSongsCacheKey(albumId);
+      const normalizedToken = pageToken?.trim() || undefined;
+      const cacheKey = albumSongsCacheKey(albumId, normalizedToken);
       const cached = await api.getCache(cacheKey, RequestedAlbumSongsResponse);
       if (cached) {
         return cached;
       }
       try {
-        const ytAlbum = await this.innertube.music.getAlbum(albumId);
-        const songs = ytAlbum.contents.map(parseSong).filter(Boolean);
-        const resp = new RequestedAlbumSongsResponse({ songs });
+        const { songs, nextPageToken } = await this.fetchAlbumSongsPage(
+          albumId,
+          normalizedToken,
+        );
+        const resp = new RequestedAlbumSongsResponse({ songs, nextPageToken });
         if (songs.length > 0) {
           await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
         }

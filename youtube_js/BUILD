@@ -14,6 +14,7 @@ js_extension(
         "src/cache_keys.ts",
         "src/index.ts",
         "src/model.ts",
+        "src/pagination.ts",
         "src/po_token.ts",
         "src/url_parser.ts",
     ],

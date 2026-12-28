@@ -35,15 +35,19 @@ use crate::mapper::{COVER_SIZE_HIGH, is_exact_song_match, is_subsonic_song, song
 use crate::matching::{
     EXT_COVER_URL_PREFIX, PACKAGE_NAME, VIRTUAL_ALL_SONGS, VIRTUAL_FREQUENT, VIRTUAL_HIGHEST,
     VIRTUAL_NEWEST, VIRTUAL_RANDOM, VIRTUAL_RECENT, VIRTUAL_STARRED, extract_subsonic_entity_id,
-    next_offset_token, normalize_text, parse_offset_token, strip_package_prefix,
+    next_offset_token, next_slice_token, normalize_text, paginate_slice, parse_offset_token,
+    strip_package_prefix,
 };
 use crate::recommendations::{
     MAX_RECOMMENDATIONS, RecommendationCollector, build_analytics_seeds, history_fingerprint,
     load_top_genre_names, sample_diverse_seeds,
 };
 
+pub(crate) const SONG_PAGE_SIZE: usize = 100;
 const VIRTUAL_ALBUM_PAGE_SIZE: usize = 10;
 const ARTIST_ALBUM_PAGE_SIZE: usize = 5;
+const RANDOM_PAGE_SIZE: usize = 50;
+const RANDOM_MAX_PAGES: usize = 4;
 const MAX_RECOMMENDATION_SEEDS: usize = 5;
 
 /// Builds the list of virtual smart playlists backed by Subsonic list endpoints.
@@ -393,12 +397,18 @@ impl Provider for SubsonicExtension {
         }
 
         if raw_id == VIRTUAL_RANDOM {
+            let page = parse_offset_token(req.page_token.as_deref());
+            if page >= RANDOM_MAX_PAGES {
+                return Ok(RequestedPlaylistSongsResponse::default());
+            }
             let songs = session
-                .fetch_random_songs(50, None)
+                .fetch_random_songs(RANDOM_PAGE_SIZE, None)
                 .map_err(MoosyncError::String)?;
+            let next_page_token = (songs.len() >= RANDOM_PAGE_SIZE && page + 1 < RANDOM_MAX_PAGES)
+                .then(|| (page + 1).to_string());
             return Ok(RequestedPlaylistSongsResponse {
                 songs,
-                next_page_token: None,
+                next_page_token,
             });
         }
 
@@ -410,14 +420,33 @@ impl Provider for SubsonicExtension {
             return Ok(cached);
         }
 
+        let offset = parse_offset_token(req.page_token.as_deref());
         let resp = if raw_id == VIRTUAL_STARRED {
-            let songs = session.fetch_starred_songs().map_err(MoosyncError::String)?;
+            let mem_key = "playlist:__virtual__:starred";
+            let songs = if offset > 0 && !req.refresh {
+                match session.get_cached_song_list(mem_key) {
+                    Some(cached) => cached.to_vec(),
+                    None => {
+                        let fetched = session
+                            .fetch_starred_songs()
+                            .map_err(MoosyncError::String)?;
+                        session.put_cached_song_list(mem_key.to_owned(), fetched.clone());
+                        fetched
+                    }
+                }
+            } else {
+                let fetched = session
+                    .fetch_starred_songs()
+                    .map_err(MoosyncError::String)?;
+                session.put_cached_song_list(mem_key.to_owned(), fetched.clone());
+                fetched
+            };
+            let (page, next_page_token) = paginate_slice(songs, offset, SONG_PAGE_SIZE);
             RequestedPlaylistSongsResponse {
-                songs,
-                next_page_token: None,
+                songs: page,
+                next_page_token,
             }
         } else if let Some(list_type) = virtual_album_list_type(raw_id) {
-            let offset = parse_offset_token(req.page_token.as_deref());
             let (songs, album_count) = session
                 .fetch_album_list_songs(list_type, VIRTUAL_ALBUM_PAGE_SIZE, offset)
                 .map_err(MoosyncError::String)?;
@@ -427,12 +456,29 @@ impl Provider for SubsonicExtension {
                 next_page_token,
             }
         } else {
-            let songs = session
-                .fetch_playlist_songs(raw_id)
-                .map_err(MoosyncError::String)?;
+            let mem_key = format!("playlist:{raw_id}");
+            let songs = if offset > 0 && !req.refresh {
+                match session.get_cached_song_list(&mem_key) {
+                    Some(cached) => cached.to_vec(),
+                    None => {
+                        let fetched = session
+                            .fetch_playlist_songs(raw_id)
+                            .map_err(MoosyncError::String)?;
+                        session.put_cached_song_list(mem_key, fetched.clone());
+                        fetched
+                    }
+                }
+            } else {
+                let fetched = session
+                    .fetch_playlist_songs(raw_id)
+                    .map_err(MoosyncError::String)?;
+                session.put_cached_song_list(mem_key, fetched.clone());
+                fetched
+            };
+            let (page, next_page_token) = paginate_slice(songs, offset, SONG_PAGE_SIZE);
             RequestedPlaylistSongsResponse {
-                songs,
-                next_page_token: None,
+                songs: page,
+                next_page_token,
             }
         };
 
@@ -446,7 +492,7 @@ impl Provider for SubsonicExtension {
         req: RequestedArtistSongsRequest,
     ) -> MoosyncResult<RequestedArtistSongsResponse> {
         let artist = req.artist.ok_or("No artist provided")?;
-        let session = self.session.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
         if !session.is_connected() {
             return Err("Not connected to a Subsonic server".into());
         }
@@ -465,24 +511,38 @@ impl Provider for SubsonicExtension {
 
         let offset = parse_offset_token(req.page_token.as_deref());
         let resp = if let Some(artist_id) = resolve_subsonic_artist_id(&session, &artist) {
-            let (songs, fetched_albums) = session
+            let (songs, fetched_albums, total_albums) = session
                 .fetch_artist_songs_page(&artist_id, offset, ARTIST_ALBUM_PAGE_SIZE)
                 .map_err(MoosyncError::String)?;
-            let next_page_token =
-                next_offset_token(offset, fetched_albums, ARTIST_ALBUM_PAGE_SIZE);
+            let next_page_token = next_slice_token(offset, fetched_albums, total_albums);
             RequestedArtistSongsResponse {
                 songs,
                 next_page_token,
             }
-        } else if let Some(name) = artist.artist_name.as_deref().filter(|n| !n.trim().is_empty())
-            && offset == 0
-        {
-            let songs = session
-                .fetch_top_songs(name, 50)
-                .map_err(MoosyncError::String)?;
+        } else if let Some(name) = artist.artist_name.as_deref().filter(|n| !n.trim().is_empty()) {
+            let mem_key = format!("artist_top:{}", name.trim().to_lowercase());
+            let songs = if offset > 0 {
+                match session.get_cached_song_list(&mem_key) {
+                    Some(cached) => cached.to_vec(),
+                    None => {
+                        let fetched = session
+                            .fetch_top_songs(name, 50)
+                            .map_err(MoosyncError::String)?;
+                        session.put_cached_song_list(mem_key, fetched.clone());
+                        fetched
+                    }
+                }
+            } else {
+                let fetched = session
+                    .fetch_top_songs(name, 50)
+                    .map_err(MoosyncError::String)?;
+                session.put_cached_song_list(mem_key, fetched.clone());
+                fetched
+            };
+            let (page, next_page_token) = paginate_slice(songs, offset, SONG_PAGE_SIZE);
             RequestedArtistSongsResponse {
-                songs,
-                next_page_token: None,
+                songs: page,
+                next_page_token,
             }
         } else {
             RequestedArtistSongsResponse::default()
@@ -500,7 +560,7 @@ impl Provider for SubsonicExtension {
         req: RequestedAlbumSongsRequest,
     ) -> MoosyncResult<RequestedAlbumSongsResponse> {
         let album = req.album.ok_or("No album provided")?;
-        let session = self.session.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
         if !session.is_connected() {
             return Err("Not connected to a Subsonic server".into());
         }
@@ -511,21 +571,42 @@ impl Provider for SubsonicExtension {
             .filter(|id| !id.is_empty())
             .or(album.album_name.as_deref())
             .ok_or("Album has no ID or name")?;
-        let cache_key = cache_keys::album_songs(&session.cache_namespace(), album_key);
+        let cache_key =
+            cache_keys::album_songs(&session.cache_namespace(), album_key, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedAlbumSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let songs = match resolve_subsonic_album_id(&session, &album) {
-            Some(album_id) => session
-                .fetch_album_songs(&album_id)
-                .map_err(MoosyncError::String)?,
-            None => Vec::new(),
+        let offset = parse_offset_token(req.page_token.as_deref());
+        let (songs, next_page_token) = match resolve_subsonic_album_id(&session, &album) {
+            Some(album_id) => {
+                let mem_key = format!("album:{album_id}");
+                let all_songs = if offset > 0 {
+                    match session.get_cached_song_list(&mem_key) {
+                        Some(cached) => cached.to_vec(),
+                        None => {
+                            let fetched = session
+                                .fetch_album_songs(&album_id)
+                                .map_err(MoosyncError::String)?;
+                            session.put_cached_song_list(mem_key, fetched.clone());
+                            fetched
+                        }
+                    }
+                } else {
+                    let fetched = session
+                        .fetch_album_songs(&album_id)
+                        .map_err(MoosyncError::String)?;
+                    session.put_cached_song_list(mem_key, fetched.clone());
+                    fetched
+                };
+                paginate_slice(all_songs, offset, SONG_PAGE_SIZE)
+            }
+            None => (Vec::new(), None),
         };
 
         let resp = RequestedAlbumSongsResponse {
             songs,
-            next_page_token: None,
+            next_page_token,
         };
         if !resp.songs.is_empty() {
             let _ = set_cache_with_ttl(&cache_key, &resp, Some(ALBUM_CACHE_TTL_SECS));

@@ -1651,3 +1651,515 @@ def test_search_youtube_urls_cache_hit(moounit: Moounit):
             )
         )
         assert check(ret.requested_search_result)
+
+
+def _setup_unauth_yt_entry(moounit: Moounit):
+    moounit.expect_command(
+        MainCommand(register_oauth=RegisterOauthRequest(url="app.moosync.youtube.js")),
+        MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="youtube_oauth_tokens"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(key="youtube_oauth_tokens")
+            )
+        ),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(
+                    id="youtube",
+                    name="YouTube",
+                    package_name="app.moosync.youtube_js",
+                    bg_color="#FF0000",
+                    logged_in=False,
+                )
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+    moounit.call_entry()
+    moounit.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    moounit.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+
+
+def _ytm_list_item(video_id: str, title: str, artist: str = "Test Artist") -> dict:
+    return {
+        "musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": video_id},
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                {
+                                    "text": title,
+                                    "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                            "videoId": video_id,
+                                            "watchEndpointMusicSupportedConfigs": {
+                                                "watchEndpointMusicConfig": {
+                                                    "musicVideoType": (
+                                                        "MUSIC_VIDEO_TYPE_ATV"
+                                                    )
+                                                }
+                                            },
+                                        }
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {"runs": [{"text": artist}]}
+                    }
+                },
+            ],
+            "fixedColumns": [
+                {
+                    "musicResponsiveListItemFixedColumnRenderer": {
+                        "text": {"runs": [{"text": "3:00"}]}
+                    }
+                }
+            ],
+        }
+    }
+
+
+def _yt_playlist_video(video_id: str, title: str, length_secs: str = "180") -> dict:
+    return {
+        "playlistVideoRenderer": {
+            "videoId": video_id,
+            "title": {
+                "runs": [{"text": title}],
+                "accessibility": {"accessibilityData": {"label": title}},
+            },
+            "shortBylineText": {"runs": [{"text": "Test Channel"}]},
+            "lengthSeconds": length_secs,
+            "thumbnail": {
+                "thumbnails": [
+                    {
+                        "url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                        "width": 480,
+                        "height": 360,
+                    }
+                ]
+            },
+        }
+    }
+
+
+def _mock_yt_browse(moounit: Moounit, body_obj: dict):
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(body_obj).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+
+def _mock_yt_cache_miss_and_set(moounit: Moounit, key: str):
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=key)),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(set_cache=SetCacheRequest(key=key)),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+
+def test_playlist_songs_pagination(moounit: Moounit):
+    _setup_unauth_yt_entry(moounit)
+    pl_id = "PLPAGEDTEST123"
+    tok = "YTM_PL_CONT_TOKEN_2"
+    _mock_yt_cache_miss_and_set(moounit, f"playlist_songs:{pl_id}")
+    _mock_yt_cache_miss_and_set(moounit, f"playlist_songs:{pl_id}:p:ytm:{tok}")
+    _mock_yt_browse(
+        moounit,
+        {
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "musicPlaylistShelfRenderer": {
+                                        "playlistId": pl_id,
+                                        "contents": [
+                                            _ytm_list_item(
+                                                "vidPage1aaa", "Playlist Track 1"
+                                            )
+                                        ],
+                                        "continuations": [
+                                            {
+                                                "nextContinuationData": {
+                                                    "continuation": tok
+                                                }
+                                            }
+                                        ],
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+    )
+    _mock_yt_browse(
+        moounit,
+        {
+            "continuationContents": {
+                "musicPlaylistShelfContinuation": {
+                    "contents": [_ytm_list_item("vidPage2bbb", "Playlist Track 2")]
+                }
+            }
+        },
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"youtube-playlist:{pl_id}"
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page1.songs) == 1
+    assert page1.songs[0].song.id == "app.moosync.youtube.js:youtube:vidPage1aaa"
+    assert page1.next_page_token == f"ytm:{tok}"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"youtube-playlist:{pl_id}",
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page2.songs) == 1
+    assert page2.songs[0].song.id == "app.moosync.youtube.js:youtube:vidPage2bbb"
+    assert page2.next_page_token == ""
+
+
+def test_playlist_songs_yt_fallback_pagination(moounit: Moounit):
+    _setup_unauth_yt_entry(moounit)
+    pl_id = "PLYTFALLBACK12"
+    tok = "YT_PL_CONT_TOKEN_2"
+    _mock_yt_cache_miss_and_set(moounit, f"playlist_songs:{pl_id}")
+    _mock_yt_cache_miss_and_set(moounit, f"playlist_songs:{pl_id}:p:yt:{tok}")
+    moounit.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="music browse failed")]
+            )
+        ),
+        times=1,
+    )
+    continuation_item = {
+        "continuationItemRenderer": {
+            "trigger": "CONTINUATION_TRIGGER_ON_ITEM_SHOWN",
+            "continuationEndpoint": {
+                "continuationCommand": {
+                    "token": tok,
+                    "request": "CONTINUATION_REQUEST_TYPE_BROWSE",
+                }
+            },
+        }
+    }
+    _mock_yt_browse(
+        moounit,
+        {
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "itemSectionRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistVideoListRenderer": {
+                                                                "playlistId": pl_id,
+                                                                "contents": [
+                                                                    _yt_playlist_video(
+                                                                        "ytVid1aaaaa",
+                                                                        "YT Video 1",
+                                                                    ),
+                                                                    continuation_item,
+                                                                ],
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    _mock_yt_browse(
+        moounit,
+        {
+            "onResponseReceivedActions": [
+                {
+                    "appendContinuationItemsAction": {
+                        "continuationItems": [
+                            _yt_playlist_video("ytVid2bbbbb", "YT Video 2")
+                        ]
+                    }
+                }
+            ]
+        },
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"youtube-playlist:{pl_id}"
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page1.songs) == 1
+    assert page1.songs[0].song.id == "app.moosync.youtube.js:youtube:ytVid1aaaaa"
+    assert page1.next_page_token == f"yt:{tok}"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_playlist_songs=RequestedPlaylistSongsRequest(
+                id=f"youtube-playlist:{pl_id}",
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_playlist_songs
+    assert len(page2.songs) == 1
+    assert page2.songs[0].song.id == "app.moosync.youtube.js:youtube:ytVid2bbbbb"
+    assert page2.next_page_token == ""
+
+
+def test_artist_songs_pagination(moounit: Moounit):
+    _setup_unauth_yt_entry(moounit)
+    artist_id = "UCPAGEDARTIST123"
+    tok = "YTM_ART_CONT_TOKEN_2"
+    _mock_yt_cache_miss_and_set(moounit, f"artist_songs:{artist_id}")
+    _mock_yt_cache_miss_and_set(moounit, f"artist_songs:{artist_id}:p:ytm:{tok}")
+    _mock_yt_browse(
+        moounit,
+        {
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "musicShelfRenderer": {
+                                                    "title": {
+                                                        "runs": [{"text": "Top songs"}]
+                                                    },
+                                                    "bottomEndpoint": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "VLARTTOP1"
+                                                        }
+                                                    },
+                                                    "contents": [
+                                                        _ytm_list_item(
+                                                            "artVid1aaaa",
+                                                            "Artist Track 1",
+                                                        )
+                                                    ],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    continuation_item = {
+        "continuationItemRenderer": {
+            "trigger": "CONTINUATION_TRIGGER_ON_ITEM_PRESCAN_VISIBLE",
+            "continuationEndpoint": {
+                "continuationCommand": {
+                    "token": tok,
+                    "request": "CONTINUATION_REQUEST_TYPE_BROWSE",
+                }
+            },
+        }
+    }
+    _mock_yt_browse(
+        moounit,
+        {
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [
+                        {
+                            "tabRenderer": {
+                                "content": {
+                                    "sectionListRenderer": {
+                                        "contents": [
+                                            {
+                                                "musicPlaylistShelfRenderer": {
+                                                    "playlistId": "VLARTTOP1",
+                                                    "contents": [
+                                                        _ytm_list_item(
+                                                            "artVid1aaaa",
+                                                            "Artist Track 1",
+                                                        ),
+                                                        continuation_item,
+                                                    ],
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    _mock_yt_browse(
+        moounit,
+        {
+            "continuationContents": {
+                "musicPlaylistShelfContinuation": {
+                    "contents": [_ytm_list_item("artVid2bbbb", "Artist Track 2")]
+                }
+            }
+        },
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id=f"youtube-artist:{artist_id}")
+            )
+        )
+    ).requested_artist_songs
+    assert len(page1.songs) == 1
+    assert page1.songs[0].song.id == "app.moosync.youtube.js:youtube:artVid1aaaa"
+    assert page1.next_page_token == f"ytm:{tok}"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_artist_songs=RequestedArtistSongsRequest(
+                artist=Artist(artist_id=f"youtube-artist:{artist_id}"),
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_artist_songs
+    assert len(page2.songs) == 1
+    assert page2.songs[0].song.id == "app.moosync.youtube.js:youtube:artVid2bbbb"
+    assert page2.next_page_token == ""
+
+
+def test_album_songs_pagination(moounit: Moounit):
+    _setup_unauth_yt_entry(moounit)
+    album_id = "MPREb_PAGEDALB1"
+    tok = "YTM_ALB_CONT_TOKEN_2"
+    _mock_yt_cache_miss_and_set(moounit, f"album_songs:{album_id}")
+    _mock_yt_cache_miss_and_set(moounit, f"album_songs:{album_id}:p:ytm:{tok}")
+    _mock_yt_browse(
+        moounit,
+        {
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "musicShelfRenderer": {
+                                        "contents": [
+                                            _ytm_list_item(
+                                                "albVid1aaaa", "Album Track 1"
+                                            )
+                                        ],
+                                        "continuations": [
+                                            {
+                                                "nextContinuationData": {
+                                                    "continuation": tok
+                                                }
+                                            }
+                                        ],
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
+    )
+    _mock_yt_browse(
+        moounit,
+        {
+            "continuationContents": {
+                "musicShelfContinuation": {
+                    "contents": [_ytm_list_item("albVid2bbbb", "Album Track 2")]
+                }
+            }
+        },
+    )
+
+    page1 = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id=f"youtube-album:{album_id}")
+            )
+        )
+    ).requested_album_songs
+    assert len(page1.songs) == 1
+    assert page1.songs[0].song.id == "app.moosync.youtube.js:youtube:albVid1aaaa"
+    assert page1.next_page_token == f"ytm:{tok}"
+
+    page2 = moounit.send_command(
+        ExtensionCommand(
+            requested_album_songs=RequestedAlbumSongsRequest(
+                album=Album(album_id=f"youtube-album:{album_id}"),
+                page_token=page1.next_page_token,
+            )
+        )
+    ).requested_album_songs
+    assert len(page2.songs) == 1
+    assert page2.songs[0].song.id == "app.moosync.youtube.js:youtube:albVid2bbbb"
+    assert page2.next_page_token == ""

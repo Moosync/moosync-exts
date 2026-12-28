@@ -10,21 +10,21 @@ use serde_json::{Value, json};
 use std::default::Default;
 
 use crate::error::KoelError;
+use crate::pagination::{
+    KOEL_SLICE_PAGE_SIZE, KoelPageToken, PaginatedEnvelope, SongListResponse,
+    paginate_flat_songs, parse_koel_page_token,
+};
 use crate::utils::{
-    KoelSong, make_next_page_token, parse_albums, parse_artists, parse_next_page_token,
-    parse_playlists, parse_queryable_songs,
+    KoelSong, parse_albums, parse_artists, parse_playlists, parse_queryable_songs,
 };
 
-#[derive(Debug, Clone, serde::Deserialize)]
-struct SongsResponse {
-    data: Vec<KoelSong>,
-    // Optionally: links, meta, etc.
-}
+const MAX_PAGED_SONG_LISTS: usize = 4;
 
 pub struct KoelClient {
     pub token: Option<String>,
     pub koel_url: String,
     username: Option<String>,
+    paged_song_lists: Vec<(String, Vec<Song>)>,
 }
 
 impl Default for KoelClient {
@@ -135,6 +135,7 @@ impl KoelClient {
             token: None,
             username: None,
             koel_url,
+            paged_song_lists: Vec::new(),
         };
         if let Err(e) = s.login_and_get_token() {
             info!("Error getting token {}", e);
@@ -387,26 +388,106 @@ impl KoelClient {
         }))
     }
 
+    fn get_cached_song_list(&self, key: &str) -> Option<&[Song]> {
+        self.paged_song_lists
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, songs)| songs.as_slice())
+    }
+
+    fn put_cached_song_list(&mut self, key: String, songs: Vec<Song>) {
+        if let Some(pos) = self.paged_song_lists.iter().position(|(k, _)| k == &key) {
+            self.paged_song_lists.remove(pos);
+        }
+        self.paged_song_lists.push((key, songs));
+        if self.paged_song_lists.len() > MAX_PAGED_SONG_LISTS {
+            self.paged_song_lists.remove(0);
+        }
+    }
+
+    fn fetch_song_collection(
+        &mut self,
+        cache_key: &str,
+        base_path: &str,
+        include_page_on_first: bool,
+        page_token: Option<String>,
+        refresh: bool,
+        err: KoelError,
+    ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
+        let parsed = parse_koel_page_token(page_token.as_deref());
+        let (url, current_page, slice_offset) = match parsed {
+            KoelPageToken::Offset(offset) => {
+                if !refresh
+                    && let Some(cached) = self.get_cached_song_list(cache_key)
+                {
+                    let (songs, next_page_token) =
+                        paginate_flat_songs(cached.to_vec(), offset, KOEL_SLICE_PAGE_SIZE);
+                    return Ok(RequestedPlaylistSongsResponse {
+                        songs,
+                        next_page_token,
+                    });
+                }
+                let url = if include_page_on_first {
+                    format!("{base_path}?page=1")
+                } else {
+                    base_path.to_string()
+                };
+                (url, 1, offset)
+            }
+            KoelPageToken::First => {
+                let url = if include_page_on_first {
+                    format!("{base_path}?page=1")
+                } else {
+                    base_path.to_string()
+                };
+                (url, 1, 0)
+            }
+            KoelPageToken::ServerPage(page) => (format!("{base_path}?page={page}"), page, 0),
+        };
+
+        let resp: SongListResponse<KoelSong> =
+            self.send_json_request(reqwest::Method::GET, &url, true, None, err)?;
+        match resp {
+            SongListResponse::Paginated(envelope) => {
+                let has_more = envelope.has_more();
+                let songs: Vec<Song> = envelope
+                    .data
+                    .iter()
+                    .map(|ks| self.map_koel_song(ks))
+                    .collect();
+                let next_page_token = has_more.then(|| format!("page:{}", current_page + 1));
+                Ok(RequestedPlaylistSongsResponse {
+                    songs,
+                    next_page_token,
+                })
+            }
+            SongListResponse::Flat(koel_songs) => {
+                let all_songs: Vec<Song> =
+                    koel_songs.iter().map(|ks| self.map_koel_song(ks)).collect();
+                self.put_cached_song_list(cache_key.to_string(), all_songs.clone());
+                let (songs, next_page_token) =
+                    paginate_flat_songs(all_songs, slice_offset, KOEL_SLICE_PAGE_SIZE);
+                Ok(RequestedPlaylistSongsResponse {
+                    songs,
+                    next_page_token,
+                })
+            }
+        }
+    }
+
     pub fn get_songs_by_album_id(
         &mut self,
         album_id: &str,
         next_page_token: Option<String>,
     ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
-        let page = parse_next_page_token(&next_page_token, 1);
-        let url = format!("api/albums/{album_id}/songs?page={page}");
-        let koel_songs: Vec<KoelSong> = self.send_json_request(
-            reqwest::Method::GET,
-            &url,
+        self.fetch_song_collection(
+            &format!("album:{album_id}"),
+            &format!("api/albums/{album_id}/songs"),
             true,
-            None,
-            KoelError::SearchFailure,
-        )?;
-        let songs: Vec<Song> = koel_songs.iter().map(|ks| self.map_koel_song(ks)).collect();
-        let next_page_token = make_next_page_token(page, !songs.is_empty());
-        Ok(RequestedPlaylistSongsResponse {
-            songs,
             next_page_token,
-        })
+            false,
+            KoelError::SearchFailure,
+        )
     }
 
     pub fn get_songs_by_artist_id(
@@ -414,21 +495,14 @@ impl KoelClient {
         artist_id: &str,
         next_page_token: Option<String>,
     ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
-        let page = parse_next_page_token(&next_page_token, 1);
-        let url = format!("api/artists/{artist_id}/songs?page={page}");
-        let koel_songs: Vec<KoelSong> = self.send_json_request(
-            reqwest::Method::GET,
-            &url,
+        self.fetch_song_collection(
+            &format!("artist:{artist_id}"),
+            &format!("api/artists/{artist_id}/songs"),
             true,
-            None,
-            KoelError::SearchFailure,
-        )?;
-        let songs: Vec<Song> = koel_songs.iter().map(|ks| self.map_koel_song(ks)).collect();
-        let next_page_token = make_next_page_token(page, !songs.is_empty());
-        Ok(RequestedPlaylistSongsResponse {
-            songs,
             next_page_token,
-        })
+            false,
+            KoelError::SearchFailure,
+        )
     }
 
     pub fn sync_account(&self) -> Result<(), KoelError> {
@@ -465,6 +539,7 @@ impl KoelClient {
                 }),
             });
             self.token = None;
+            self.paged_song_lists.clear();
             self.sync_account()?;
             return Ok("".into());
         }
@@ -504,50 +579,48 @@ impl KoelClient {
         &mut self,
         playlist_id: &str,
         next_page_token: Option<String>,
+        refresh: bool,
     ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
         if playlist_id == "all_songs" {
             return self.get_all_songs(next_page_token);
         }
 
-        let url = format!("api/playlists/{playlist_id}/songs");
-        let koel_songs: Vec<KoelSong> = self.send_json_request(
-            reqwest::Method::GET,
-            &url,
-            true,
-            None,
+        self.fetch_song_collection(
+            &format!("playlist:{playlist_id}"),
+            &format!("api/playlists/{playlist_id}/songs"),
+            false,
+            next_page_token,
+            refresh,
             KoelError::PlaylistContentError,
-        )?;
-        let songs = koel_songs.iter().map(|ks| self.map_koel_song(ks)).collect();
-
-        Ok(RequestedPlaylistSongsResponse {
-            songs,
-            next_page_token: None,
-        })
+        )
     }
 
     pub fn get_all_songs(
         &mut self,
         next_page_token: Option<String>,
     ) -> Result<RequestedPlaylistSongsResponse, KoelError> {
-        // Extract current page from next_page_token, default to 1
-        let page = parse_next_page_token(&next_page_token, 1);
+        let page = match parse_koel_page_token(next_page_token.as_deref()) {
+            KoelPageToken::ServerPage(p) => p,
+            _ => 1,
+        };
 
         info!("Got page {}, {:?}", page, next_page_token);
 
         let url = format!("api/songs?page={page}");
-        let songs_response: SongsResponse = self.send_json_request(
+        let songs_response: PaginatedEnvelope<KoelSong> = self.send_json_request(
             reqwest::Method::GET,
             &url,
             true,
             None,
             KoelError::SearchFailure,
         )?;
+        let has_more = songs_response.has_more();
         let songs: Vec<Song> = songs_response
             .data
             .iter()
             .map(|ks| self.map_koel_song(ks))
             .collect();
-        let next_page_token = make_next_page_token(page, !songs.is_empty());
+        let next_page_token = has_more.then(|| format!("page:{}", page + 1));
         Ok(RequestedPlaylistSongsResponse {
             songs,
             next_page_token,
