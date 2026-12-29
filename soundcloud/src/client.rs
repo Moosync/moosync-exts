@@ -515,6 +515,19 @@ impl SoundcloudClient {
         http::batch_request(&requests)
     }
 
+    pub fn search_tracks(&self, query: &str, limit: usize) -> MoosyncResult<Vec<ScTrack>> {
+        let limit_str = limit.to_string();
+        let page: ScPaginatedResponse<ScTrack> = self.api_get_with_retry(
+            &format!("{API_BASE}/search/tracks"),
+            &[("q", query), ("limit", &limit_str), ("offset", "0")],
+        )?;
+        Ok(page
+            .collection
+            .into_iter()
+            .filter(is_playable_in_search)
+            .collect())
+    }
+
     pub fn get_track(&self, track_id: i64) -> MoosyncResult<ScTrack> {
         let ids_str = track_id.to_string();
         let tracks: Vec<ScTrack> =
@@ -639,17 +652,22 @@ impl SoundcloudClient {
 
     pub fn resolve_playback(&self, track_id: i64) -> MoosyncResult<ResolvedPlayback> {
         let track = self.get_track(track_id)?;
-        if is_blocked_track(&track) {
+        self.resolve_track_playback(&track)
+    }
+
+    pub fn resolve_track_playback(&self, track: &ScTrack) -> MoosyncResult<ResolvedPlayback> {
+        let track_id = track.id;
+        if is_blocked_track(track) {
             return Err(MoosyncError::String(format!(
                 "SoundCloud track {track_id} is geo-blocked or unavailable"
             )));
         }
-        if is_snipped_track(&track) {
+        if is_snipped_track(track) {
             return Err(MoosyncError::String(format!(
                 "SoundCloud Go+ preview track (SNIP) {track_id} cannot be streamed in full"
             )));
         }
-        let candidates = ranked_playable_transcodings(&track);
+        let candidates = ranked_playable_transcodings(track);
         let best = candidates.first().copied().ok_or_else(|| {
             MoosyncError::String(format!(
                 "SoundCloud track {track_id} has no playable stream"
@@ -657,25 +675,25 @@ impl SoundcloudClient {
         })?;
 
         if !is_ctr_drm_transcoding(best) {
-            let media_resp = self.resolve_media_url(&track, best)?;
+            let media_resp = self.resolve_media_url(track, best)?;
             return Ok(ResolvedPlayback {
                 url: media_resp.url,
-                duration_ms: effective_duration_ms(&track, false),
+                duration_ms: effective_duration_ms(track, false),
                 decryption_key: None,
             });
         }
 
-        match self.resolve_ctr_drm_playback(&track, best) {
+        match self.resolve_ctr_drm_playback(track, best) {
             Ok(resolved) => Ok(resolved),
             Err(drm_err) => {
-                if let Some(fallback) = select_unencrypted_transcoding(&track) {
+                if let Some(fallback) = select_unencrypted_transcoding(track) {
                     warn!(
                         "SoundCloud DRM resolution failed for track {track_id} ({drm_err:?}); falling back to unencrypted stream"
                     );
-                    let media_resp = self.resolve_media_url(&track, fallback)?;
+                    let media_resp = self.resolve_media_url(track, fallback)?;
                     return Ok(ResolvedPlayback {
                         url: media_resp.url,
-                        duration_ms: effective_duration_ms(&track, false),
+                        duration_ms: effective_duration_ms(track, false),
                         decryption_key: None,
                     });
                 }

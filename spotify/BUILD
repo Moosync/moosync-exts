@@ -324,6 +324,7 @@ rust_extension(
         PROVIDER_SCOPES.ARTIST_SONGS,
         PROVIDER_SCOPES.ALBUM_SONGS,
         PROVIDER_SCOPES.RECOMMENDATIONS,
+        PROVIDER_SCOPES.PLAYBACK_DETAILS,
         PROVIDER_SCOPES.PLAYER_PROVIDER,
         PROVIDER_SCOPES.PLAYER_DATA_EVENTS,
         PROVIDER_SCOPES.PLAYER_UI_EVENTS,
@@ -518,6 +519,22 @@ rust_test(
     srcs = ["tests/guidance_test.rs"],
     edition = "2024",
     deps = [":guidance_helper"],
+)
+
+rust_library(
+    name = "spotify_matching",
+    srcs = ["src/matching.rs"],
+    edition = "2024",
+    deps = [
+        "@spotify_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "matching_test",
+    srcs = ["tests/matching_test.rs"],
+    edition = "2024",
+    deps = [":spotify_matching"],
 )
 
 rust_library(

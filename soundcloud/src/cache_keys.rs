@@ -8,6 +8,7 @@ const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 const PLAYBACK_PREFIX: &str = "playback:";
 const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
 const DRM_KEY_PREFIX: &str = "drm_key:";
+const FALLBACK_TRACK_PREFIX: &str = "fallback_track:";
 
 pub fn search(query: &str, authenticated: bool) -> String {
     let prefix = if authenticated {
@@ -54,4 +55,8 @@ pub fn playback_offline(track_id: i64) -> String {
 
 pub fn drm_key_secure(track_id: i64) -> String {
     format!("{DRM_KEY_PREFIX}{track_id}")
+}
+
+pub fn fallback_track(query: &str) -> String {
+    format!("{FALLBACK_TRACK_PREFIX}{}", query.trim().to_lowercase())
 }

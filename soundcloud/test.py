@@ -1,4 +1,4 @@
-# pylint: disable=no-member,unused-import
+# pylint: disable=no-member,unused-import,too-many-lines
 import json
 import os
 import sys
@@ -8,6 +8,7 @@ import pytest
 import core.types.protos.extensions_pb2 as pb
 import core.types.protos.preferences_pb2 as pref_pb
 from core.types.protos.songs_pb2 import Album, Artist, InnerSong, SearchResult, Song
+from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Value
 from moounit import Moounit
 
@@ -845,3 +846,312 @@ def test_playback_details_offline_hydrates_drm_key_from_secure(entry: Moounit):
     assert resp.url == "https://example.com/sc_track.m3u8"
     assert resp.cache_key == "soundcloud:987654"
     assert resp.decryption_key == "cafebabe00112233"
+
+
+def test_playback_details_fallback_search_by_artist_and_title(entry: Moounit):
+    client_id = "0123456789abcdef0123456789abcdef"
+    entry.replay_ignore(
+        request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_cache=pb.GetCacheRequest(key="fallback_track:wildfire fairlane")
+        ),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(get_network_status=pb.GetNetworkStatusRequest()),
+        pb.MainCommandResponse(
+            get_network_status=pb.GetNetworkStatusResponse(is_online=True)
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[pb.HttpRequest(url="https://soundcloud.com", method="GET")]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=(
+                                b'<script src="https://a-v2.sndcdn.com/assets/'
+                                b'app.js"></script>'
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url="https://a-v2.sndcdn.com/assets/app.js", method="GET"
+                    )
+                ]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=f'client_id:"{client_id}"'.encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    search_url = (
+        f"https://api-v2.soundcloud.com/search/tracks"
+        f"?q={quote('Wildfire Fairlane', safe='')}&limit=15&offset=0&client_id={client_id}"
+    )
+    transcoding_url = (
+        "https://api-v2.soundcloud.com/media/"
+        "soundcloud:tracks:5550002/12345/stream/progressive"
+    )
+    search_payload = {
+        "collection": [
+            {
+                "id": 5550001,
+                "title": "Wildfire (Remix)",
+                "duration": 217000,
+                "policy": "ALLOW",
+                "user": {"id": 1, "username": "Fairlane"},
+                "media": {
+                    "transcodings": [
+                        {
+                            "url": "https://api-v2.soundcloud.com/media/remix/stream/progressive",
+                            "preset": "mp3_1_0",
+                            "quality": "sq",
+                            "snipped": False,
+                            "format": {
+                                "protocol": "progressive",
+                                "mime_type": "audio/mpeg",
+                            },
+                        }
+                    ]
+                },
+            },
+            {
+                "id": 5550003,
+                "title": "Wildfire",
+                "duration": 30000,
+                "policy": "SNIP",
+                "user": {"id": 1, "username": "Fairlane"},
+                "media": {"transcodings": []},
+            },
+            {
+                "id": 5550002,
+                "title": "Wildfire",
+                "duration": 217000,
+                "policy": "ALLOW",
+                "track_authorization": "auth_tok",
+                "user": {"id": 1, "username": "Fairlane"},
+                "media": {
+                    "transcodings": [
+                        {
+                            "url": transcoding_url,
+                            "preset": "mp3_1_0",
+                            "quality": "sq",
+                            "snipped": False,
+                            "format": {
+                                "protocol": "progressive",
+                                "mime_type": "audio/mpeg",
+                            },
+                        }
+                    ]
+                },
+            },
+        ]
+    }
+    entry.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[pb.HttpRequest(url=search_url, method="GET")]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=json.dumps(search_payload).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    media_url = f"{transcoding_url}?track_authorization=auth_tok&client_id={client_id}"
+    entry.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[pb.HttpRequest(url=media_url, method="GET")]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=json.dumps(
+                                {"url": "https://cf-media.sndcdn.com/wildfire.mp3"}
+                            ).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(system_time=pb.SystemTimeRequest()),
+        pb.MainCommandResponse(system_time=pb.SystemTimeResponse(timestamp=1700000000)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_cache=pb.SetCacheRequest(key="fallback_track:wildfire fairlane")
+        ),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(set_cache=pb.SetCacheRequest(key="playback:5550002")),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(set_cache=pb.SetCacheRequest(key="playback_offline:5550002")),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_secure=pb.SetSecureRequest(
+                data=pb.PreferenceData(key="drm_key:5550002")
+            )
+        ),
+        pb.MainCommandResponse(set_secure=pb.SetSecureResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            playback_details_requested=pb.PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.tidal:track:92712705",
+                        title="Wildfire",
+                        extension="app.moosync.tidal",
+                        duration=Duration(seconds=217),
+                    ),
+                    artists=[
+                        Artist(artist_name="Fairlane"),
+                        Artist(artist_name="Nevve"),
+                    ],
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "https://cf-media.sndcdn.com/wildfire.mp3"
+    assert resp.duration.seconds == 217
+    assert resp.cache_key == "soundcloud:5550002"
+    assert resp.HasField("expires_at")
+
+
+def test_playback_details_fallback_offline_cache_hit(entry: Moounit):
+    cached_json = json.dumps(
+        {
+            "url": "https://cf-media.sndcdn.com/wildfire_cached.m3u8",
+            "cache_key": "soundcloud:5550002",
+        }
+    ).encode("utf-8")
+    entry.expect_command(
+        pb.MainCommand(
+            get_cache=pb.GetCacheRequest(key="fallback_track:wildfire fairlane")
+        ),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse(data=b"5550002")),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(get_network_status=pb.GetNetworkStatusRequest()),
+        pb.MainCommandResponse(
+            get_network_status=pb.GetNetworkStatusResponse(is_online=False)
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(get_cache=pb.GetCacheRequest(key="playback_offline:5550002")),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_secure=pb.GetSecureRequest(
+                data=pb.PreferenceData(key="drm_key:5550002")
+            )
+        ),
+        pb.MainCommandResponse(
+            get_secure=pb.GetSecureResponse(
+                data=pb.PreferenceData(
+                    key="drm_key:5550002",
+                    value=Value(string_value="deadbeef00112233"),
+                )
+            )
+        ),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            playback_details_requested=pb.PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.tidal:track:92712705",
+                        title="Wildfire",
+                        extension="app.moosync.tidal",
+                    ),
+                    artists=[Artist(artist_name="Fairlane")],
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "https://cf-media.sndcdn.com/wildfire_cached.m3u8"
+    assert resp.cache_key == "soundcloud:5550002"
+    assert resp.decryption_key == "deadbeef00112233"
+
+
+def test_playback_details_foreign_without_title_rejected(entry: Moounit):
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            pb.ExtensionCommand(
+                playback_details_requested=pb.PlaybackDetailsRequestedRequest(
+                    song=Song(
+                        song=InnerSong(
+                            id="app.moosync.tidal:track:92712705",
+                            extension="app.moosync.tidal",
+                        )
+                    )
+                )
+            )
+        )
+    assert "without title" in str(exc_info.value)

@@ -17,8 +17,8 @@ use moosync_edk::{
         RegisterUserPreferenceRequest, RequestedAlbumSongsRequest, RequestedAlbumSongsResponse,
         RequestedArtistSongsRequest, RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
-        RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest, Timestamp,
-        WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
+        RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest, Song,
+        Timestamp, WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
     },
     warn,
 };
@@ -28,6 +28,7 @@ mod cache_keys;
 mod client;
 mod convert;
 mod drm;
+mod matching;
 mod models;
 mod url_parser;
 
@@ -35,13 +36,16 @@ use auth::{
     OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, extract_token_from_text,
     extract_tokens_from_cookies,
 };
-use client::{SoundcloudClient, webview_user_agent};
+use client::{ResolvedPlayback, SoundcloudClient, webview_user_agent};
 use convert::{
     sc_playlist_to_album, sc_playlist_to_playlist, sc_track_to_song, sc_user_to_artist,
 };
+use matching::{
+    TrackMatchCandidate, build_fallback_search_query, extract_own_track_id, rank_fallback_matches,
+};
 use models::{
-    LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN, parse_sc_id,
-    resolve_artist_name,
+    LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN,
+    effective_duration_ms, parse_sc_id, resolve_artist_name,
 };
 use url_parser::{SoundcloudQuery, classify_query};
 
@@ -123,6 +127,178 @@ impl SoundcloudExtension {
             .filter(|r| !r.url.is_empty())?;
         resp.decryption_key = Self::get_secure_string(&cache_keys::drm_key_secure(track_id));
         Some(resp)
+    }
+
+    fn build_playback_response(
+        track_id: i64,
+        resolved: ResolvedPlayback,
+    ) -> PlaybackDetailsRequestedResponse {
+        let expires_at = Self::current_unix_secs().map(|now| Timestamp {
+            seconds: now + PLAYBACK_EXPIRY_SECS,
+            nanos: 0,
+        });
+        PlaybackDetailsRequestedResponse {
+            duration: Some(duration_to_proto(Duration::from_millis(
+                resolved.duration_ms,
+            ))),
+            url: resolved.url,
+            decryption_key: resolved.decryption_key,
+            expires_at,
+            cache_key: Some(format!("soundcloud:{track_id}")),
+        }
+    }
+
+    fn resolve_own_playback(
+        &self,
+        track_id: i64,
+    ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
+        if !is_online() {
+            return Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
+                .ok_or_else(|| {
+                    MoosyncError::String(
+                        "Offline and no cached SoundCloud playback details found".to_string(),
+                    )
+                });
+        }
+
+        if let Some(cached) = Self::load_cached_playback(track_id, &cache_keys::playback(track_id))
+        {
+            return Ok(cached);
+        }
+
+        let resolved = match self.client.resolve_playback(track_id) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if let Some(offline) =
+                    Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
+                {
+                    return Ok(offline);
+                }
+                return Err(err);
+            }
+        };
+
+        let resp = Self::build_playback_response(track_id, resolved);
+        Self::save_playback_cache(track_id, &resp);
+        Ok(resp)
+    }
+
+    fn resolve_fallback_playback(
+        &self,
+        song: &Song,
+    ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
+        let inner = song
+            .song
+            .as_ref()
+            .ok_or_else(|| MoosyncError::String("Missing song details".to_string()))?;
+        let artists: Vec<&str> = song
+            .artists
+            .iter()
+            .filter_map(|artist| artist.artist_name.as_deref())
+            .collect();
+        let query = build_fallback_search_query(inner.title.as_deref(), &artists).ok_or_else(
+            || MoosyncError::String("Cannot resolve non-SoundCloud song without title".to_string()),
+        )?;
+
+        let fallback_key = cache_keys::fallback_track(&query);
+        let cached_track_id = get_cache::<i64>(&fallback_key).ok().flatten();
+
+        if !is_online() {
+            if let Some(track_id) = cached_track_id
+                && let Some(cached) =
+                    Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
+            {
+                return Ok(cached);
+            }
+            return Err(MoosyncError::String(
+                "Offline and no cached SoundCloud playback details found".to_string(),
+            ));
+        }
+
+        if let Some(track_id) = cached_track_id {
+            if let Some(cached) =
+                Self::load_cached_playback(track_id, &cache_keys::playback(track_id))
+            {
+                return Ok(cached);
+            }
+            if let Ok(resolved) = self.client.resolve_playback(track_id) {
+                let resp = Self::build_playback_response(track_id, resolved);
+                Self::save_playback_cache(track_id, &resp);
+                return Ok(resp);
+            }
+        }
+
+        let tracks = match self.client.search_tracks(&query, 15) {
+            Ok(tracks) => tracks,
+            Err(err) => {
+                if let Some(track_id) = cached_track_id
+                    && let Some(offline) = Self::load_cached_playback(
+                        track_id,
+                        &cache_keys::playback_offline(track_id),
+                    )
+                {
+                    return Ok(offline);
+                }
+                return Err(err);
+            }
+        };
+
+        let candidates: Vec<TrackMatchCandidate> = tracks
+            .iter()
+            .map(|track| TrackMatchCandidate {
+                id: track.id,
+                title: track.title.clone(),
+                artist: track
+                    .user
+                    .as_ref()
+                    .and_then(resolve_artist_name)
+                    .unwrap_or_default(),
+                duration_ms: Some(effective_duration_ms(track, false)),
+            })
+            .collect();
+
+        let matched_ids = rank_fallback_matches(
+            inner.title.as_deref().unwrap_or_default(),
+            &artists,
+            inner.duration.as_ref().map(|d| d.seconds),
+            &candidates,
+        );
+        if matched_ids.is_empty() {
+            return Err(MoosyncError::String(
+                "No matching SoundCloud track found".to_string(),
+            ));
+        }
+
+        let mut last_err = None;
+        for track_id in matched_ids {
+            let Some(track) = tracks.iter().find(|t| t.id == track_id) else {
+                continue;
+            };
+            match self.client.resolve_track_playback(track) {
+                Ok(resolved) => {
+                    let resp = Self::build_playback_response(track.id, resolved);
+                    if let Err(err) = set_cache_with_ttl(&fallback_key, &track.id, None) {
+                        error!(
+                            "Failed to save fallback track cache for '{query}': {:?}",
+                            err
+                        );
+                    }
+                    Self::save_playback_cache(track.id, &resp);
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    warn!(
+                        "Matched SoundCloud fallback track {} failed playback resolution: {:?}",
+                        track.id, err
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            MoosyncError::String("No matching SoundCloud track found".to_string())
+        }))
     }
 
     fn get_secure_string(key: &str) -> Option<String> {
@@ -358,56 +534,39 @@ impl Provider for SoundcloudExtension {
         &self,
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
-        let raw_id = req
+        let song = req
             .song
-            .and_then(|s| s.song)
-            .and_then(|inner| inner.id)
-            .ok_or_else(|| MoosyncError::String("Missing song id".to_string()))?;
-        let track_id = parse_sc_id(&raw_id).map_err(MoosyncError::String)?;
+            .ok_or_else(|| MoosyncError::String("Missing song".to_string()))?;
+        let inner = song
+            .song
+            .as_ref()
+            .ok_or_else(|| MoosyncError::String("Missing song details".to_string()))?;
 
-        if !is_online() {
-            return Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
-                .ok_or_else(|| {
-                    MoosyncError::String(
-                        "Offline and no cached SoundCloud playback details found".to_string(),
-                    )
-                });
-        }
-
-        if let Some(cached) =
-            Self::load_cached_playback(track_id, &cache_keys::playback(track_id))
+        if let Some(track_id) =
+            extract_own_track_id(inner.id.as_deref(), inner.extension.as_deref())
         {
-            return Ok(cached);
+            return self.resolve_own_playback(track_id);
         }
 
-        let resolved = match self.client.resolve_playback(track_id) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                if let Some(offline) =
-                    Self::load_cached_playback(track_id, &cache_keys::playback_offline(track_id))
-                {
-                    return Ok(offline);
-                }
-                return Err(err);
-            }
-        };
+        let is_malformed_own = inner
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(PACKAGE_PREFIX))
+            || inner.extension.as_deref() == Some(ACCOUNT_PACKAGE_NAME);
+        let has_title = inner
+            .title
+            .as_deref()
+            .is_some_and(|title| !title.trim().is_empty());
+        if is_malformed_own && !has_title {
+            let raw_id = inner.id.as_deref().unwrap_or_default();
+            return Err(MoosyncError::String(
+                parse_sc_id(raw_id)
+                    .err()
+                    .unwrap_or_else(|| format!("Invalid SoundCloud ID '{raw_id}'")),
+            ));
+        }
 
-        let expires_at = Self::current_unix_secs().map(|now| Timestamp {
-            seconds: now + PLAYBACK_EXPIRY_SECS,
-            nanos: 0,
-        });
-
-        let resp = PlaybackDetailsRequestedResponse {
-            duration: Some(duration_to_proto(Duration::from_millis(
-                resolved.duration_ms,
-            ))),
-            url: resolved.url,
-            decryption_key: resolved.decryption_key,
-            expires_at,
-            cache_key: Some(format!("soundcloud:{track_id}")),
-        };
-        Self::save_playback_cache(track_id, &resp);
-        Ok(resp)
+        self.resolve_fallback_playback(&song)
     }
 
     fn requested_playlists(

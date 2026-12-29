@@ -22,6 +22,7 @@ mod cache_keys;
 mod config;
 mod errors;
 mod guidance;
+mod matching;
 mod official_api;
 mod pagination;
 mod provider;
@@ -60,6 +61,68 @@ impl SpotifyExtension {
 
 moosync_edk::impl_default_traits!(SpotifyExtension: PlayerEvents, DatabaseEvents, ContextMenu);
 
+impl SpotifyExtension {
+    pub(crate) fn is_soloist_ready(&self, allow_start_pairing: bool) -> bool {
+        if !self.is_premium() {
+            warn!("soloist not ready: user is not premium");
+            return false;
+        }
+
+        if self.soloist_player.has_provision_failure() {
+            return false;
+        }
+
+        if self.soloist_player.has_session_lock_conflict() {
+            warn!("soloist not ready: blocked by another running session");
+            return false;
+        }
+
+        if self.soloist_player.has_daemon_failure() {
+            warn!("soloist not ready: daemon previously failed");
+            return false;
+        }
+
+        if !self.soloist_player.is_paired() {
+            if !allow_start_pairing {
+                return false;
+            }
+            if self.soloist_player.has_pairing_failure() {
+                warn!("can_play: soloist pairing previously failed");
+                return false;
+            }
+            let api_key = load_soloist_api_key();
+            if api_key.is_empty() {
+                self.soloist_player.mark_daemon_failed();
+                return false;
+            }
+            let paired = self.soloist_player.poll_pairing_status().unwrap_or(false);
+            if paired {
+                if let Err(err) = self.soloist_player.start_soloist(true, &api_key) {
+                    error!("start_soloist failed: {}", err);
+                    self.update_soloist_status();
+                    return false;
+                }
+                self.update_soloist_status();
+                return self.soloist_player.is_running();
+            }
+            if !self.soloist_player.has_pairing_failure()
+                && let Err(err) = self.soloist_player.start_pairing_mode(true, &api_key)
+            {
+                error!("start_pairing_mode failed: {}", err);
+            }
+            self.update_soloist_status();
+            return false;
+        }
+
+        if !self.soloist_player.is_running_or_pairing_handoff() {
+            warn!("soloist not ready: process is not running");
+            return false;
+        }
+
+        true
+    }
+}
+
 impl PlayerProvider for SpotifyExtension {
     fn can_play(&self, req: CanPlayRequest) -> MoosyncResult<CanPlayResponse> {
         info!("can_play called for src: {}", req.src);
@@ -77,62 +140,9 @@ impl PlayerProvider for SpotifyExtension {
             return Ok(CanPlayResponse { can_play: false });
         }
 
-        if !self.is_premium() {
-            warn!("can_play: user is not premium");
-            return Ok(CanPlayResponse { can_play: false });
-        }
-
-        if self.soloist_player.has_provision_failure() {
-            return Ok(CanPlayResponse { can_play: false });
-        }
-
-        if self.soloist_player.has_session_lock_conflict() {
-            warn!("can_play: soloist blocked by another running session");
-            return Ok(CanPlayResponse { can_play: false });
-        }
-
-        if self.soloist_player.has_daemon_failure() {
-            warn!("can_play: soloist daemon previously failed");
-            return Ok(CanPlayResponse { can_play: false });
-        }
-
-        if !self.soloist_player.is_paired() {
-            if self.soloist_player.has_pairing_failure() {
-                warn!("can_play: soloist pairing previously failed");
-                return Ok(CanPlayResponse { can_play: false });
-            }
-            let api_key = load_soloist_api_key();
-            if api_key.is_empty() {
-                self.soloist_player.mark_daemon_failed();
-                return Ok(CanPlayResponse { can_play: false });
-            }
-            let paired = self.soloist_player.poll_pairing_status().unwrap_or(false);
-            if paired {
-                if let Err(err) = self.soloist_player.start_soloist(true, &api_key) {
-                    error!("start_soloist failed: {}", err);
-                    self.update_soloist_status();
-                    return Ok(CanPlayResponse { can_play: false });
-                }
-                self.update_soloist_status();
-                return Ok(CanPlayResponse {
-                    can_play: self.soloist_player.is_running(),
-                });
-            }
-            if !self.soloist_player.has_pairing_failure()
-                && let Err(err) = self.soloist_player.start_pairing_mode(true, &api_key)
-            {
-                error!("start_pairing_mode failed: {}", err);
-            }
-            self.update_soloist_status();
-            return Ok(CanPlayResponse { can_play: false });
-        }
-
-        if !self.soloist_player.is_running_or_pairing_handoff() {
-            warn!("can_play: soloist process is not running");
-            return Ok(CanPlayResponse { can_play: false });
-        }
-
-        Ok(CanPlayResponse { can_play: true })
+        Ok(CanPlayResponse {
+            can_play: self.is_soloist_ready(true),
+        })
     }
 
     fn player_load_track(

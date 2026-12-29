@@ -12,12 +12,15 @@ from core.types.protos.extensions_pb2 import (
     ExtensionAccountDetail,
     ExtensionCommand,
     ExtensionCommandResponse,
+    ExtensionProviderScope,
     GetCacheRequest,
     GetAnalyticsRequest,
     GetAnalyticsResponse,
     GetCacheResponse,
     GetListeningHistoryRequest,
     GetListeningHistoryResponse,
+    GetNetworkStatusRequest,
+    GetNetworkStatusResponse,
     GetPreferenceRequest,
     GetPreferenceResponse,
     GetProcessStatusRequest,
@@ -38,6 +41,7 @@ from core.types.protos.extensions_pb2 import (
     NotifyPlayerEventResponse,
     OauthCallbackRequest,
     PerformAccountLoginRequest,
+    PlaybackDetailsRequestedRequest,
     PlayerEvent,
     PlayerLoadTrackRequest,
     PlayerLoadTrackResponse,
@@ -516,8 +520,9 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
 
 
 def test_get_provider_scopes(entry: Moounit):
-    scopes = list(entry.manifest.scopes)
-    assert len(scopes) == 11
+    scopes = [s.scope for s in entry.manifest.scopes]
+    assert len(scopes) == 12
+    assert ExtensionProviderScope.PLAYBACK_DETAILS in scopes
 
 
 def test_can_play_non_spotify(entry: Moounit):
@@ -5086,3 +5091,282 @@ def test_search_playlist_url_via_spotapi(moounit: Moounit):
         ret.requested_search_result.playlists[0].playlist_id
         == "app.moosync.spotify:spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
     )
+
+
+def _sample_official_track(
+    track_id: str,
+    title: str,
+    artist_name: str,
+    album_name: str,
+    duration_ms: int,
+) -> dict:
+    return {
+        "album": {
+            "album_type": "single",
+            "artists": [
+                {
+                    "external_urls": {"spotify": "https://open.spotify.com/artist/a1"},
+                    "href": "https://api.spotify.com/v1/artists/a1",
+                    "id": "a1",
+                    "name": artist_name,
+                    "type": "artist",
+                    "uri": "spotify:artist:a1",
+                }
+            ],
+            "available_markets": ["US"],
+            "external_urls": {"spotify": "https://open.spotify.com/album/alb1"},
+            "href": "https://api.spotify.com/v1/albums/alb1",
+            "id": "alb1",
+            "images": [],
+            "name": album_name,
+            "release_date": "2020-01-01",
+            "release_date_precision": "day",
+            "type": "album",
+            "uri": "spotify:album:alb1",
+        },
+        "artists": [
+            {
+                "external_urls": {"spotify": "https://open.spotify.com/artist/a1"},
+                "href": "https://api.spotify.com/v1/artists/a1",
+                "id": "a1",
+                "name": artist_name,
+                "type": "artist",
+                "uri": "spotify:artist:a1",
+            }
+        ],
+        "available_markets": ["US"],
+        "disc_number": 1,
+        "duration_ms": duration_ms,
+        "explicit": False,
+        "external_ids": {},
+        "external_urls": {"spotify": f"https://open.spotify.com/track/{track_id}"},
+        "href": f"https://api.spotify.com/v1/tracks/{track_id}",
+        "id": track_id,
+        "is_local": False,
+        "name": title,
+        "popularity": 50,
+        "preview_url": None,
+        "track_number": 1,
+        "type": "track",
+        "uri": f"spotify:track:{track_id}",
+    }
+
+
+def test_playback_details_unavailable_when_not_premium(moounit: Moounit):
+    _setup_self_contained_spotify_entry(moounit)
+    with pytest.raises(Exception) as exc_info:
+        moounit.send_command(
+            ExtensionCommand(
+                playback_details_requested=PlaybackDetailsRequestedRequest(
+                    song=Song(
+                        song=InnerSong(
+                            id="app.moosync.tidal:track:92712705",
+                            title="Wildfire",
+                            extension="app.moosync.tidal",
+                        ),
+                        artists=[Artist(artist_name="Fairlane")],
+                    )
+                )
+            )
+        )
+    assert "unavailable" in str(exc_info.value).lower()
+
+
+def test_playback_details_own_track_when_soloist_ready(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.spotify:spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                        title="Never Gonna Give You Up",
+                        extension="app.moosync.spotify",
+                        duration=Duration(seconds=213),
+                    )
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+    assert resp.cache_key == "spotify:4uLU6hMCjMI75M1A2tKUQC"
+    assert resp.duration.seconds == 213
+
+
+def test_playback_details_fallback_search_by_artist_and_title(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    cache_key = "fallback_playback:wildfire fairlane"
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(get_network_status=GetNetworkStatusRequest()),
+        MainCommandResponse(
+            get_network_status=GetNetworkStatusResponse(is_online=True)
+        ),
+        times=1,
+    )
+    search_payload = {
+        "tracks": {
+            "href": "https://api.spotify.com/v1/search",
+            "items": [
+                _sample_official_track(
+                    "remixTrackId1234567890",
+                    "Wildfire (Remix)",
+                    "Fairlane",
+                    "Wildfire",
+                    217000,
+                ),
+                _sample_official_track(
+                    "exactTrackId1234567890",
+                    "Wildfire",
+                    "Fairlane",
+                    "Wildfire",
+                    217000,
+                ),
+            ],
+            "limit": 10,
+            "next": None,
+            "offset": 0,
+            "previous": None,
+            "total": 2,
+        }
+    }
+    entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
+    entry.expect_command(
+        MainCommand(batch_http_request=BatchHttpRequest()),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            body=json.dumps(search_payload).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    entry.expect_command(
+        MainCommand(set_cache=SetCacheRequest(key=cache_key)),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.tidal:track:92712705",
+                        title="Wildfire",
+                        extension="app.moosync.tidal",
+                        duration=Duration(seconds=217),
+                    ),
+                    album=Album(album_name="Wildfire"),
+                    artists=[
+                        Artist(artist_name="Fairlane"),
+                        Artist(artist_name="Nevve"),
+                    ],
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "spotify:track:exactTrackId1234567890"
+    assert resp.cache_key == "spotify:exactTrackId1234567890"
+    assert resp.duration.seconds == 217
+
+    cached_json = json.dumps(
+        {
+            "url": "spotify:track:exactTrackId1234567890",
+            "cache_key": "spotify:exactTrackId1234567890",
+            "duration": {"seconds": 217, "nanos": 0},
+        }
+    ).encode("utf-8")
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    cached_ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.tidal:track:92712705",
+                        title="Wildfire",
+                        extension="app.moosync.tidal",
+                        duration=Duration(seconds=217),
+                    ),
+                    artists=[Artist(artist_name="Fairlane")],
+                )
+            )
+        )
+    )
+    assert (
+        cached_ret.playback_details_requested.url
+        == "spotify:track:exactTrackId1234567890"
+    )
+
+
+def test_playback_details_fallback_cache_hit_offline(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    cache_key = "fallback_playback:wildfire fairlane"
+    cached_json = json.dumps(
+        {
+            "url": "spotify:track:cachedOfflineTrack123",
+            "cache_key": "spotify:cachedOfflineTrack123",
+            "duration": {"seconds": 217, "nanos": 0},
+        }
+    ).encode("utf-8")
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key=cache_key)),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        ExtensionCommand(
+            playback_details_requested=PlaybackDetailsRequestedRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.tidal:track:92712705",
+                        title="Wildfire",
+                        extension="app.moosync.tidal",
+                    ),
+                    artists=[Artist(artist_name="Fairlane")],
+                )
+            )
+        )
+    )
+    resp = ret.playback_details_requested
+    assert resp.url == "spotify:track:cachedOfflineTrack123"
+    assert resp.cache_key == "spotify:cachedOfflineTrack123"
+    assert resp.duration.seconds == 217
+
+
+def test_playback_details_foreign_without_title_rejected(moounit: Moounit):
+    entry = _boot_soloist_entry(moounit)
+    with pytest.raises(Exception) as exc_info:
+        entry.send_command(
+            ExtensionCommand(
+                playback_details_requested=PlaybackDetailsRequestedRequest(
+                    song=Song(
+                        song=InnerSong(
+                            id="app.moosync.tidal:track:92712705",
+                            extension="app.moosync.tidal",
+                        )
+                    )
+                )
+            )
+        )
+    assert "without title" in str(exc_info.value)

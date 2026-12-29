@@ -105,11 +105,25 @@ rust_test(
     deps = [":url_parser"],
 )
 
+rust_library(
+    name = "soundcloud_matching",
+    srcs = ["src/matching.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "matching_test",
+    srcs = ["tests/matching_test.rs"],
+    edition = "2024",
+    deps = [":soundcloud_matching"],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":auth_test",
         ":drm_test",
+        ":matching_test",
         ":models_test",
         ":url_parser_test",
     ],

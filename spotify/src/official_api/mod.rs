@@ -126,6 +126,20 @@ impl ApiClient {
         Ok((ret, pagination.next_page()))
     }
 
+    pub async fn search_tracks(&self, term: String, limit: u32) -> OfficialApiResult<Vec<Song>> {
+        let mut songs = Vec::new();
+        if let Ok(RspotifySearchResult::Tracks(items)) = self
+            .api_client
+            .search(&term, SearchType::Track, None, None, Some(limit), Some(0))
+            .await
+        {
+            for item in items.items {
+                songs.push(mapper::parse_track(item));
+            }
+        }
+        Ok(songs)
+    }
+
     pub async fn search(&self, term: String) -> OfficialApiResult<SearchResult> {
         let mut ret = SearchResult::default();
 

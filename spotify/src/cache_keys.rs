@@ -5,6 +5,7 @@ pub const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 pub const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 pub const RECOMMENDATIONS_KEY: &str = "recommendations";
+pub const FALLBACK_PLAYBACK_PREFIX: &str = "fallback_playback:";
 
 pub fn search(term: &str) -> String {
     format!("{SEARCH_PREFIX}{}", term.trim().to_lowercase())
@@ -56,4 +57,8 @@ pub fn recommendations() -> String {
 
 pub fn recommendations_for_history(history_key: &str) -> String {
     format!("{RECOMMENDATIONS_KEY}:{history_key}")
+}
+
+pub fn fallback_playback(query: &str) -> String {
+    format!("{FALLBACK_PLAYBACK_PREFIX}{}", query.trim().to_lowercase())
 }

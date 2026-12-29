@@ -1,10 +1,11 @@
 use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult,
-    api::Provider,
+    api::{Provider, is_online, proto_to_duration},
     cache::{get_cache, set_cache, set_cache_with_ttl},
     types::{
-        CustomRequest, CustomRequestResponse, Playlist, RequestedAlbumSongsRequest,
+        CustomRequest, CustomRequestResponse, PlaybackDetailsRequestedRequest,
+        PlaybackDetailsRequestedResponse, Playlist, RequestedAlbumSongsRequest,
         RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
         RequestedPlaylistSongsRequest, RequestedPlaylistSongsResponse, RequestedPlaylistsRequest,
         RequestedPlaylistsResponse, RequestedRecommendationsRequest,
@@ -18,6 +19,10 @@ use moosync_edk::{
 use crate::SpotifyExtension;
 use crate::cache_keys;
 use crate::errors::{OfficialApiError, SpotApiError};
+use crate::matching::{
+    TrackMatchCandidate, build_fallback_search_query, extract_own_track_id,
+    select_best_fallback_match,
+};
 use crate::official_api::ApiClient;
 use crate::pagination::{Pagination, parse_next_page_token};
 use crate::recommendations::{build_analytics_seeds, history_fingerprint};
@@ -386,6 +391,124 @@ impl Provider for SpotifyExtension {
             let _ = set_cache_with_ttl(&cache_key, &response, Some(HOUR_SECS));
         }
         Ok(response)
+    }
+
+    fn playback_details_requested(
+        &self,
+        req: PlaybackDetailsRequestedRequest,
+    ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
+        if !self.is_soloist_ready(false) {
+            return Err(
+                "Spotify playback unavailable (requires Premium and active Soloist daemon)".into(),
+            );
+        }
+
+        let song = req.song.ok_or("Missing song")?;
+        let inner = song.song.ok_or("Missing song details")?;
+        if let Some(track_id) = extract_own_track_id(
+            inner.id.as_deref(),
+            inner.extension.as_deref(),
+            inner.url.as_deref(),
+        ) {
+            return Ok(PlaybackDetailsRequestedResponse {
+                url: format!("spotify:track:{track_id}"),
+                duration: inner.duration,
+                decryption_key: None,
+                expires_at: None,
+                cache_key: Some(format!("spotify:{track_id}")),
+            });
+        }
+
+        let artists: Vec<&str> = song
+            .artists
+            .iter()
+            .filter_map(|artist| artist.artist_name.as_deref())
+            .collect();
+        let query = build_fallback_search_query(inner.title.as_deref(), &artists)
+            .ok_or("Cannot resolve non-Spotify song without title")?;
+
+        let cache_key = cache_keys::fallback_playback(&query);
+        if let Ok(Some(cached)) = get_cache::<PlaybackDetailsRequestedResponse>(&cache_key)
+            && !cached.url.is_empty()
+        {
+            return Ok(cached);
+        }
+
+        if !is_online() {
+            return Err("Offline and no cached Spotify fallback playback found".into());
+        }
+
+        let songs = self.fetch_non_empty_with_fallback(
+            query,
+            |list: &Vec<Song>| !list.is_empty(),
+            |client, q| block_on(client.search_tracks(q, 10)),
+            |q| block_on(self.spotapi.search(q)).map(|r| r.songs),
+        )?;
+
+        let mut candidates = Vec::with_capacity(songs.len());
+        let mut matched_durations = Vec::with_capacity(songs.len());
+        for candidate_song in &songs {
+            let Some(cand_inner) = candidate_song.song.as_ref() else {
+                continue;
+            };
+            let Some(track_id) = extract_own_track_id(
+                cand_inner.id.as_deref(),
+                cand_inner.extension.as_deref(),
+                cand_inner.url.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(title) = cand_inner.title.clone() else {
+                continue;
+            };
+            let artist = candidate_song
+                .artists
+                .iter()
+                .filter_map(|a| a.artist_name.as_deref())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let album = candidate_song
+                .album
+                .as_ref()
+                .and_then(|a| a.album_name.clone());
+            let duration_ms = cand_inner
+                .duration
+                .as_ref()
+                .map(|d| proto_to_duration(d).as_millis() as u64);
+            matched_durations.push((track_id.clone(), cand_inner.duration.clone()));
+            candidates.push(TrackMatchCandidate {
+                id: track_id,
+                title,
+                artist,
+                album,
+                duration_ms,
+            });
+        }
+
+        let matched_id = select_best_fallback_match(
+            inner.title.as_deref().unwrap_or_default(),
+            &artists,
+            song.album.as_ref().and_then(|a| a.album_name.as_deref()),
+            inner.duration.as_ref().map(|d| d.seconds),
+            &candidates,
+        )
+        .ok_or("No matching Spotify track found")?;
+
+        let duration = matched_durations
+            .into_iter()
+            .find(|(id, _)| id == &matched_id)
+            .and_then(|(_, dur)| dur)
+            .or(inner.duration);
+
+        let resp = PlaybackDetailsRequestedResponse {
+            url: format!("spotify:track:{matched_id}"),
+            duration,
+            decryption_key: None,
+            expires_at: None,
+            cache_key: Some(format!("spotify:{matched_id}")),
+        };
+        let _ = set_cache_with_ttl(&cache_key, &resp, None);
+        Ok(resp)
     }
 
     fn custom_request(&self, _: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
