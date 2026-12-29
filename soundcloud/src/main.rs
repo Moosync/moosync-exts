@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 use moosync_edk::{
@@ -14,8 +13,8 @@ use moosync_edk::{
     types::{
         ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
         PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest, PreferenceItem,
-        PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
+        PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest,
+        RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
@@ -42,7 +41,6 @@ use client::{ResolvedPlayback, SoundcloudClient, webview_user_agent};
 use convert::{
     sc_playlist_to_album, sc_playlist_to_playlist, sc_track_to_song, sc_user_to_artist,
 };
-use drm::{WVD_GUEST_PATH, WVD_PREF_KEY, load_widevine_device_from_path};
 use matching::{
     TrackMatchCandidate, build_fallback_search_query, extract_own_track_id, rank_fallback_matches,
 };
@@ -82,6 +80,7 @@ impl SoundcloudExtension {
             cache_key: resp.cache_key.clone(),
             expires_at: resp.expires_at.clone(),
             decryption_key: None,
+            widevine: None,
         };
         if let Err(err) = set_cache_with_ttl(
             &cache_keys::playback(track_id),
@@ -108,28 +107,16 @@ impl SoundcloudExtension {
                 track_id, err
             );
         }
-
-        if let Err(err) = Self::set_secure_string(
-            &cache_keys::drm_key_secure(track_id),
-            resp.decryption_key.as_deref(),
-        ) {
-            error!(
-                "Failed to update DRM key in secure storage for track {}: {:?}",
-                track_id, err
-            );
-        }
     }
 
     fn load_cached_playback(
-        track_id: i64,
+        _track_id: i64,
         key: &str,
     ) -> Option<PlaybackDetailsRequestedResponse> {
-        let mut resp = get_cache::<PlaybackDetailsRequestedResponse>(key)
+        get_cache::<PlaybackDetailsRequestedResponse>(key)
             .ok()
             .flatten()
-            .filter(|r| !r.url.is_empty())?;
-        resp.decryption_key = Self::get_secure_string(&cache_keys::drm_key_secure(track_id));
-        Some(resp)
+            .filter(|r| !r.url.is_empty())
     }
 
     fn build_playback_response(
@@ -145,9 +132,10 @@ impl SoundcloudExtension {
                 resolved.duration_ms,
             ))),
             url: resolved.url,
-            decryption_key: resolved.decryption_key,
+            decryption_key: None,
             expires_at,
             cache_key: Some(format!("soundcloud:{track_id}")),
+            widevine: resolved.widevine,
         }
     }
 
@@ -382,18 +370,6 @@ impl PreferenceEvents for SoundcloudExtension {
         let Some(pref_args) = req.preference else {
             return Ok(());
         };
-
-        if is_pref_key(&pref_args.key, WVD_PREF_KEY) {
-            match load_widevine_device_from_path(Path::new(WVD_GUEST_PATH)) {
-                Ok(Some(_)) => info!("Validated configured SoundCloud Widevine (.wvd) device"),
-                Ok(None) => info!("SoundCloud Widevine (.wvd) device cleared"),
-                Err(err) => {
-                    error!("Invalid SoundCloud Widevine (.wvd) device file: {err}");
-                    return Err(MoosyncError::String(err));
-                }
-            }
-            return Ok(());
-        }
 
         let Some(st) = pref_args.value else {
             return Ok(());
@@ -745,22 +721,12 @@ pub extern "C" fn init() {
     }
 
     if let Err(err) = api::register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![
-            text_input_pref(
-                OAUTH_TOKEN_KEY,
-                "OAuth Token",
-                "SoundCloud oauth_token cookie for Go+ and library access",
-                None,
-            ),
-            PreferenceItem {
-                pref_type: PreferenceType::SingleFileInput as i32,
-                id: WVD_PREF_KEY.to_string(),
-                title: "Widevine Device (.wvd)".to_string(),
-                subtitle: "Optional Widevine L3 .wvd file to unlock Go+ and encrypted 256 kbps HQ streams".to_string(),
-                validation: "wvd".to_string(),
-                ..Default::default()
-            },
-        ],
+        prefs: vec![text_input_pref(
+            OAUTH_TOKEN_KEY,
+            "OAuth Token",
+            "SoundCloud oauth_token cookie for Go+ and library access",
+            None,
+        )],
     }) {
         error!("Failed to register SoundCloud preferences: {err:?}");
     }

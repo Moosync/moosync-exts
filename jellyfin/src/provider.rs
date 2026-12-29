@@ -482,6 +482,7 @@ impl Provider for JellyfinExtension {
                         decryption_key: None,
                         expires_at: None,
                         cache_key: Some(format!("jellyfin:{id}:{}", quality.as_key())),
+                        widevine: None,
                     };
                     save_offline_playback(&offline_key, &resp);
                     return Ok(resp);
@@ -528,6 +529,7 @@ impl Provider for JellyfinExtension {
                     decryption_key: None,
                     expires_at: None,
                     cache_key: Some(format!("jellyfin:{id}:{}", quality.as_key())),
+                    widevine: None,
                 },
             ))
         };

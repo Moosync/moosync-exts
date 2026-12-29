@@ -1796,7 +1796,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ramdl"
 version = "1.0.3"
-source = "git+https://github.com/Ovenoboyo/ramdl?rev=f96806d9638a916fc8316ec9903a9f1315d1f6db#f96806d9638a916fc8316ec9903a9f1315d1f6db"
+source = "git+https://github.com/Ovenoboyo/ramdl?rev=4e0894029c7d5dea7ddc08b4086c0ace58fb2ced#4e0894029c7d5dea7ddc08b4086c0ace58fb2ced"
 dependencies = [
  "base64 0.22.1",
  "fancy-regex",

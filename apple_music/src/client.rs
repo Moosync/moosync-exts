@@ -1,18 +1,17 @@
-use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::executor::block_on;
 use moosync_edk::{
     MoosyncResult, error, info,
-    types::{Album, Artist, Playlist, SearchResult, Song},
+    types::{
+        Album, Artist, Playlist, SearchResult, Song, WidevineConfig, WidevineJsonLicense,
+    },
     warn,
 };
-use ramdl::stream_info::StreamInfo;
-use ramdl::{AMP_API_URL, AppleMusicDownloader};
-use serde_json::Value as JsonValue;
+use ramdl::{AMP_API_URL, AppleMusicDownloader, LICENSE_API_URL};
+use serde_json::{Value as JsonValue, json};
 use url::Url;
 
 use crate::matching::{CatalogTrackCandidate, EXTENSION_PACKAGE_NAME};
@@ -20,6 +19,7 @@ use crate::pagination::{
     ARTIST_SONGS_PAGE_LIMIT, PLAYLISTS_PAGE_LIMIT, TRACKS_PAGE_LIMIT, extract_next_page_token,
     resolve_page_path,
 };
+use crate::pssh::wrap_pssh_box_from_uri;
 use crate::url_parser::AppleMusicUrl;
 use crate::utils::{
     album_from_search, artist_from_search, candidate_from_search_json, catalog_song_from_json,
@@ -30,52 +30,24 @@ use crate::utils::{
 const MUSIC_USER_TOKEN_HEADER: &str = "Music-User-Token";
 const DEFAULT_USERNAME: &str = "Apple Music User";
 const MAX_ME_PAGES: usize = 100;
-pub const WVD_PREF_KEY: &str = "wvd_file";
-pub const WVD_GUEST_PATH: &str = "/cache/pref_files/wvd_file";
 
 pub struct AppleMusicClient {
     downloader: Mutex<AppleMusicDownloader>,
 }
 
 impl AppleMusicClient {
-    fn apply_widevine_device(downloader: &mut AppleMusicDownloader) -> MoosyncResult<bool> {
-        let path = Path::new(WVD_GUEST_PATH);
-        if !path.exists() {
-            downloader.clear_widevine_device();
-            return Ok(false);
-        }
-        let bytes = fs::read(path)
-            .map_err(|e| format!("Failed to read Widevine device file {path:?}: {e}"))?;
-        if bytes.is_empty() {
-            downloader.clear_widevine_device();
-            return Ok(false);
-        }
-        downloader
-            .set_widevine_device(&bytes)
-            .map_err(|e| format!("Invalid Widevine device file: {e}"))?;
-        Ok(true)
-    }
-
     pub fn new(media_user_token: Option<String>) -> Self {
         let token = media_user_token.unwrap_or_default();
-        let mut downloader = match block_on(AppleMusicDownloader::new_with_media_user_token(&token)) {
+        let downloader = match block_on(AppleMusicDownloader::new_with_media_user_token(&token)) {
             Ok(dl) => dl,
             Err(e) => {
                 error!("Failed to initialize Apple Music downloader: {:?}", e);
                 AppleMusicDownloader::default()
             }
         };
-        if let Err(e) = Self::apply_widevine_device(&mut downloader) {
-            error!("Failed to load configured Widevine (.wvd) device: {:?}", e);
-        }
         Self {
             downloader: Mutex::new(downloader),
         }
-    }
-
-    pub fn reload_widevine_device(&self) -> MoosyncResult<bool> {
-        let mut downloader = self.downloader.lock().unwrap();
-        Self::apply_widevine_device(&mut downloader)
     }
 
     pub fn has_user_token(&self) -> bool {
@@ -90,11 +62,8 @@ impl AppleMusicClient {
 
     pub fn set_user_token(&self, token: &str) -> MoosyncResult<()> {
         let mut downloader = self.downloader.lock().unwrap();
-        let mut updated = block_on(AppleMusicDownloader::new_with_media_user_token(token))
+        let updated = block_on(AppleMusicDownloader::new_with_media_user_token(token))
             .map_err(|e| format!("Failed to re-initialize with token: {:?}", e))?;
-        if let Err(e) = Self::apply_widevine_device(&mut updated) {
-            error!("Failed to load configured Widevine (.wvd) device: {:?}", e);
-        }
         *downloader = updated;
         Ok(())
     }
@@ -492,8 +461,8 @@ impl AppleMusicClient {
     pub fn get_playback_details(
         &self,
         song_id: &str,
-    ) -> MoosyncResult<(String, Option<String>, Option<Duration>)> {
-        let mut downloader = self.downloader.lock().unwrap();
+    ) -> MoosyncResult<(String, Option<WidevineConfig>, Option<Duration>)> {
+        let downloader = self.downloader.lock().unwrap();
         if downloader.media_user_token().trim().is_empty() {
             return Err("Webplayback resolution failed: not logged in".into());
         }
@@ -523,29 +492,42 @@ impl AppleMusicClient {
             .and_then(|resp| block_on(resp.bytes()).ok())
             .and_then(|bytes| resolve_m3u8_stream(&asset.url, &bytes));
 
-        let (stream_url, drm_key) = if let Some((resolved_url, pssh)) = m3u8_res {
-            if !downloader.has_widevine_device() {
-                let loaded = Self::apply_widevine_device(&mut downloader)?;
-                if !loaded {
-                    return Err(
-                        "Widevine device (.wvd) not configured. Please select a .wvd file in Apple Music extension settings."
-                            .into(),
-                    );
-                }
-            }
-            let stream_info = StreamInfo {
-                stream_url: resolved_url.clone(),
-                pssh,
-                codec: String::new(),
+        let (stream_url, widevine) = if let Some((resolved_url, pssh_uri)) = m3u8_res {
+            let pssh_box = wrap_pssh_box_from_uri(&pssh_uri)?;
+            let license_headers: HashMap<String, String> = downloader
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|val| (name.as_str().to_string(), val.to_string()))
+                })
+                .collect();
+            let extra_body = json!({
+                "key-system": "com.widevine.alpha",
+                "uri": pssh_uri,
+                "adamId": song_id,
+                "isLibrary": false,
+                "user-initiated": true,
+            })
+            .to_string();
+            let config = WidevineConfig {
+                license_url: LICENSE_API_URL.to_string(),
+                license_headers,
+                pssh: Some(pssh_box),
+                json_license: Some(WidevineJsonLicense {
+                    challenge_field: Some("challenge".to_string()),
+                    extra_body: Some(extra_body),
+                    license_path: Some("license".to_string()),
+                }),
+                server_certificate: None,
             };
-            let key = block_on(downloader.get_decryption_key(&stream_info, song_id))
-                .map_err(|e| format!("Failed to acquire Widevine DRM key for {song_id}: {e:?}"))?;
-            info!("Successfully acquired Widevine DRM decryption key");
-            (resolved_url, Some(key))
+            (resolved_url, Some(config))
         } else {
             (asset.url.clone(), None)
         };
 
-        Ok((stream_url, drm_key, duration))
+        Ok((stream_url, widevine, duration))
     }
 }

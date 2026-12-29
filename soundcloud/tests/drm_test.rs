@@ -1,53 +1,12 @@
-use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use soundcloud_drm::{
-    build_widevine_license_url, extract_widevine_pssh_uri, load_widevine_device_from_bytes,
-    load_widevine_device_from_path, parse_pssh_from_uri, resolve_master_playlist_variant,
+    build_widevine_license_url, extract_widevine_pssh_uri, pssh_box_from_uri,
+    resolve_master_playlist_variant,
 };
 
 const SAMPLE_WIDEVINE_PSSH_B64: &str =
     "AAAAW3Bzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAADsIARIQ62dqu8s0Xpa7z2FmMPGj2hoNd2lkZXZpbmVfdGVzdCIQZmtqM2xqYVNkZmFsa3IzaioCSEQyAA==";
-
-#[test]
-fn test_load_widevine_device_from_bytes_rejects_empty_and_invalid() {
-    let empty = load_widevine_device_from_bytes(b"");
-    let invalid = load_widevine_device_from_bytes(b"not a wvd file");
-
-    assert!(empty.is_err());
-    assert!(invalid.is_err());
-}
-
-#[test]
-fn test_load_widevine_device_from_path_missing_empty_and_invalid() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let base_dir = std::env::temp_dir().join(format!(
-        "soundcloud_drm_test_{}_{}",
-        std::process::id(),
-        stamp
-    ));
-    fs::create_dir_all(&base_dir).unwrap();
-    let missing_path = base_dir.join("missing.wvd");
-    let empty_path = base_dir.join("empty.wvd");
-    let invalid_path = base_dir.join("invalid.wvd");
-    fs::write(&empty_path, b"").unwrap();
-    fs::write(&invalid_path, b"corrupt wvd").unwrap();
-
-    let missing_res = load_widevine_device_from_path(&missing_path);
-    let empty_res = load_widevine_device_from_path(&empty_path);
-    let invalid_res = load_widevine_device_from_path(&invalid_path);
-
-    assert!(matches!(missing_res, Ok(None)));
-    assert!(matches!(empty_res, Ok(None)));
-    assert!(invalid_res.is_err());
-
-    let _ = fs::remove_dir_all(&base_dir);
-}
 
 #[test]
 fn test_resolve_master_playlist_variant() {
@@ -92,18 +51,20 @@ fn test_extract_widevine_pssh_uri_multi_drm_orders_and_fallback() {
 }
 
 #[test]
-fn test_parse_pssh_from_uri_box_and_raw_kid() {
+fn test_pssh_box_from_uri_box_and_raw_kid() {
     let box_uri = format!("data:text/plain;base64,{SAMPLE_WIDEVINE_PSSH_B64}");
     let kid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let kid_uri = format!("data:text/plain;base64,{}", STANDARD.encode(kid));
     let bad_uri = format!("data:text/plain;base64,{}", STANDARD.encode(b"short"));
 
-    let from_box = parse_pssh_from_uri(&box_uri);
-    let from_kid = parse_pssh_from_uri(&kid_uri);
-    let from_bad = parse_pssh_from_uri(&bad_uri);
+    let from_box = pssh_box_from_uri(&box_uri).unwrap();
+    let from_kid = pssh_box_from_uri(&kid_uri).unwrap();
+    let from_bad = pssh_box_from_uri(&bad_uri);
 
-    assert!(from_box.is_ok());
-    assert!(from_kid.is_ok());
+    assert_eq!(&from_box[4..8], b"pssh");
+    assert_eq!(from_kid.len(), 52);
+    assert_eq!(&from_kid[4..8], b"pssh");
+    assert_eq!(&from_kid[36..52], &kid);
     assert!(from_bad.is_err());
 }
 

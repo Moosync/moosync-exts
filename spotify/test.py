@@ -112,7 +112,6 @@ from core.types.protos.songs_pb2 import (
 )
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Struct, Value
-from google.protobuf.wrappers_pb2 import StringValue
 from moounit import Moounit
 
 
@@ -359,6 +358,10 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
             "register_user_preference.prefs.value",
         ],
     )
+    moounit.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["data", "ttl_seconds"],
+    )
 
     moounit.expect_command(
         MainCommand(
@@ -554,20 +557,28 @@ def test_can_play_not_premium(entry: Moounit):
 
 
 def test_search_cache_hit(entry: Moounit):
-    cached_search = SearchResult(
-        songs=[
-            Song(
-                song=InnerSong(
-                    id="spotify:cached_spotify_1",
-                    title="Cached Spotify Song",
-                )
-            )
-        ]
-    )
+    cached_search_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "spotify:cached_spotify_1",
+                        "title": "Cached Spotify Song",
+                        "type": 0,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+        }
+    ).encode("utf-8")
     entry.expect_command(
         command=MainCommand(get_cache=GetCacheRequest(key="search:electronic")),
         response=MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached_search.SerializeToString())
+            get_cache=GetCacheResponse(data=cached_search_json)
         ),
     )
 
@@ -1416,6 +1427,13 @@ def test_recommendations_from_history(authed_entry: Moounit):
 
 
 def test_recommendations_broken_network(authed_entry: Moounit):
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=-1,
+    )
     authed_entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
     authed_entry.expect_command(
         MainCommand(batch_http_request=BatchHttpRequest()),
@@ -1447,6 +1465,22 @@ def test_recommendations_broken_network(authed_entry: Moounit):
 
 
 def test_search_broken_network(authed_entry: Moounit):
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key="app.moosync.spotify.search:broken_network_query"
+            )
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=-1,
+    )
     authed_entry.replay_ignore(request=BatchHttpRequest(), ignore_fields=["requests"])
     authed_entry.expect_command(
         MainCommand(batch_http_request=BatchHttpRequest()),
@@ -1712,9 +1746,7 @@ def test_official_api_failure_falls_back_to_spotapi(authed_entry: Moounit):
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -1836,9 +1868,7 @@ def _setup_spotapi_fallback_mocks(
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -1983,9 +2013,7 @@ def _setup_spotapi_artist_search_mocks(
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -2352,9 +2380,9 @@ def test_recommendations_fallback_to_spotapi(authed_entry: Moounit):
         ),
         MainCommandResponse(
             get_cache=GetCacheResponse(
-                data=StringValue(
-                    value="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
-                ).SerializeToString()
+                data=json.dumps("spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2").encode(
+                    "utf-8"
+                )
             )
         ),
         times=1,
@@ -2394,22 +2422,29 @@ def test_recommendations_fallback_to_spotapi(authed_entry: Moounit):
 
 
 def test_song_from_id_cache_hit_skips_network(entry: Moounit):
-    cached_song = Song(
-        song=InnerSong(
-            id="spotify:track:4uLU6hMCjMI75M1A2tKUQC",
-            title="Cached Never Gonna Give You Up",
-        ),
-        artists=[Artist(artist_name="Rick Astley")],
-    )
+    cached_song_json = json.dumps(
+        {
+            "song": {
+                "id": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                "title": "Cached Never Gonna Give You Up",
+                "type": 0,
+            },
+            "artists": [
+                {
+                    "artist_name": "Rick Astley",
+                    "artist_song_count": 0.0,
+                }
+            ],
+            "genre": [],
+        }
+    ).encode("utf-8")
     entry.expect_command(
         MainCommand(
             get_cache=GetCacheRequest(
                 key="app.moosync.spotify.song:app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
             )
         ),
-        MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached_song.SerializeToString())
-        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_song_json)),
         times=1,
     )
     ret = entry.send_command(
@@ -2440,9 +2475,7 @@ def test_recommendations_refresh_bypasses_cache(entry: Moounit):
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -2457,9 +2490,9 @@ def test_recommendations_refresh_bypasses_cache(entry: Moounit):
         ),
         MainCommandResponse(
             get_cache=GetCacheResponse(
-                data=StringValue(
-                    value="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
-                ).SerializeToString()
+                data=json.dumps("spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2").encode(
+                    "utf-8"
+                )
             )
         ),
         times=1,
@@ -2571,9 +2604,7 @@ def test_spotapi_album_songs_pagination(entry: Moounit):
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -2944,9 +2975,7 @@ def test_spotapi_401_refreshes_session_and_retries(entry: Moounit):
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=stale_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=stale_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -3127,9 +3156,7 @@ def test_spotapi_album_by_name_fallback(entry: Moounit):
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -3252,9 +3279,7 @@ def test_spotapi_malformed_json_returns_error(entry: Moounit):
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -3428,9 +3453,7 @@ def test_recommendations_ignores_analytics_when_related_songs_passed(entry: Moou
             get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
         ),
         MainCommandResponse(
-            get_cache=GetCacheResponse(
-                data=StringValue(value=cached_session).SerializeToString()
-            )
+            get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
         ),
         times=1,
     )
@@ -3445,9 +3468,9 @@ def test_recommendations_ignores_analytics_when_related_songs_passed(entry: Moou
         ),
         MainCommandResponse(
             get_cache=GetCacheResponse(
-                data=StringValue(
-                    value="spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2"
-                ).SerializeToString()
+                data=json.dumps("spotify:playlist:37i9dQZF1E8UJ1xRHXd2z2").encode(
+                    "utf-8"
+                )
             )
         ),
         times=1,
@@ -4892,9 +4915,7 @@ def _setup_self_contained_spotify_entry(
                 get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
             ),
             MainCommandResponse(
-                get_cache=GetCacheResponse(
-                    data=StringValue(value=cached_session).SerializeToString()
-                )
+                get_cache=GetCacheResponse(data=cached_session.encode("utf-8"))
             ),
             times=1,
         )

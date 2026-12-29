@@ -249,6 +249,7 @@ impl Provider for KoelExtension {
                     decryption_key: None,
                     cache_key: Some(format!("koel:{track_id}")),
                     expires_at: None,
+                    widevine: None,
                 };
                 if let Err(err) =
                     set_cache_with_ttl(&offline_key, &resp, None)

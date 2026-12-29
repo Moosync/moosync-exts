@@ -24,6 +24,7 @@ fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
         decryption_key: None,
         expires_at: None,
         cache_key: resp.cache_key.clone(),
+        widevine: None,
     };
     if let Err(err) = set_cache_with_ttl(key, &offline, None) {
         error!("Failed to save offline playback cache for {key}: {err:?}");
@@ -132,6 +133,7 @@ impl BandcampExtension {
             decryption_key: None,
             expires_at,
             cache_key: Some(format!("bandcamp:{}", track.id)),
+            widevine: None,
         };
         save_offline_playback(&cache_keys::playback_offline(&track.id.to_string()), &resp);
         if !is_own {

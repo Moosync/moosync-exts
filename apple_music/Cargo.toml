@@ -15,7 +15,7 @@ hex = "0.4"
 base64 = "0.22"
 
 [patch.crates-io]
-ramdl = { git = "https://github.com/Ovenoboyo/ramdl", rev = "f96806d9638a916fc8316ec9903a9f1315d1f6db" }
+ramdl = { git = "https://github.com/Ovenoboyo/ramdl", rev = "4e0894029c7d5dea7ddc08b4086c0ace58fb2ced" }
 reqwest = { git = "https://github.com/Ovenoboyo/reqwest_extism", branch = "0.12.x" }
 
 [lib]

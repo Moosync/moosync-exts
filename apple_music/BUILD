@@ -19,9 +19,6 @@ rust_extension(
     allowed_hosts = [
         "*",
     ],
-    allowed_paths = {
-        "{DATA_DIR}/pref_files": "/cache/pref_files",
-    },
     webview_keys = [
         {
             "storage": "cookie",
@@ -109,11 +106,31 @@ rust_test(
     ],
 )
 
+rust_library(
+    name = "pssh_lib",
+    srcs = ["src/pssh.rs"],
+    edition = "2024",
+    deps = [
+        "@apple_music_crates//:base64",
+    ],
+)
+
+rust_test(
+    name = "pssh_test",
+    srcs = ["tests/pssh_test.rs"],
+    edition = "2024",
+    deps = [
+        ":pssh_lib",
+        "@apple_music_crates//:base64",
+    ],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":matching_test",
         ":pagination_test",
+        ":pssh_test",
         ":url_parser_test",
     ],
 )

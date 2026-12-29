@@ -4,19 +4,18 @@ use moosync_edk::{
     MoosyncResult,
     api::{
         self, Accounts, PreferenceEvents, Provider, duration_to_proto, extract_pref_value,
-        from_proto_struct, is_online, is_pref_key, text_input_pref,
+        is_online, is_pref_key, text_input_pref,
     },
     cache::{get_cache, set_cache, set_cache_with_ttl},
     error,
     handler::register_extension,
     info,
-    serde_json::Value as JsonValue,
     types::{
         CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
         OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceItem,
-        PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
+        PlaybackDetailsRequestedResponse, PreferenceChangedRequest,
+        RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
@@ -31,10 +30,11 @@ mod cache_keys;
 mod client;
 mod matching;
 mod pagination;
+mod pssh;
 mod url_parser;
 mod utils;
 
-use client::{AppleMusicClient, WVD_PREF_KEY};
+use client::AppleMusicClient;
 use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
 use url_parser::{AppleMusicQuery, classify_query};
 use utils::{extract_media_user_token, strip_id_prefix};
@@ -79,16 +79,6 @@ impl AppleMusic {
             .filter(|v| !v.trim().is_empty())
     }
 
-    fn set_secure_string(key: &str, value: Option<String>) {
-        let res = match value {
-            Some(v) => api::set_secure(key, &v),
-            None => api::delete_secure(key),
-        };
-        if let Err(err) = res {
-            error!("Failed to update secure storage key {}: {:?}", key, err);
-        }
-    }
-
     fn save_offline_playback(
         catalog_id: &str,
         resp: &PlaybackDetailsRequestedResponse,
@@ -100,6 +90,7 @@ impl AppleMusic {
             cache_key: resp.cache_key.clone(),
             decryption_key: None,
             expires_at: None,
+            widevine: None,
         };
         if let Err(err) = set_cache_with_ttl(
             &cache_keys::playback_offline(catalog_id),
@@ -123,10 +114,6 @@ impl AppleMusic {
                 query, err
             );
         }
-        Self::set_secure_string(
-            &cache_keys::drm_key_secure(catalog_id),
-            resp.decryption_key.clone(),
-        );
     }
 
     fn load_offline_playback(
@@ -149,17 +136,7 @@ impl AppleMusic {
             .ok()
             .flatten();
         }
-        let mut resp = cached.filter(|r| !r.url.is_empty())?;
-        let resolved_id = catalog_id
-            .or_else(|| {
-                resp.cache_key
-                    .as_deref()
-                    .and_then(|k| k.strip_prefix("apple_music:"))
-            });
-        if let Some(id) = resolved_id {
-            resp.decryption_key = Self::get_secure_string(&cache_keys::drm_key_secure(id));
-        }
-        Some(resp)
+        cached.filter(|r| !r.url.is_empty())
     }
 
     fn get_stored_token() -> Option<String> {
@@ -209,17 +186,6 @@ impl PreferenceEvents for AppleMusic {
         let Some(pref_args) = req.preference else {
             return Ok(());
         };
-        if is_pref_key(&pref_args.key, WVD_PREF_KEY) {
-            match self.client.reload_widevine_device() {
-                Ok(true) => info!("Loaded configured Apple Music Widevine (.wvd) device"),
-                Ok(false) => info!("Apple Music Widevine (.wvd) device cleared"),
-                Err(err) => {
-                    error!("Invalid Apple Music Widevine (.wvd) device file: {:?}", err);
-                    return Err(err);
-                }
-            }
-            return Ok(());
-        }
         if !is_pref_key(&pref_args.key, MEDIA_USER_TOKEN_KEY) {
             return Ok(());
         }
@@ -533,7 +499,7 @@ impl Provider for AppleMusic {
         };
         info!("Get playback details for: {}", catalog_id);
 
-        let (url, drm_key, duration) = match self.client.get_playback_details(&catalog_id) {
+        let (url, widevine, duration) = match self.client.get_playback_details(&catalog_id) {
             Ok(details) => details,
             Err(err) => {
                 if let Some(cached) =
@@ -544,38 +510,23 @@ impl Provider for AppleMusic {
                 return Err(err);
             }
         };
-        if drm_key.is_some() {
-            info!("Acquired Widevine DRM decryption key for {}", catalog_id);
+        if widevine.is_some() {
+            info!("Prepared Widevine DRM configuration for {}", catalog_id);
         }
 
         let resp = PlaybackDetailsRequestedResponse {
             url,
             duration: Some(duration_to_proto(duration.unwrap_or_default())),
-            decryption_key: drm_key,
+            decryption_key: None,
             cache_key: Some(format!("apple_music:{catalog_id}")),
             expires_at: None,
+            widevine,
         };
         Self::save_offline_playback(&catalog_id, &resp, fallback_query.as_deref());
         Ok(resp)
     }
 
-    fn custom_request(&self, req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
-        if req.request_id == "get_drm_key" {
-            if let Some(ref payload) = req.payload {
-                if let Ok(val) = from_proto_struct::<JsonValue>(payload.clone()) {
-                    if let Some(song_id) = val.get("song_id").and_then(|v| v.as_str()) {
-                        let clean_id = strip_id_prefix(song_id, None);
-                        let (_url, drm_key, _duration) = self.client.get_playback_details(clean_id)?;
-                        return Ok(CustomRequestResponse {
-                            mime_type: Some("text/plain".into()),
-                            data: drm_key.map(|k| k.into_bytes()),
-                            redirect_url: None,
-                        });
-                    }
-                }
-            }
-        }
-
+    fn custom_request(&self, _req: CustomRequest) -> MoosyncResult<CustomRequestResponse> {
         Err("Unknown custom request".into())
     }
 }
@@ -594,22 +545,12 @@ pub extern "C" fn init() {
     }
 
     if let Err(e) = api::register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![
-            text_input_pref(
-                MEDIA_USER_TOKEN_KEY,
-                "Media User Token",
-                "Apple Music account media-user-token cookie",
-                None,
-            ),
-            PreferenceItem {
-                pref_type: PreferenceType::SingleFileInput as i32,
-                id: WVD_PREF_KEY.into(),
-                title: "Widevine Device (.wvd)".into(),
-                subtitle: "Widevine L3 .wvd file required to decrypt Apple Music streams".into(),
-                validation: "wvd".into(),
-                ..Default::default()
-            },
-        ],
+        prefs: vec![text_input_pref(
+            MEDIA_USER_TOKEN_KEY,
+            "Media User Token",
+            "Apple Music account media-user-token cookie",
+            None,
+        )],
     }) {
         error!("Failed to register Apple Music preferences: {:?}", e);
     }

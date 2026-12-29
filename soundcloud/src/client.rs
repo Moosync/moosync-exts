@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use moosync_edk::{
     MoosyncError, MoosyncResult,
     api::{self},
     http::{self, HttpRequest, HttpResponse},
+    types::WidevineConfig,
     warn,
 };
 use regex::Regex;
@@ -17,8 +17,7 @@ use crate::auth::{
     extract_jwt_client_id,
 };
 use crate::drm::{
-    WVD_GUEST_PATH, WidevineChallengeSession, build_widevine_license_url,
-    extract_widevine_pssh_uri, load_widevine_device_from_path, parse_pssh_from_uri,
+    build_widevine_license_url, extract_widevine_pssh_uri, pssh_box_from_uri,
     resolve_master_playlist_variant,
 };
 use crate::models::{
@@ -52,7 +51,7 @@ pub struct SearchResults {
 pub struct ResolvedPlayback {
     pub url: String,
     pub duration_ms: u64,
-    pub decryption_key: Option<String>,
+    pub widevine: Option<WidevineConfig>,
 }
 
 pub struct SoundcloudClient {
@@ -578,30 +577,6 @@ impl SoundcloudClient {
             .map_err(|err| MoosyncError::String(format!("Invalid UTF-8 HLS manifest: {err}")))
     }
 
-    fn fetch_widevine_license(
-        &self,
-        license_auth_token: &str,
-        challenge: Vec<u8>,
-    ) -> MoosyncResult<Vec<u8>> {
-        let license_url = build_widevine_license_url(WIDEVINE_LICENSE_URL, license_auth_token)
-            .map_err(MoosyncError::String)?;
-        let req = HttpRequest::post(license_url)
-            .header("User-Agent", USER_AGENT)
-            .header("Content-Type", "application/octet-stream")
-            .header("X-SC-Application-Id", SC_APPLICATION_ID)
-            .header("Origin", SOUNDCLOUD_ORIGIN)
-            .header("Referer", format!("{SOUNDCLOUD_ORIGIN}/"))
-            .body(challenge);
-        let resp = http::request(&req)?;
-        if !resp.is_success() {
-            return Err(MoosyncError::String(format!(
-                "SoundCloud Widevine license request failed: HTTP {}",
-                resp.status_code
-            )));
-        }
-        Ok(resp.body)
-    }
-
     fn resolve_ctr_drm_playback(
         &self,
         track: &ScTrack,
@@ -633,28 +608,33 @@ impl SoundcloudClient {
                 track.id
             ))
         })?;
-        let pssh = parse_pssh_from_uri(&pssh_uri).map_err(MoosyncError::String)?;
-
-        let device = load_widevine_device_from_path(Path::new(WVD_GUEST_PATH))
-            .map_err(MoosyncError::String)?
-            .ok_or_else(|| {
-                MoosyncError::String(
-                    "Widevine device (.wvd) not configured in SoundCloud settings".to_string(),
-                )
-            })?;
-        let (challenge, session) =
-            WidevineChallengeSession::begin_license_request(device, pssh)
-                .map_err(MoosyncError::String)?;
-
-        let license_bytes = self.fetch_widevine_license(license_auth_token, challenge)?;
-        let key_hex = session
-            .extract_content_key_hex(&license_bytes)
+        let pssh_box = pssh_box_from_uri(&pssh_uri).map_err(MoosyncError::String)?;
+        let license_url = build_widevine_license_url(WIDEVINE_LICENSE_URL, license_auth_token)
             .map_err(MoosyncError::String)?;
+        let license_headers = HashMap::from([
+            ("User-Agent".to_string(), USER_AGENT.to_string()),
+            (
+                "Content-Type".to_string(),
+                "application/octet-stream".to_string(),
+            ),
+            (
+                "X-SC-Application-Id".to_string(),
+                SC_APPLICATION_ID.to_string(),
+            ),
+            ("Origin".to_string(), SOUNDCLOUD_ORIGIN.to_string()),
+            ("Referer".to_string(), format!("{SOUNDCLOUD_ORIGIN}/")),
+        ]);
 
         Ok(ResolvedPlayback {
             url: stream_url,
             duration_ms: effective_duration_ms(track, false),
-            decryption_key: Some(key_hex),
+            widevine: Some(WidevineConfig {
+                license_url,
+                license_headers,
+                pssh: Some(pssh_box),
+                json_license: None,
+                server_certificate: None,
+            }),
         })
     }
 
@@ -687,22 +667,8 @@ impl SoundcloudClient {
             return Ok(ResolvedPlayback {
                 url: media_resp.url,
                 duration_ms: effective_duration_ms(track, false),
-                decryption_key: None,
+                widevine: None,
             });
-        }
-
-        if !Path::new(WVD_GUEST_PATH).exists() {
-            if let Some(fallback) = select_unencrypted_transcoding(track) {
-                let media_resp = self.resolve_media_url(track, fallback)?;
-                return Ok(ResolvedPlayback {
-                    url: media_resp.url,
-                    duration_ms: effective_duration_ms(track, false),
-                    decryption_key: None,
-                });
-            }
-            return Err(MoosyncError::String(
-                "Widevine device (.wvd) not configured in SoundCloud settings".to_string(),
-            ));
         }
 
         match self.resolve_ctr_drm_playback(track, best) {
@@ -716,7 +682,7 @@ impl SoundcloudClient {
                     return Ok(ResolvedPlayback {
                         url: media_resp.url,
                         duration_ms: effective_duration_ms(track, false),
-                        decryption_key: None,
+                        widevine: None,
                     });
                 }
                 Err(drm_err)

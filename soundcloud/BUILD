@@ -15,9 +15,6 @@ rust_extension(
         "*.sndcdn.com",
         "*.soundcloud.cloud",
     ],
-    allowed_paths = {
-        "{DATA_DIR}/pref_files": "/cache/pref_files",
-    },
     display_name = "Soundcloud",
     edition = "2024",
     icon = "assets/icon.png",

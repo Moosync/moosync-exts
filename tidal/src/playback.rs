@@ -42,6 +42,7 @@ fn save_offline_playback(key: &str, resp: &PlaybackDetailsRequestedResponse) {
         decryption_key: None,
         expires_at: None,
         cache_key: resp.cache_key.clone(),
+        widevine: None,
     };
     if let Err(err) = set_cache_with_ttl(key, &offline, None) {
         error!("Failed to save offline playback cache for {key}: {err:?}");
@@ -145,6 +146,7 @@ impl TidalExtension {
                     decryption_key: None,
                     expires_at,
                     cache_key: Some(format!("tidal:{track_id}:{}", audio_quality_label(quality))),
+                    widevine: None,
                 };
                 save_offline_playback(&track_offline_key, &resp);
                 if !is_own {

@@ -10,7 +10,6 @@ regex = "1.12.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.148"
 url = "2.5.7"
-widevine = "0.1.0"
 
 [lib]
 crate-type = ["cdylib"]

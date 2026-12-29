@@ -416,6 +416,7 @@ impl Provider for SpotifyExtension {
                 decryption_key: None,
                 expires_at: None,
                 cache_key: Some(format!("spotify:{track_id}")),
+                widevine: None,
             });
         }
 
@@ -506,6 +507,7 @@ impl Provider for SpotifyExtension {
             decryption_key: None,
             expires_at: None,
             cache_key: Some(format!("spotify:{matched_id}")),
+            widevine: None,
         };
         let _ = set_cache_with_ttl(&cache_key, &resp, None);
         Ok(resp)

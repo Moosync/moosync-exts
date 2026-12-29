@@ -1,13 +1,6 @@
-use std::fs;
-use std::path::Path;
-
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use url::Url;
-use widevine::{Cdm, CdmLicenseRequest, Device, KeyType, LicenseType, Pssh};
-
-pub const WVD_PREF_KEY: &str = "wvd_file";
-pub const WVD_GUEST_PATH: &str = "/cache/pref_files/wvd_file";
 
 pub const WIDEVINE_SYSTEM_ID_URN: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 
@@ -29,20 +22,12 @@ fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("Invalid base64 payload: {err}"))
 }
 
-pub fn load_widevine_device_from_bytes(bytes: &[u8]) -> Result<Device, String> {
-    Device::read_wvd(bytes).map_err(|err| format!("Failed to parse Widevine device: {err}"))
-}
-
-pub fn load_widevine_device_from_path(path: &Path) -> Result<Option<Device>, String> {
-    if !path.exists() {
-        return Ok(None);
+fn is_valid_pssh_box(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"pssh" {
+        return false;
     }
-    let bytes = fs::read(path)
-        .map_err(|err| format!("Failed to read Widevine device file {path:?}: {err}"))?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    load_widevine_device_from_bytes(&bytes).map(Some)
+    let declared_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    declared_size >= 12 && declared_size <= bytes.len()
 }
 
 fn parse_hls_attributes(attr_list: &str) -> Vec<(String, String)> {
@@ -179,54 +164,24 @@ fn wrap_kid_in_widevine_pssh_box(kid: &[u8]) -> [u8; 52] {
     box_bytes
 }
 
-pub fn parse_pssh_from_uri(uri: &str) -> Result<Pssh, String> {
+/// Decodes a Widevine HLS key URI into a complete ISO BMFF `pssh` box.
+pub fn pssh_box_from_uri(uri: &str) -> Result<Vec<u8>, String> {
     let trimmed = uri.trim();
     let b64_part = match trimmed.split_once(',') {
         Some((prefix, payload)) if prefix.starts_with("data:") => payload,
         _ => trimmed,
     };
     let decoded = decode_base64_flexible(b64_part)?;
-    if let Ok(pssh) = Pssh::from_bytes(&decoded) {
-        return Ok(pssh);
+    if is_valid_pssh_box(&decoded) {
+        return Ok(decoded);
     }
     if decoded.len() == 16 {
-        let box_bytes = wrap_kid_in_widevine_pssh_box(&decoded);
-        return Pssh::from_bytes(&box_bytes)
-            .map_err(|err| format!("Failed to parse wrapped Widevine PSSH box: {err}"));
+        return Ok(wrap_kid_in_widevine_pssh_box(&decoded).to_vec());
     }
     Err(format!(
         "Unsupported Widevine PSSH payload length: {} bytes",
         decoded.len()
     ))
-}
-
-pub struct WidevineChallengeSession {
-    request: CdmLicenseRequest,
-}
-
-impl WidevineChallengeSession {
-    pub fn begin_license_request(device: Device, pssh: Pssh) -> Result<(Vec<u8>, Self), String> {
-        let cdm = Cdm::new(device);
-        let session = cdm.open();
-        let request = session
-            .get_license_request(pssh, LicenseType::STREAMING)
-            .map_err(|err| format!("Failed to build Widevine license request: {err}"))?;
-        let challenge = request
-            .challenge()
-            .map_err(|err| format!("Failed to generate Widevine challenge: {err}"))?;
-        Ok((challenge, Self { request }))
-    }
-
-    pub fn extract_content_key_hex(self, license_bytes: &[u8]) -> Result<String, String> {
-        let keys = self
-            .request
-            .get_keys(license_bytes)
-            .map_err(|err| format!("Failed to parse Widevine license response: {err}"))?;
-        let key = keys
-            .first_of_type(KeyType::CONTENT)
-            .map_err(|err| format!("Widevine license missing CONTENT key: {err}"))?;
-        Ok(hex::encode(&key.key))
-    }
 }
 
 pub fn build_widevine_license_url(
