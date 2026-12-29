@@ -41,7 +41,11 @@ cc_import(
 
 rust_library(
     name = "aaudio_ring",
-    srcs = ["src/ring.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/ring.rs",
+        "src/session.rs",
+    ],
     edition = "2024",
     deps = [
         "//spotify/pipewire_shim:pw_aaudio_shm",
@@ -59,6 +63,7 @@ rust_binary(
     srcs = [
         "src/main.rs",
         "src/ring.rs",
+        "src/session.rs",
     ],
     edition = "2024",
     link_deps = [
