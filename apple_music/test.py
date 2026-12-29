@@ -154,7 +154,17 @@ def _register_common_mocks(moounit: Moounit) -> None:
                         title="Media User Token",
                         id="media_user_token",
                         subtitle="Apple Music account media-user-token cookie",
-                    )
+                    ),
+                    pref_pb.PreferenceItem(
+                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_SINGLE_FILE_INPUT,
+                        title="Widevine Device (.wvd)",
+                        id="wvd_file",
+                        subtitle=(
+                            "Widevine L3 .wvd file required to decrypt "
+                            "Apple Music streams"
+                        ),
+                        validation="wvd",
+                    ),
                 ]
             )
         ),
@@ -768,6 +778,25 @@ def _assert_live_stream_playable_and_seekable(
 
 
 def test_playback_details(authed_entry: Moounit):
+    if not IS_RECORD_MODE:
+        authed_entry.expect_command(
+            MainCommand(get_cache=GetCacheRequest(key="playback_offline:269573364")),
+            MainCommandResponse(get_cache=GetCacheResponse()),
+            times=1,
+        )
+        with pytest.raises(Exception) as exc_info:
+            authed_entry.send_command(
+                ExtensionCommand(
+                    playback_details_requested=PlaybackDetailsRequestedRequest(
+                        song=Song(song=InnerSong(id="applemusic:269573364"))
+                    )
+                )
+            )
+        error_msg = str(exc_info.value).lower()
+        assert ".wvd" in error_msg
+        assert "not configured" in error_msg
+        return
+
     authed_entry.expect_command(
         MainCommand(set_cache=SetCacheRequest(key="playback_offline:269573364")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
@@ -1130,6 +1159,44 @@ def test_catalog_playlist_songs_pagination(authed_entry: Moounit):
 def test_playback_details_fallback_resolves_other_extension_song(
     authed_entry: Moounit,
 ):
+    foreign_song = Song(
+        song=InnerSong(
+            id="app.moosync.spotify:spotify:track:5ChkMS8OtdzJeqyybCc9R5",
+            extension="app.moosync.spotify",
+            title="Billie Jean",
+            duration=Duration(seconds=294),
+        ),
+        artists=[Artist(artist_name="Michael Jackson")],
+        album=Album(album_name="Thriller"),
+    )
+    if not IS_RECORD_MODE:
+        authed_entry.expect_command(
+            MainCommand(get_cache=GetCacheRequest(key="playback_offline:273048789")),
+            MainCommandResponse(get_cache=GetCacheResponse()),
+            times=1,
+        )
+        authed_entry.expect_command(
+            MainCommand(
+                get_cache=GetCacheRequest(
+                    key="fallback_match:billie jean michael jackson"
+                )
+            ),
+            MainCommandResponse(get_cache=GetCacheResponse()),
+            times=1,
+        )
+        with pytest.raises(Exception) as exc_info:
+            authed_entry.send_command(
+                ExtensionCommand(
+                    playback_details_requested=PlaybackDetailsRequestedRequest(
+                        song=foreign_song
+                    )
+                )
+            )
+        error_msg = str(exc_info.value).lower()
+        assert ".wvd" in error_msg
+        assert "not configured" in error_msg
+        return
+
     authed_entry.expect_command(
         MainCommand(set_cache=SetCacheRequest(key="playback_offline:273048789")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
@@ -1148,16 +1215,6 @@ def test_playback_details_fallback_resolves_other_extension_song(
         ),
         MainCommandResponse(set_secure=SetSecureResponse(success=True)),
         times=1,
-    )
-    foreign_song = Song(
-        song=InnerSong(
-            id="app.moosync.spotify:spotify:track:5ChkMS8OtdzJeqyybCc9R5",
-            extension="app.moosync.spotify",
-            title="Billie Jean",
-            duration=Duration(seconds=294),
-        ),
-        artists=[Artist(artist_name="Michael Jackson")],
-        album=Album(album_name="Thriller"),
     )
 
     ret = authed_entry.send_command(

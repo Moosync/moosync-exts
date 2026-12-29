@@ -95,6 +95,16 @@ def _register_common_mocks(moounit: Moounit) -> None:
                         id="oauth_token",
                         subtitle="SoundCloud oauth_token cookie for Go+ and library access",
                     ),
+                    pref_pb.PreferenceItem(
+                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_SINGLE_FILE_INPUT,
+                        title="Widevine Device (.wvd)",
+                        id="wvd_file",
+                        subtitle=(
+                            "Optional Widevine L3 .wvd file to unlock Go+ and "
+                            "encrypted 256 kbps HQ streams"
+                        ),
+                        validation="wvd",
+                    ),
                 ]
             )
         ),

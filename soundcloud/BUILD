@@ -15,7 +15,9 @@ rust_extension(
         "*.sndcdn.com",
         "*.soundcloud.cloud",
     ],
-    compile_data = ["device/device.wvd"],
+    allowed_paths = {
+        "{DATA_DIR}/pref_files": "/cache/pref_files",
+    },
     display_name = "Soundcloud",
     edition = "2024",
     icon = "assets/icon.png",
@@ -77,7 +79,6 @@ rust_test(
 rust_library(
     name = "soundcloud_drm",
     srcs = ["src/drm.rs"],
-    compile_data = ["device/device.wvd"],
     edition = "2024",
     deps = all_crate_deps(),
 )

@@ -1,9 +1,13 @@
+use std::fs;
+use std::path::Path;
+
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use url::Url;
 use widevine::{Cdm, CdmLicenseRequest, Device, KeyType, LicenseType, Pssh};
 
-const BUNDLED_WVD: &[u8] = include_bytes!("../device/device.wvd");
+pub const WVD_PREF_KEY: &str = "wvd_file";
+pub const WVD_GUEST_PATH: &str = "/cache/pref_files/wvd_file";
 
 pub const WIDEVINE_SYSTEM_ID_URN: &str = "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 
@@ -25,9 +29,20 @@ fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("Invalid base64 payload: {err}"))
 }
 
-pub fn load_widevine_device() -> Result<Device, String> {
-    Device::read_wvd(BUNDLED_WVD)
-        .map_err(|err| format!("Failed to load bundled Widevine device: {err}"))
+pub fn load_widevine_device_from_bytes(bytes: &[u8]) -> Result<Device, String> {
+    Device::read_wvd(bytes).map_err(|err| format!("Failed to parse Widevine device: {err}"))
+}
+
+pub fn load_widevine_device_from_path(path: &Path) -> Result<Option<Device>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)
+        .map_err(|err| format!("Failed to read Widevine device file {path:?}: {err}"))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    load_widevine_device_from_bytes(&bytes).map(Some)
 }
 
 fn parse_hls_attributes(attr_list: &str) -> Vec<(String, String)> {

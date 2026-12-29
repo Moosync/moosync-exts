@@ -15,9 +15,10 @@ use moosync_edk::{
         CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
         OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, RegisterOauthRequest,
-        RegisterUserPreferenceRequest, RequestedAlbumSongsRequest, RequestedAlbumSongsResponse,
-        RequestedArtistSongsRequest, RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
+        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, PreferenceItem,
+        PreferenceType, RegisterOauthRequest, RegisterUserPreferenceRequest,
+        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
+        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
         RequestedRecommendationsRequest, RequestedRecommendationsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
@@ -33,7 +34,7 @@ mod pagination;
 mod url_parser;
 mod utils;
 
-use client::AppleMusicClient;
+use client::{AppleMusicClient, WVD_PREF_KEY};
 use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
 use url_parser::{AppleMusicQuery, classify_query};
 use utils::{extract_media_user_token, strip_id_prefix};
@@ -208,6 +209,17 @@ impl PreferenceEvents for AppleMusic {
         let Some(pref_args) = req.preference else {
             return Ok(());
         };
+        if is_pref_key(&pref_args.key, WVD_PREF_KEY) {
+            match self.client.reload_widevine_device() {
+                Ok(true) => info!("Loaded configured Apple Music Widevine (.wvd) device"),
+                Ok(false) => info!("Apple Music Widevine (.wvd) device cleared"),
+                Err(err) => {
+                    error!("Invalid Apple Music Widevine (.wvd) device file: {:?}", err);
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
         if !is_pref_key(&pref_args.key, MEDIA_USER_TOKEN_KEY) {
             return Ok(());
         }
@@ -582,12 +594,22 @@ pub extern "C" fn init() {
     }
 
     if let Err(e) = api::register_user_preference(RegisterUserPreferenceRequest {
-        prefs: vec![text_input_pref(
-            MEDIA_USER_TOKEN_KEY,
-            "Media User Token",
-            "Apple Music account media-user-token cookie",
-            None,
-        )],
+        prefs: vec![
+            text_input_pref(
+                MEDIA_USER_TOKEN_KEY,
+                "Media User Token",
+                "Apple Music account media-user-token cookie",
+                None,
+            ),
+            PreferenceItem {
+                pref_type: PreferenceType::SingleFileInput as i32,
+                id: WVD_PREF_KEY.into(),
+                title: "Widevine Device (.wvd)".into(),
+                subtitle: "Widevine L3 .wvd file required to decrypt Apple Music streams".into(),
+                validation: "wvd".into(),
+                ..Default::default()
+            },
+        ],
     }) {
         error!("Failed to register Apple Music preferences: {:?}", e);
     }

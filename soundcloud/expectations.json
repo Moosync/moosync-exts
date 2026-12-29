@@ -1439,6 +1439,13 @@
                 "pref_type": "PREFERENCE_TYPE_TEXT_INPUT_GROUP",
                 "title": "OAuth Token",
                 "subtitle": "SoundCloud oauth_token cookie for Go+ and library access"
+              },
+              {
+                "id": "wvd_file",
+                "pref_type": "PREFERENCE_TYPE_SINGLE_FILE_INPUT",
+                "title": "Widevine Device (.wvd)",
+                "subtitle": "Optional Widevine L3 .wvd file to unlock Go+ and encrypted 256 kbps HQ streams",
+                "validation": "wvd"
               }
             ]
           }

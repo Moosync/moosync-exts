@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use moosync_edk::{
@@ -16,8 +17,9 @@ use crate::auth::{
     extract_jwt_client_id,
 };
 use crate::drm::{
-    WidevineChallengeSession, build_widevine_license_url, extract_widevine_pssh_uri,
-    load_widevine_device, parse_pssh_from_uri, resolve_master_playlist_variant,
+    WVD_GUEST_PATH, WidevineChallengeSession, build_widevine_license_url,
+    extract_widevine_pssh_uri, load_widevine_device_from_path, parse_pssh_from_uri,
+    resolve_master_playlist_variant,
 };
 use crate::models::{
     API_BASE, SC_APPLICATION_ID, SOUNDCLOUD_HOME, SOUNDCLOUD_ORIGIN, SOUNDCLOUD_REFRESH_URL,
@@ -633,7 +635,13 @@ impl SoundcloudClient {
         })?;
         let pssh = parse_pssh_from_uri(&pssh_uri).map_err(MoosyncError::String)?;
 
-        let device = load_widevine_device().map_err(MoosyncError::String)?;
+        let device = load_widevine_device_from_path(Path::new(WVD_GUEST_PATH))
+            .map_err(MoosyncError::String)?
+            .ok_or_else(|| {
+                MoosyncError::String(
+                    "Widevine device (.wvd) not configured in SoundCloud settings".to_string(),
+                )
+            })?;
         let (challenge, session) =
             WidevineChallengeSession::begin_license_request(device, pssh)
                 .map_err(MoosyncError::String)?;
@@ -681,6 +689,20 @@ impl SoundcloudClient {
                 duration_ms: effective_duration_ms(track, false),
                 decryption_key: None,
             });
+        }
+
+        if !Path::new(WVD_GUEST_PATH).exists() {
+            if let Some(fallback) = select_unencrypted_transcoding(track) {
+                let media_resp = self.resolve_media_url(track, fallback)?;
+                return Ok(ResolvedPlayback {
+                    url: media_resp.url,
+                    duration_ms: effective_duration_ms(track, false),
+                    decryption_key: None,
+                });
+            }
+            return Err(MoosyncError::String(
+                "Widevine device (.wvd) not configured in SoundCloud settings".to_string(),
+            ));
         }
 
         match self.resolve_ctr_drm_playback(track, best) {

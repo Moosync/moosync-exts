@@ -19,7 +19,9 @@ rust_extension(
     allowed_hosts = [
         "*",
     ],
-    allowed_paths = {},
+    allowed_paths = {
+        "{DATA_DIR}/pref_files": "/cache/pref_files",
+    },
     webview_keys = [
         {
             "storage": "cookie",
