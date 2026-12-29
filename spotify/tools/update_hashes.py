@@ -9,9 +9,13 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 
 SOLOIST_X86_64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
 SOLOIST_ARM64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
+SOLOIST_ARM32_URL = "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz"
+SOLOIST_OSX_ARM64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
+SOLOIST_WINDOWS_X86_64_URL = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"
 MAX_HISTORY_ENTRIES = 7
 
 BINARY_ALIASES = {
@@ -23,6 +27,12 @@ BINARY_ALIASES = {
     "_SOLOIST_ARM64_BINS": "_SOLOIST_ARM64_BINS",
     "soloist_arm64_aligned": "_SOLOIST_ARM64_ALIGNED_BINS",
     "_SOLOIST_ARM64_ALIGNED_BINS": "_SOLOIST_ARM64_ALIGNED_BINS",
+    "soloist_arm32": "_SOLOIST_ARM32_BINS",
+    "_SOLOIST_ARM32_BINS": "_SOLOIST_ARM32_BINS",
+    "soloist_osx_arm64": "_SOLOIST_OSX_ARM64_BINS",
+    "_SOLOIST_OSX_ARM64_BINS": "_SOLOIST_OSX_ARM64_BINS",
+    "soloist_windows_x86_64": "_SOLOIST_WINDOWS_X86_64_BINS",
+    "_SOLOIST_WINDOWS_X86_64_BINS": "_SOLOIST_WINDOWS_X86_64_BINS",
 }
 
 SOLOIST_VERSIONED_BINARIES = [
@@ -30,6 +40,9 @@ SOLOIST_VERSIONED_BINARIES = [
     "_SOLOIST_X86_64_ALIGNED_BINS",
     "_SOLOIST_ARM64_BINS",
     "_SOLOIST_ARM64_ALIGNED_BINS",
+    "_SOLOIST_ARM32_BINS",
+    "_SOLOIST_OSX_ARM64_BINS",
+    "_SOLOIST_WINDOWS_X86_64_BINS",
 ]
 
 ALIGNED_SOLOIST_BINARIES = {
@@ -42,6 +55,9 @@ JUSTIFICATION_TEMPLATES = {
     "_SOLOIST_X86_64_ALIGNED_BINS": "16KB-aligned Spotify Soloist playback daemon for Android x86_64",
     "_SOLOIST_ARM64_BINS": "Spotify Soloist playback daemon for Android arm64",
     "_SOLOIST_ARM64_ALIGNED_BINS": "16KB-aligned Spotify Soloist playback daemon for Android arm64",
+    "_SOLOIST_ARM32_BINS": "Spotify Soloist playback daemon for Linux arm32",
+    "_SOLOIST_OSX_ARM64_BINS": "Spotify Soloist playback daemon for macOS arm64",
+    "_SOLOIST_WINDOWS_X86_64_BINS": "Spotify Soloist playback daemon for Windows x86_64",
 }
 
 
@@ -122,27 +138,55 @@ def soloist_binary_filename(aligned: bool, tag: str | None) -> str:
     return f"{prefix}_{tag}" if tag else prefix
 
 
+def _is_soloist_binary_entry(name: str) -> bool:
+    return name in ("soloist", "soloist.exe") or name.endswith(("/soloist", "/soloist.exe"))
+
+
+def _is_changelog_entry(name: str) -> bool:
+    return name == "CHANGELOG.md" or name.endswith("/CHANGELOG.md")
+
+
+def extract_soloist_release(
+    archive_bytes: bytes,
+    is_zip: bool,
+    source_label: str = "archive",
+) -> tuple[bytes, str | None]:
+    binary_bytes: bytes | None = None
+    changelog_text: str | None = None
+    if is_zip:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes), mode="r") as zf:
+            for name in zf.namelist():
+                if name.endswith("/"):
+                    continue
+                if binary_bytes is None and _is_soloist_binary_entry(name):
+                    binary_bytes = zf.read(name)
+                elif changelog_text is None and _is_changelog_entry(name):
+                    changelog_text = zf.read(name).decode("utf-8", errors="replace")
+    else:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                if binary_bytes is None and (
+                    member.name == "soloist" or member.name.endswith("/soloist")
+                ):
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        binary_bytes = fobj.read()
+                elif changelog_text is None and _is_changelog_entry(member.name):
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        changelog_text = fobj.read().decode("utf-8", errors="replace")
+    if binary_bytes is None:
+        raise RuntimeError(f"soloist binary not found in {source_label}")
+    version = parse_changelog_version(changelog_text) if changelog_text else None
+    return binary_bytes, version
+
+
 def fetch_soloist_release(url: str) -> tuple[bytes, str | None]:
     with urllib.request.urlopen(url, timeout=60) as resp:
         archive_bytes = resp.read()
-    binary_bytes: bytes | None = None
-    changelog_text: str | None = None
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            if member.name == "soloist" or member.name.endswith("/soloist"):
-                fobj = tf.extractfile(member)
-                if fobj is not None:
-                    binary_bytes = fobj.read()
-            elif member.name == "CHANGELOG.md" or member.name.endswith("/CHANGELOG.md"):
-                fobj = tf.extractfile(member)
-                if fobj is not None:
-                    changelog_text = fobj.read().decode("utf-8", errors="replace")
-    if binary_bytes is None:
-        raise RuntimeError(f"soloist binary not found in {url}")
-    version = parse_changelog_version(changelog_text) if changelog_text else None
-    return binary_bytes, version
+    return extract_soloist_release(archive_bytes, url.endswith(".zip"), url)
 
 
 def _format_versioned_entries(entries: list[tuple[str, dict[str, str]]]) -> str:
@@ -220,7 +264,7 @@ def main() -> None:
         "--binary",
         nargs="+",
         action="extend",
-        help="Binary name(s) to update (soloist, soloist_x86_64_aligned, soloist_arm64, soloist_arm64_aligned). Defaults to all soloist binaries.",
+        help="Binary name(s) to update (soloist, soloist_x86_64_aligned, soloist_arm64, soloist_arm64_aligned, soloist_arm32, soloist_osx_arm64, soloist_windows_x86_64). Defaults to all soloist binaries.",
     )
     parser.add_argument(
         "--elf-align-bin",
@@ -229,6 +273,9 @@ def main() -> None:
     )
     parser.add_argument("--url", default=SOLOIST_X86_64_URL, help="Soloist x86_64 release tar.gz URL")
     parser.add_argument("--arm64-url", default=SOLOIST_ARM64_URL, help="Soloist arm64 release tar.gz URL")
+    parser.add_argument("--arm32-url", default=SOLOIST_ARM32_URL, help="Soloist arm32 release tar.gz URL")
+    parser.add_argument("--osx-arm64-url", default=SOLOIST_OSX_ARM64_URL, help="Soloist macOS arm64 release tar.gz URL")
+    parser.add_argument("--windows-x86-64-url", default=SOLOIST_WINDOWS_X86_64_URL, help="Soloist Windows x86_64 release zip URL")
     parser.add_argument("--build-file", help="Path to spotify/BUILD (defaults to $BUILD_WORKSPACE_DIRECTORY/spotify/BUILD)")
     parser.add_argument(
         "--bump-patch",
@@ -252,12 +299,15 @@ def main() -> None:
 
     updates: dict[str, tuple[str, dict[str, str], str]] = {}
 
-    arch_specs = [
+    arch_specs: list[tuple[str, str, str | None]] = [
         (args.url, "_SOLOIST_X86_64_BINS", "_SOLOIST_X86_64_ALIGNED_BINS"),
         (args.arm64_url, "_SOLOIST_ARM64_BINS", "_SOLOIST_ARM64_ALIGNED_BINS"),
+        (args.arm32_url, "_SOLOIST_ARM32_BINS", None),
+        (args.osx_arm64_url, "_SOLOIST_OSX_ARM64_BINS", None),
+        (args.windows_x86_64_url, "_SOLOIST_WINDOWS_X86_64_BINS", None),
     ]
     for url, raw_key, aligned_key in arch_specs:
-        if raw_key not in targets and aligned_key not in targets:
+        if raw_key not in targets and (aligned_key is None or aligned_key not in targets):
             continue
         raw_bytes, version = fetch_soloist_release(url)
         if raw_key in targets:
@@ -269,7 +319,7 @@ def main() -> None:
                 compute_hashes(raw_bytes),
                 f"{JUSTIFICATION_TEMPLATES[raw_key]}{suffix}",
             )
-        if aligned_key in targets:
+        if aligned_key is not None and aligned_key in targets:
             assert elf_align_bin is not None
             aligned_bytes = align_elf_16k(raw_bytes, elf_align_bin)
             aligned_tag = build_soloist_tag(version, short_binary_hash(aligned_bytes))

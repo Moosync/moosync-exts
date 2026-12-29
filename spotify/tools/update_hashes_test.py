@@ -1,5 +1,8 @@
+import io
 import struct
+import tarfile
 import unittest
+import zipfile
 
 try:
     from spotify.tools import update_hashes
@@ -151,6 +154,65 @@ class UpdateHashesTest(unittest.TestCase):
         self.assertNotIn('"soloist_v2.0.0_bbbbbbbb"', pruned)
         self.assertIn('"soloist_v2.0.0_aaaaaaaa"', pruned)
         self.assertIn('"soloist_v2.0.0_cccccccc"', pruned)
+
+    def test_extract_soloist_release_from_zip(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w") as zf:
+            zf.writestr("CHANGELOG.md", "# Soloist Changelog\n\n## Release v2.1.1\n")
+            zf.writestr("soloist.exe", b"windows-soloist-bytes")
+
+        binary_bytes, version = update_hashes.extract_soloist_release(
+            buf.getvalue(),
+            is_zip=True,
+        )
+
+        self.assertEqual(binary_bytes, b"windows-soloist-bytes")
+        self.assertEqual(version, "v2.1.1")
+
+    def test_extract_soloist_release_from_tar_gz(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            changelog = b"# Soloist Changelog\n\n## Release v2.1.1\n"
+            cl_info = tarfile.TarInfo("CHANGELOG.md")
+            cl_info.size = len(changelog)
+            tf.addfile(cl_info, io.BytesIO(changelog))
+            binary = b"macos-soloist-bytes"
+            bin_info = tarfile.TarInfo("soloist")
+            bin_info.size = len(binary)
+            tf.addfile(bin_info, io.BytesIO(binary))
+
+        binary_bytes, version = update_hashes.extract_soloist_release(
+            buf.getvalue(),
+            is_zip=False,
+        )
+
+        self.assertEqual(binary_bytes, b"macos-soloist-bytes")
+        self.assertEqual(version, "v2.1.1")
+
+    def test_resolve_targets_includes_new_desktop_binaries(self) -> None:
+        all_targets = update_hashes.resolve_targets(None)
+        self.assertEqual(
+            all_targets,
+            {
+                "_SOLOIST_X86_64_BINS",
+                "_SOLOIST_X86_64_ALIGNED_BINS",
+                "_SOLOIST_ARM64_BINS",
+                "_SOLOIST_ARM64_ALIGNED_BINS",
+                "_SOLOIST_ARM32_BINS",
+                "_SOLOIST_OSX_ARM64_BINS",
+                "_SOLOIST_WINDOWS_X86_64_BINS",
+            },
+        )
+        self.assertEqual(
+            update_hashes.resolve_targets(
+                ["soloist_arm32", "soloist_osx_arm64", "soloist_windows_x86_64"]
+            ),
+            {
+                "_SOLOIST_ARM32_BINS",
+                "_SOLOIST_OSX_ARM64_BINS",
+                "_SOLOIST_WINDOWS_X86_64_BINS",
+            },
+        )
 
 
 if __name__ == "__main__":

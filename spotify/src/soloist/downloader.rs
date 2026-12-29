@@ -18,7 +18,7 @@ pub fn get_soloist_download_url(os: &str, arch: &str) -> MoosyncResult<String> {
     let archive_name = match (os, arch) {
         ("linux" | "android", "x86_64") => "soloist_release_x86_64.tar.gz",
         ("linux" | "android", "aarch64") => "soloist_release_arm64.tar.gz",
-        ("darwin" | "macos", "x86_64") => "soloist_release_osx_x86_64.tar.gz",
+        ("linux", "arm") => "soloist_release_arm32.tar.gz",
         ("darwin" | "macos", "aarch64") => "soloist_release_osx_arm64.tar.gz",
         ("windows", "x86_64") => "soloist_release_windows_x86_64.zip",
         _ => {
