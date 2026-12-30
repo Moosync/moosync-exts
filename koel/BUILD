@@ -19,6 +19,9 @@ rust_extension(
         PROVIDER_SCOPES.ACCOUNTS,
         PROVIDER_SCOPES.ALBUM_SONGS,
         PROVIDER_SCOPES.ARTIST_SONGS,
+        PROVIDER_SCOPES.SCROBBLE,
+        PROVIDER_SCOPES.RECOMMENDATIONS,
+        PROVIDER_SCOPES.ANALYTICS,
     ],
     display_name = "Koel",
     edition = "2024",
@@ -59,4 +62,22 @@ rust_test(
         "@koel_crates//:serde",
         "@koel_crates//:serde_json",
     ],
+)
+
+rust_test(
+    name = "cache_keys_test",
+    srcs = ["src/cache_keys.rs"],
+    edition = "2024",
+)
+
+rust_library(
+    name = "recommendations_helper_lib",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "recommendations_helper_test",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
 )

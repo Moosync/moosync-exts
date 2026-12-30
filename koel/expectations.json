@@ -314,7 +314,7 @@
         "type": "send_main_command",
         "request": {
           "get_cache": {
-            "key": "app.moosync.koel.search:moosync"
+            "key": "app.moosync.koel.http_localhost:search:moosync"
           }
         },
         "response": {
@@ -366,7 +366,7 @@
         "type": "send_main_command",
         "request": {
           "set_cache": {
-            "key": "app.moosync.koel.search:moosync",
+            "key": "app.moosync.koel.http_localhost:search:moosync",
             "data": "CpkBCpYBCiQwMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2YyEk1vb3N5bmMgVGVzdCBUcmFja0IEMjAxNnIICLsBEML5tiqiAT8KPWV4dGVuc2lvbjovL21vb3N5bmMua29lbC8wMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2bRAQAAAAAAAAAA",
             "ttl_seconds": "7200"
           }
@@ -567,7 +567,7 @@
         "type": "send_main_command",
         "request": {
           "get_cache": {
-            "key": "app.moosync.koel.user_playlists"
+            "key": "app.moosync.koel.http_localhost:user_playlists"
           }
         },
         "response": {
@@ -619,7 +619,7 @@
         "type": "send_main_command",
         "request": {
           "set_cache": {
-            "key": "app.moosync.koel.user_playlists",
+            "key": "app.moosync.koel.http_localhost:user_playlists",
             "data": "ChYKCWFsbF9zb25ncxIJQWxsIHNvbmdzCkUKJDAxYTFmY2VlLTNmOWItNzBiYS1hYmMzLWQyMWNkMjdhODNhMRIVTW9vc3luYyBUZXN0IFBsYXlsaXN0OgRrb2VsSAEKRQokMDFhMWZjZWUtNTk2NC03M2MzLWE2MDktZGE2MDE5OWZjNDljEhVNb29zeW5jIFRlc3QgUGxheWxpc3Q6BGtvZWxIAQ==",
             "ttl_seconds": "3600"
           }
@@ -820,7 +820,7 @@
         "type": "send_main_command",
         "request": {
           "get_cache": {
-            "key": "app.moosync.koel.playlist_songs:01a1fcee-5964-73c3-a609-da60199fc49c:"
+            "key": "app.moosync.koel.http_localhost:playlist_songs:01a1fcee-5964-73c3-a609-da60199fc49c:"
           }
         },
         "response": {
@@ -872,7 +872,7 @@
         "type": "send_main_command",
         "request": {
           "set_cache": {
-            "key": "app.moosync.koel.playlist_songs:01a1fcee-5964-73c3-a609-da60199fc49c:",
+            "key": "app.moosync.koel.http_localhost:playlist_songs:01a1fcee-5964-73c3-a609-da60199fc49c:",
             "data": "CvQBCpYBCiQwMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2YyEk1vb3N5bmMgVGVzdCBUcmFja0IEMjAxNnIICLsBEML5tiqiAT8KPWV4dGVuc2lvbjovL21vb3N5bmMua29lbC8wMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2bRAQAAAAAAAAAAEi4KGjAxbTd5ZXZ0bnduc3R6ZTljdmYxY2QwazN2EgpUZXN0IEFsYnVtMgQyMDE2GikKGjAxbTd5ZXZ0MW5waHQ4Y3plY3J5cWY2YjR2GgtUZXN0IEFydGlzdA==",
             "ttl_seconds": "3600"
           }
@@ -1073,7 +1073,7 @@
         "type": "send_main_command",
         "request": {
           "get_cache": {
-            "key": "app.moosync.koel.album_songs:Test Album:"
+            "key": "app.moosync.koel.http_localhost:album_songs:Test Album:"
           }
         },
         "response": {
@@ -1166,7 +1166,7 @@
         "type": "send_main_command",
         "request": {
           "set_cache": {
-            "key": "app.moosync.koel.album_songs:Test Album:",
+            "key": "app.moosync.koel.http_localhost:album_songs:Test Album:",
             "data": "CvQBCpYBCiQwMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2YyEk1vb3N5bmMgVGVzdCBUcmFja0IEMjAxNnIICLsBEML5tiqiAT8KPWV4dGVuc2lvbjovL21vb3N5bmMua29lbC8wMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2bRAQAAAAAAAAAAEi4KGjAxbTd5ZXZ0bnduc3R6ZTljdmYxY2QwazN2EgpUZXN0IEFsYnVtMgQyMDE2GikKGjAxbTd5ZXZ0MW5waHQ4Y3plY3J5cWY2YjR2GgtUZXN0IEFydGlzdBIBMg=="
           }
         },
@@ -1366,7 +1366,7 @@
         "type": "send_main_command",
         "request": {
           "get_cache": {
-            "key": "app.moosync.koel.artist_songs:Test Artist:"
+            "key": "app.moosync.koel.http_localhost:artist_songs:Test Artist:"
           }
         },
         "response": {
@@ -1459,7 +1459,7 @@
         "type": "send_main_command",
         "request": {
           "set_cache": {
-            "key": "app.moosync.koel.artist_songs:Test Artist:",
+            "key": "app.moosync.koel.http_localhost:artist_songs:Test Artist:",
             "data": "CvQBCpYBCiQwMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2YyEk1vb3N5bmMgVGVzdCBUcmFja0IEMjAxNnIICLsBEML5tiqiAT8KPWV4dGVuc2lvbjovL21vb3N5bmMua29lbC8wMWExZmNlZC1lYmNhLTcxOWEtYjMwNC04NjdiNzZiZjBiM2bRAQAAAAAAAAAAEi4KGjAxbTd5ZXZ0bnduc3R6ZTljdmYxY2QwazN2EgpUZXN0IEFsYnVtMgQyMDE2GikKGjAxbTd5ZXZ0MW5waHQ4Y3plY3J5cWY2YjR2GgtUZXN0IEFydGlzdBIBMg==",
             "ttl_seconds": "86400"
           }
@@ -1971,7 +1971,7 @@
         "type": "send_main_command",
         "request": {
           "get_cache": {
-            "key": "app.moosync.koel.search:ambient"
+            "key": "app.moosync.koel.http_localhost_8000:search:ambient"
           }
         },
         "response": {

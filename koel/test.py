@@ -1,4 +1,4 @@
-# pylint: disable=no-member,unused-import
+# pylint: disable=no-member,unused-import,too-many-lines
 import json
 
 import core.types.protos.extensions_pb2 as pb
@@ -16,16 +16,21 @@ from core.types.protos.extensions_pb2 import (
     RequestedArtistSongsRequest,
     RequestedPlaylistSongsRequest,
     RequestedPlaylistsRequest,
+    RequestedRecommendationsRequest,
     RequestedSearchResultRequest,
+    ScrobbleRequest,
 )
 from core.types.protos.preferences_pb2 import PreferenceItem, PreferenceType
 from core.types.protos.songs_pb2 import (
     Album,
+    AnalyticsQueryOptions,
+    AnalyticsSortBy,
     Artist,
     InnerSong,
     PlaybackUrl,
     SearchResult,
     Song,
+    SongAnalytics,
 )
 from google.protobuf.struct_pb2 import Value
 import pytest
@@ -111,6 +116,10 @@ def logged_in_entry(moounit: Moounit):
         ignore_fields=["batch_http_request.requests.headers.Authorization"],
     )
     moounit.replay_ignore(
+        request=MainCommand(set_cache=pb.SetCacheRequest()),
+        ignore_fields=["set_cache.data"],
+    )
+    moounit.replay_ignore(
         request=BatchHttpRequest(),
         ignore_fields=["headers.Authorization"],
     )
@@ -194,7 +203,7 @@ def logged_in_entry(moounit: Moounit):
 def test_get_provider_scopes(entry: Moounit):
     scopes = sorted(s.scope for s in entry.manifest.scopes)
 
-    assert len(scopes) == 7
+    assert len(scopes) == 10
     expected_scopes = sorted(
         [
             pb.ExtensionProviderScope.SEARCH,
@@ -204,6 +213,9 @@ def test_get_provider_scopes(entry: Moounit):
             pb.ExtensionProviderScope.ACCOUNTS,
             pb.ExtensionProviderScope.PLAYLISTS,
             pb.ExtensionProviderScope.PLAYBACK_DETAILS,
+            pb.ExtensionProviderScope.SCROBBLE,
+            pb.ExtensionProviderScope.RECOMMENDATIONS,
+            pb.ExtensionProviderScope.ANALYTICS,
         ]
     )
     assert scopes == expected_scopes
@@ -220,6 +232,8 @@ def test_search(logged_in_entry: Moounit):
     assert len(songs) == 1
     assert songs[0].song.id == "app.moosync.koel:01a1fced-ebca-719a-b304-867b76bf0b3f"
     assert songs[0].song.title == "Moosync Test Track"
+    assert songs[0].artists[0].artist_name == "Test Artist"
+    assert songs[0].album.album_name == "Test Album"
 
 
 def test_requested_playlists(logged_in_entry: Moounit):
@@ -295,7 +309,11 @@ def test_custom_request(logged_in_entry: Moounit):
 def test_playback_details_requested(logged_in_entry: Moounit):
     song_id = "01a1fced-ebca-719a-b304-867b76bf0b3f"
     logged_in_entry.expect_command(
-        MainCommand(set_cache=pb.SetCacheRequest(key=f"playback_offline:{song_id}")),
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key=f"http_localhost:playback_offline:{song_id}"
+            )
+        ),
         MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
         times=1,
     )
@@ -320,21 +338,29 @@ def test_playback_details_requested(logged_in_entry: Moounit):
 
 
 def test_search_cache_hit(entry: Moounit):
-    cached_search = SearchResult(
-        songs=[
-            Song(
-                song=InnerSong(
-                    id="koel:cached_koel_1",
-                    title="Cached Koel Song",
-                )
-            )
-        ]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "koel:cached_koel_1",
+                        "title": "Cached Koel Song",
+                        "type": 1,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+        }
+    ).encode("utf-8")
     entry.expect_command(
-        command=MainCommand(get_cache=GetCacheRequest(key="search:ambient")),
-        response=MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached_search.SerializeToString())
+        command=MainCommand(
+            get_cache=GetCacheRequest(key="http_localhost_8000:search:ambient")
         ),
+        response=MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
     )
 
     ret = entry.send_command(
@@ -483,7 +509,9 @@ def test_search_koel_song_url_cache_miss(moounit: Moounit):
     song_id = "01a1fced-ebca-719a-b304-867b76bf0b3f"
     url = f"http://localhost/#/songs/{song_id}"
     moounit.expect_command(
-        MainCommand(get_cache=GetCacheRequest(key=f"search:{url.lower()}")),
+        MainCommand(
+            get_cache=GetCacheRequest(key=f"http_localhost:search:{url.lower()}")
+        ),
         MainCommandResponse(get_cache=GetCacheResponse()),
         times=1,
     )
@@ -519,7 +547,9 @@ def test_search_koel_song_url_cache_miss(moounit: Moounit):
         request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
     )
     moounit.expect_command(
-        MainCommand(set_cache=pb.SetCacheRequest(key=f"search:{url.lower()}")),
+        MainCommand(
+            set_cache=pb.SetCacheRequest(key=f"http_localhost:search:{url.lower()}")
+        ),
         MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
         times=1,
     )
@@ -587,8 +617,12 @@ def test_playlist_songs_flat_pagination(moounit: Moounit):
         request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
     )
     playlist_id = "pl-big-1"
-    _mock_koel_cache_miss_and_set(moounit, f"playlist_songs:{playlist_id}:")
-    _mock_koel_cache_miss_and_set(moounit, f"playlist_songs:{playlist_id}:offset:100")
+    _mock_koel_cache_miss_and_set(
+        moounit, f"http_localhost:playlist_songs:{playlist_id}:"
+    )
+    _mock_koel_cache_miss_and_set(
+        moounit, f"http_localhost:playlist_songs:{playlist_id}:offset:100"
+    )
     _mock_koel_get(
         moounit,
         f"api/playlists/{playlist_id}/songs",
@@ -623,7 +657,7 @@ def test_album_songs_flat_single_page_stops(moounit: Moounit):
         request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
     )
     album_id = "alb-flat-1"
-    _mock_koel_cache_miss_and_set(moounit, f"album_songs:{album_id}:")
+    _mock_koel_cache_miss_and_set(moounit, f"http_localhost:album_songs:{album_id}:")
     _mock_koel_get(
         moounit,
         f"api/albums/{album_id}/songs?page=1",
@@ -647,8 +681,10 @@ def test_artist_songs_paginated_envelope(moounit: Moounit):
         request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
     )
     artist_id = "art-paged-1"
-    _mock_koel_cache_miss_and_set(moounit, f"artist_songs:{artist_id}:")
-    _mock_koel_cache_miss_and_set(moounit, f"artist_songs:{artist_id}:page:2")
+    _mock_koel_cache_miss_and_set(moounit, f"http_localhost:artist_songs:{artist_id}:")
+    _mock_koel_cache_miss_and_set(
+        moounit, f"http_localhost:artist_songs:{artist_id}:page:2"
+    )
     _mock_koel_get(
         moounit,
         f"api/artists/{artist_id}/songs?page=1",
@@ -694,7 +730,7 @@ def test_all_songs_respects_meta_last_page(moounit: Moounit):
     moounit.replay_ignore(
         request=pb.SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
     )
-    _mock_koel_cache_miss_and_set(moounit, "playlist_songs:all_songs:")
+    _mock_koel_cache_miss_and_set(moounit, "http_localhost:playlist_songs:all_songs:")
     _mock_koel_get(
         moounit,
         "api/songs?page=1",
@@ -732,7 +768,11 @@ def test_playback_details_offline_uses_cached_stream_and_sets_cache_key(
         times=1,
     )
     moounit.expect_command(
-        MainCommand(get_cache=GetCacheRequest(key=f"playback_offline:{song_id}")),
+        MainCommand(
+            get_cache=GetCacheRequest(
+                key=f"http_localhost_8000:playback_offline:{song_id}"
+            )
+        ),
         MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
         times=1,
     )
@@ -754,3 +794,568 @@ def test_playback_details_offline_uses_cached_stream_and_sets_cache_key(
     ).playback_details_requested
     assert resp.url == f"http://localhost/play/{song_id}?t=saved-tok"
     assert resp.cache_key == f"koel:{song_id}"
+
+
+def test_scrobble_calls_play_and_204_scrobble_and_ignores_foreign(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+
+    foreign_ret = moounit.send_command(
+        ExtensionCommand(
+            scrobble=ScrobbleRequest(
+                song=Song(
+                    song=InnerSong(
+                        id="app.moosync.spotify:track1",
+                        extension="app.moosync.spotify",
+                        title="Foreign Song",
+                    )
+                )
+            )
+        )
+    )
+    assert foreign_ret.HasField("scrobble")
+
+    song_id = "koel-track-42"
+    moounit.expect_command(
+        MainCommand(system_time=pb.SystemTimeRequest()),
+        MainCommandResponse(system_time=pb.SystemTimeResponse(timestamp=1700001234)),
+        times=2,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url="http://localhost/api/interaction/play", method="POST"
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=b'{"id":1,"play_count":3}',
+                        )
+                    )
+                ]
+            )
+        ),
+        times=2,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url=f"http://localhost/api/{song_id}/scrobble", method="POST"
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(response=pb.HttpResponse(status_code=204, body=b""))
+                ]
+            )
+        ),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            scrobble=ScrobbleRequest(
+                song=Song(
+                    song=InnerSong(
+                        id=f"app.moosync.koel:{song_id}",
+                        extension="app.moosync.koel",
+                        playback_url=PlaybackUrl(
+                            url=f"extension://app.moosync.koel/{song_id}"
+                        ),
+                    )
+                )
+            )
+        )
+    )
+    assert ret.HasField("scrobble")
+
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url=f"http://localhost/api/{song_id}/scrobble", method="POST"
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=500, body=b'{"error":"lastfm disabled"}'
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    ret_best_effort = moounit.send_command(
+        ExtensionCommand(
+            scrobble=ScrobbleRequest(
+                song=Song(
+                    song=InnerSong(
+                        id=f"app.moosync.koel:{song_id}",
+                        extension="app.moosync.koel",
+                    )
+                )
+            )
+        )
+    )
+    assert ret_best_effort.HasField("scrobble")
+
+
+def test_recommendations_explore_overview_and_cache(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(request=pb.SetCacheRequest(), ignore_fields=["data"])
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="http_localhost:explore")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.koel",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_listening_history=pb.GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_listening_history=pb.GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    seed_song = Song(
+        song=InnerSong(id="spotify:track:seed1", title="Seed Song"),
+        artists=[Artist(artist_name="Synth Artist")],
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_analytics=pb.GetAnalyticsResponse(
+                songs=[
+                    SongAnalytics(
+                        song_id="spotify:track:seed1",
+                        play_count=4,
+                        skip_count=0,
+                        song=seed_song,
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_top_artists=pb.GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_artists=pb.GetTopArtistsResponse(artists=[])),
+        times=1,
+    )
+    _mock_koel_get(
+        moounit,
+        "api/search?q=Synth%20Artist",
+        {
+            "songs": [
+                {
+                    "id": "k-search-1",
+                    "title": "Matched Synth",
+                    "artist_id": "art-synth",
+                    "artist_name": "Synth Artist",
+                    "album_id": "alb-synth",
+                    "album_name": "Synth Album",
+                    "length": 200.0,
+                }
+            ],
+            "artists": [{"id": "art-synth", "name": "Synth Artist"}],
+            "albums": [],
+        },
+    )
+    _mock_koel_get(
+        moounit,
+        "api/artists/art-synth/songs?page=1",
+        [
+            {
+                "id": "k-artist-1",
+                "title": "Artist Deep Cut",
+                "artist_id": "art-synth",
+                "artist_name": "Synth Artist",
+                "album_id": "alb-synth",
+                "album_name": "Synth Album",
+                "length": 210.0,
+            }
+        ],
+    )
+    _mock_koel_get(
+        moounit,
+        "api/overview",
+        {
+            "most_played_songs": [
+                {
+                    "id": "k-over-1",
+                    "title": "Overview Favorite",
+                    "artist_id": "art-other",
+                    "artist_name": "Other Artist",
+                    "album_id": "alb-other",
+                    "album_name": "Other Album",
+                    "length": 190.0,
+                }
+            ]
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="http_localhost:explore",
+                ttl_seconds=3600,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                limit=3,
+            )
+        )
+    )
+    songs = ret.requested_recommendations.songs
+    assert [s.song.title for s in songs] == [
+        "Matched Synth",
+        "Artist Deep Cut",
+        "Overview Favorite",
+    ]
+    assert songs[0].artists[0].artist_name == "Synth Artist"
+    assert songs[0].album.album_name == "Synth Album"
+
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {"id": "k-search-1", "title": "Matched Synth", "type": 1},
+                    "artists": [
+                        {"artist_name": "Synth Artist", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": "k-artist-1", "title": "Artist Deep Cut", "type": 1},
+                    "artists": [
+                        {"artist_name": "Synth Artist", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": "k-over-1", "title": "Overview Favorite", "type": 1},
+                    "artists": [
+                        {"artist_name": "Other Artist", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="http_localhost:explore")),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    filtered = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=["app.moosync.koel:k-search-1"],
+                exclude_titles_artists=["artist   deep cut|synth artist"],
+                limit=1,
+            )
+        )
+    ).requested_recommendations
+    assert [s.song.title for s in filtered.songs] == ["Overview Favorite"]
+
+
+def test_recommendations_autoplay_falls_back_to_songs_page_on_v5(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(request=pb.SetCacheRequest(), ignore_fields=["data"])
+    _mock_koel_get(
+        moounit,
+        "api/search?q=Unknown%20Seed",
+        {"songs": [], "artists": [], "albums": []},
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(url="http://localhost/api/overview", method="GET")
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(response=pb.HttpResponse(status_code=404, body=b"{}"))
+                ]
+            )
+        ),
+        times=1,
+    )
+    _mock_koel_get(
+        moounit,
+        "api/songs?page=1",
+        {
+            "data": [_make_koel_song_json(0), _make_koel_song_json(1)],
+            "meta": {"current_page": 1, "last_page": 1},
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="http_localhost:history:app.moosync.koel:seed-v5",
+                ttl_seconds=1800,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="app.moosync.koel:seed-v5",
+                            title="Unknown Seed",
+                        )
+                    )
+                ],
+                refresh=True,
+                limit=5,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "Koel Track 0",
+        "Koel Track 1",
+    ]
+
+
+def test_scrobble_handles_resolved_http_playback_url(moounit: Moounit):
+    _setup_koel_entry(moounit, logged_in=True)
+    song_id = "koel-resolved-99"
+    moounit.expect_command(
+        MainCommand(system_time=pb.SystemTimeRequest()),
+        MainCommandResponse(system_time=pb.SystemTimeResponse(timestamp=1700005678)),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url="http://localhost/api/interaction/play", method="POST"
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200, body=b'{"id":2,"play_count":1}'
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url=f"http://localhost/api/{song_id}/scrobble", method="POST"
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(response=pb.HttpResponse(status_code=204, body=b""))
+                ]
+            )
+        ),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            scrobble=ScrobbleRequest(
+                song=Song(
+                    song=InnerSong(
+                        id=f"app.moosync.koel:{song_id}",
+                        extension="app.moosync.koel",
+                        playback_url=PlaybackUrl(
+                            url=f"http://localhost/play/{song_id}?t=tok"
+                        ),
+                    )
+                )
+            )
+        )
+    )
+    assert ret.HasField("scrobble")
+
+
+def test_recommendations_interleaves_seeds_and_tolerates_mixed_overview(
+    moounit: Moounit,
+):
+    _setup_koel_entry(moounit, logged_in=True)
+    moounit.replay_ignore(request=pb.SetCacheRequest(), ignore_fields=["data"])
+    _mock_koel_get(
+        moounit,
+        "api/search?q=Artist%20One",
+        {
+            "songs": [
+                {
+                    "id": "a1-1",
+                    "title": "A1 Track 1",
+                    "artist_id": "art-1",
+                    "artist_name": "Artist One",
+                    "length": 180.0,
+                },
+                {
+                    "id": "a1-2",
+                    "title": "A1 Track 2",
+                    "artist_id": "art-1",
+                    "artist_name": "Artist One",
+                    "length": 180.0,
+                },
+            ],
+            "artists": [],
+            "albums": [],
+        },
+    )
+    _mock_koel_get(
+        moounit,
+        "api/search?q=Artist%20Two",
+        {
+            "songs": [
+                {
+                    "id": "a2-1",
+                    "title": "A2 Track 1",
+                    "artist_id": "art-2",
+                    "artist_name": "Artist Two",
+                    "length": 180.0,
+                }
+            ],
+            "artists": [],
+            "albums": [],
+        },
+    )
+    _mock_koel_get(
+        moounit,
+        "api/overview",
+        {
+            "most_played_songs": [
+                {
+                    "id": "ov-1",
+                    "title": "Overview Mixed Hit",
+                    "artist_id": "art-3",
+                    "artist_name": "Artist Three",
+                    "length": 195.0,
+                }
+            ],
+            "recently_played": ["raw-id-only-1", "raw-id-only-2"],
+            "recently_added_songs": None,
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="http_localhost:history:Seed One,Seed Two",
+                ttl_seconds=1800,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                related_songs=[
+                    Song(
+                        song=InnerSong(id="", title="Seed One"),
+                        artists=[Artist(artist_name="Artist One")],
+                    ),
+                    Song(
+                        song=InnerSong(id="", title="Seed Two"),
+                        artists=[Artist(artist_name="Artist Two")],
+                    ),
+                ],
+                refresh=True,
+                limit=4,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "A1 Track 1",
+        "A2 Track 1",
+        "A1 Track 2",
+        "Overview Mixed Hit",
+    ]

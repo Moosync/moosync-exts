@@ -25,7 +25,9 @@ rust_extension(
         PROVIDER_SCOPES.PLAYLIST_SONGS,
         PROVIDER_SCOPES.ARTIST_SONGS,
         PROVIDER_SCOPES.ALBUM_SONGS,
+        PROVIDER_SCOPES.RECOMMENDATIONS,
         PROVIDER_SCOPES.ACCOUNTS,
+        PROVIDER_SCOPES.ANALYTICS,
     ],
     version = "2.3.1",
     webview_keys = [
@@ -116,6 +118,18 @@ rust_test(
     deps = [":soundcloud_matching"],
 )
 
+rust_library(
+    name = "recommendations_helper_lib",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "recommendations_helper_test",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
@@ -123,6 +137,7 @@ test_suite(
         ":drm_test",
         ":matching_test",
         ":models_test",
+        ":recommendations_helper_test",
         ":url_parser_test",
     ],
 )

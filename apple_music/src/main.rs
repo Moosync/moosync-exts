@@ -1,5 +1,7 @@
 #![no_main]
 
+use std::collections::HashSet;
+
 use moosync_edk::{
     MoosyncResult,
     api::{
@@ -14,16 +16,17 @@ use moosync_edk::{
         CapturedWebviewKey, CustomRequest, CustomRequestResponse, ExtensionAccountDetail,
         OauthCallbackRequest, OauthCallbackResponse, PerformAccountLoginRequest,
         PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, PreferenceChangedRequest,
-        RegisterOauthRequest, RegisterUserPreferenceRequest,
-        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
-        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
-        RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
-        RequestedRecommendationsRequest, RequestedRecommendationsResponse,
-        RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
-        RequestedSongFromIdResponse, SearchResult, SetAccountRequest, Song, WebviewKeySelector,
-        WebviewLoginConfig, WebviewStorageKind,
+        PlaybackDetailsRequestedResponse, PreferenceChangedRequest, RecommendationContext,
+        RegisterOauthRequest, RegisterUserPreferenceRequest, RequestedAlbumSongsRequest,
+        RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
+        RequestedPlaylistSongsRequest, RequestedPlaylistSongsResponse, RequestedPlaylistsRequest,
+        RequestedPlaylistsResponse, RequestedRecommendationsRequest,
+        RequestedRecommendationsResponse, RequestedSearchResultRequest,
+        RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
+        SearchResult, SetAccountRequest, Song, WebviewKeySelector, WebviewLoginConfig,
+        WebviewStorageKind,
     },
+    warn,
 };
 
 mod cache_keys;
@@ -31,13 +34,25 @@ mod client;
 mod matching;
 mod pagination;
 mod pssh;
+mod recommendations;
 mod url_parser;
 mod utils;
 
+use cache_keys::{RECOMMENDATIONS_EXPLORE_TTL_SECS, RECOMMENDATIONS_HISTORY_TTL_SECS};
 use client::AppleMusicClient;
 use matching::{build_fallback_search_query, extract_own_catalog_id, select_best_fallback_match};
+use recommendations::{
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds,
+    extract_owned_catalog_artist_id, history_fingerprint, interleave_groups, interleave_lists,
+    resolve_recommendation_limit, sample_diverse_seeds,
+};
 use url_parser::{AppleMusicQuery, classify_query};
 use utils::{extract_media_user_token, strip_id_prefix};
+
+const MAX_RECOMMENDATION_SEEDS: usize = 4;
+const SIMILAR_ARTISTS_PER_SEED: usize = 3;
+const MAX_SIMILAR_ARTISTS_TOTAL: usize = 6;
+const TOP_SONGS_PER_ARTIST: usize = 8;
 
 const MEDIA_USER_TOKEN_KEY: &str = "media_user_token";
 const MEDIA_USER_TOKEN_COOKIE: &str = "media-user-token";
@@ -174,6 +189,138 @@ impl AppleMusic {
         self.client.set_user_token(&token)?;
         self.sync_account(Some(&token));
         Ok(())
+    }
+
+    /// Resolves a seed song to an Apple Music catalog artist ID via strict ID validation or search.
+    fn resolve_seed_artist_id(&self, seed: &Song) -> Option<String> {
+        if let Some(artist) = seed.artists.first()
+            && let Some(artist_id) = extract_owned_catalog_artist_id(
+                artist.artist_id.as_deref(),
+                artist.extension.as_deref(),
+            )
+        {
+            return Some(artist_id);
+        }
+
+        let inner = seed.song.as_ref();
+        if let Some(catalog_song_id) = extract_own_catalog_id(
+            inner.and_then(|s| s.id.as_deref()),
+            inner.and_then(|s| s.extension.as_deref()),
+            inner.and_then(|s| s.url.as_deref()),
+        ) {
+            match self.client.get_song_artist_ids(&catalog_song_id) {
+                Ok(artist_ids) => {
+                    if let Some(first_artist) = artist_ids.into_iter().next() {
+                        return Some(first_artist);
+                    }
+                }
+                Err(err) => {
+                    warn!("Apple Music song artist lookup failed for {catalog_song_id}: {err:?}");
+                }
+            }
+        }
+
+        let artists: Vec<&str> = seed
+            .artists
+            .iter()
+            .filter_map(|a| a.artist_name.as_deref())
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("unknown artist"))
+            .collect();
+        if let Some(primary_artist) = artists.first() {
+            match self
+                .client
+                .search_catalog_artist_id(primary_artist, Some(primary_artist))
+            {
+                Ok(Some(artist_id)) => return Some(artist_id),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("Apple Music artist search failed for '{primary_artist}': {err:?}");
+                }
+            }
+        }
+
+        let query = build_fallback_search_query(inner.and_then(|s| s.title.as_deref()), &artists)?;
+        let candidates = match self.client.search_catalog_songs(&query, 5) {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                warn!("Apple Music seed song search failed for '{query}': {err:?}");
+                return None;
+            }
+        };
+        let matched_song_id = select_best_fallback_match(
+            inner.and_then(|s| s.title.as_deref()).unwrap_or_default(),
+            &artists,
+            seed.album.as_ref().and_then(|a| a.album_name.as_deref()),
+            inner.and_then(|s| s.duration.as_ref()).map(|d| d.seconds),
+            &candidates,
+        )?;
+        match self.client.get_song_artist_ids(&matched_song_id) {
+            Ok(ids) => ids.into_iter().next(),
+            Err(err) => {
+                warn!("Apple Music matched song artist lookup failed for {matched_song_id}: {err:?}");
+                None
+            }
+        }
+    }
+
+    /// Generates history-seeded catalog recommendations via similar artists and top songs.
+    fn collect_history_seeded_songs(&self, seed_source: &[Song]) -> Vec<Song> {
+        let mut seed_artist_ids = Vec::new();
+        let mut seen_seed_artists = HashSet::new();
+        for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
+            if let Some(artist_id) = self.resolve_seed_artist_id(seed)
+                && seen_seed_artists.insert(artist_id.clone())
+            {
+                seed_artist_ids.push(artist_id);
+            }
+        }
+
+        let mut target_artist_ids = Vec::new();
+        let mut seen_targets = HashSet::new();
+        for seed_artist_id in &seed_artist_ids {
+            let similar = match self
+                .client
+                .get_similar_artist_ids(seed_artist_id, SIMILAR_ARTISTS_PER_SEED)
+            {
+                Ok(ids) => ids,
+                Err(err) => {
+                    warn!("Apple Music similar-artists failed for {seed_artist_id}: {err:?}");
+                    Vec::new()
+                }
+            };
+            if similar.is_empty() {
+                if target_artist_ids.len() < MAX_SIMILAR_ARTISTS_TOTAL
+                    && seen_targets.insert(seed_artist_id.clone())
+                {
+                    target_artist_ids.push(seed_artist_id.clone());
+                }
+            } else {
+                for sim_id in similar {
+                    if target_artist_ids.len() >= MAX_SIMILAR_ARTISTS_TOTAL {
+                        break;
+                    }
+                    if seen_targets.insert(sim_id.clone()) {
+                        target_artist_ids.push(sim_id);
+                    }
+                }
+            }
+        }
+
+        let mut groups = Vec::with_capacity(target_artist_ids.len());
+        for artist_id in target_artist_ids {
+            match self
+                .client
+                .get_artist_top_songs_limited(&artist_id, TOP_SONGS_PER_ARTIST)
+            {
+                Ok(songs) if !songs.is_empty() => groups.push(songs),
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("Apple Music top-songs failed for artist {artist_id}: {err:?}");
+                }
+            }
+        }
+        interleave_groups(groups)
     }
 }
 
@@ -419,21 +566,99 @@ impl Provider for AppleMusic {
         Ok(resp)
     }
 
+    /// Generates Apple Music recommendations blending Moosync history seeds and personal picks.
     fn requested_recommendations(
         &self,
         req: RequestedRecommendationsRequest,
     ) -> MoosyncResult<RequestedRecommendationsResponse> {
         info!("Get recommendations");
-        let cache_key = cache_keys::recommendations();
-        if !req.refresh {
-            if let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key) {
-                return Ok(cached);
+        let logged_in = self.client.has_user_token();
+        let storefront = self.client.storefront();
+        let has_related = !req.related_songs.is_empty();
+        let is_autoplay = req.context == Some(RecommendationContext::Autoplay as i32);
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
+        let (cache_key, ttl_secs) = if has_related {
+            (
+                cache_keys::recommendations_history(
+                    logged_in,
+                    &storefront,
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECOMMENDATIONS_HISTORY_TTL_SECS,
+            )
+        } else {
+            (
+                cache_keys::recommendations_explore(logged_in, &storefront),
+                RECOMMENDATIONS_EXPLORE_TTL_SECS,
+            )
+        };
+
+        if !req.refresh
+            && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
+        {
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
             }
         }
 
-        let songs = self.client.get_recommendations()?;
-        let resp = RequestedRecommendationsResponse { songs };
-        let _ = set_cache_with_ttl(&cache_key, &resp, Some(3600));
+        let analytics_seeds = if has_related {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seed_source: &[Song] = if has_related {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
+
+        let history_songs = self.collect_history_seeded_songs(seed_source);
+        let personal_songs = if logged_in {
+            match self.client.get_personal_recommendations() {
+                Ok(songs) => songs,
+                Err(err) => {
+                    warn!("Apple Music personal recommendations failed: {err:?}");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let blended = if personal_songs.is_empty() {
+            history_songs
+        } else if history_songs.is_empty() {
+            personal_songs
+        } else if is_autoplay || has_related {
+            interleave_lists(history_songs, personal_songs)
+        } else {
+            interleave_lists(personal_songs, history_songs)
+        };
+
+        let mut collector = RecommendationCollector::from_request(seed_source, &opts);
+        collector.extend_unique(blended);
+
+        let sparse_threshold = (limit / 3).max(5).min(limit);
+        if collector.len() < sparse_threshold {
+            match self.client.get_charts() {
+                Ok(chart_songs) => collector.extend_unique(chart_songs),
+                Err(err) => warn!("Apple Music charts fallback failed: {err:?}"),
+            }
+        }
+
+        let resp = RequestedRecommendationsResponse {
+            songs: collector.into_songs(),
+        };
+        if !resp.songs.is_empty() {
+            let _ = set_cache_with_ttl(&cache_key, &resp, Some(ttl_secs));
+        }
 
         Ok(resp)
     }
@@ -556,5 +781,3 @@ pub extern "C" fn init() {
     }
     info!("Initialized Apple Music extension");
 }
-
-fn main() {}

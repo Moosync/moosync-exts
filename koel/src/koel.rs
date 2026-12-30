@@ -7,6 +7,7 @@ use moosync_edk::{
         Album, Artist, ExtensionAccountDetail, Genre, Playlist, RequestedPlaylistSongsResponse,
         SearchResult, SetAccountRequest, Song,
     },
+    warn,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use crate::pagination::{
 };
 use crate::utils::{
     KoelAlbum, KoelArtist, KoelPlaylist, KoelPlaylistsResponse, KoelSearchResponse, KoelSong,
-    map_album, map_artist, map_inner_song, map_playlist,
+    extract_overview_songs, map_album, map_artist, map_inner_song, map_playlist,
 };
 
 const MAX_PAGED_SONG_LISTS: usize = 4;
@@ -37,14 +38,13 @@ impl Default for KoelClient {
 }
 
 impl KoelClient {
-    fn send_json_request<T: DeserializeOwned>(
+    fn build_request(
         &self,
         method: &str,
         endpoint: &str,
         use_auth: bool,
         body: Option<&Value>,
-        err_kind: KoelError,
-    ) -> Result<T, KoelError> {
+    ) -> Result<(String, HttpRequest), KoelError> {
         let url = if endpoint.starts_with("http") {
             endpoint.to_string()
         } else {
@@ -60,8 +60,23 @@ impl KoelClient {
             req = req.header("Authorization", format!("Bearer {token}"));
         }
         if let Some(json_body) = body {
-            req = req.json(json_body)?;
+            let payload = serde_json::to_vec(json_body)?;
+            req = req
+                .header("Content-Type", "application/json")
+                .body(payload);
         }
+        Ok((url, req))
+    }
+
+    fn send_json_request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        endpoint: &str,
+        use_auth: bool,
+        body: Option<&Value>,
+        err_kind: KoelError,
+    ) -> Result<T, KoelError> {
+        let (url, req) = self.build_request(method, endpoint, use_auth, body)?;
         let resp = request(&req).map_err(|e| {
             error!("HTTP request to {url} failed: {e:?}");
             err_kind.clone()
@@ -70,7 +85,28 @@ impl KoelClient {
             error!("HTTP request to {url} returned non-success status {}", resp.status_code);
             return Err(err_kind);
         }
-        Ok(resp.json()?)
+        Ok(serde_json::from_slice(&resp.body)?)
+    }
+
+    /// Sends an HTTP request that validates a 2xx status code without parsing a JSON body.
+    fn send_status_request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        use_auth: bool,
+        body: Option<&Value>,
+        err_kind: KoelError,
+    ) -> Result<(), KoelError> {
+        let (url, req) = self.build_request(method, endpoint, use_auth, body)?;
+        let resp = request(&req).map_err(|e| {
+            error!("HTTP request to {url} failed: {e:?}");
+            err_kind.clone()
+        })?;
+        if !resp.is_success() {
+            error!("HTTP request to {url} returned non-success status {}", resp.status_code);
+            return Err(err_kind);
+        }
+        Ok(())
     }
 
     fn map_koel_song(&self, ks: &KoelSong) -> Song {
@@ -169,10 +205,7 @@ impl KoelClient {
             songs: parsed
                 .songs
                 .iter()
-                .map(|ks| Song {
-                    song: Some(map_inner_song(ks)),
-                    ..Default::default()
-                })
+                .map(|ks| self.map_koel_song(ks))
                 .collect(),
             artists: parsed
                 .artists
@@ -186,6 +219,46 @@ impl KoelClient {
                 .collect(),
             ..Default::default()
         })
+    }
+
+    /// Increments Koel's play count and best-effort triggers Koel's Last.fm scrobble endpoint.
+    pub fn scrobble(&self, song_id: &str, timestamp: u64) -> Result<(), KoelError> {
+        let play_body = json!({ "song": song_id });
+        let _: Value = self.send_json_request(
+            "POST",
+            "api/interaction/play",
+            true,
+            Some(&play_body),
+            KoelError::Other("Failed to record Koel play interaction".to_string()),
+        )?;
+
+        let scrobble_body = json!({ "timestamp": timestamp });
+        if let Err(err) = self.send_status_request(
+            "POST",
+            &format!("api/{song_id}/scrobble"),
+            true,
+            Some(&scrobble_body),
+            KoelError::Other("Failed to scrobble track on Koel".to_string()),
+        ) {
+            warn!("Best-effort Koel Last.fm scrobble failed for {song_id}: {err}");
+        }
+        Ok(())
+    }
+
+    /// Fetches overview songs from Koel v6/v7 `GET /api/overview` for recommendation fallback.
+    pub fn get_overview_songs(&self) -> Result<Vec<Song>, KoelError> {
+        let overview: Value = self.send_json_request(
+            "GET",
+            "api/overview",
+            true,
+            None,
+            KoelError::SearchFailure,
+        )?;
+        let songs = extract_overview_songs(&overview)
+            .iter()
+            .map(|ks| self.map_koel_song(ks))
+            .collect();
+        Ok(songs)
     }
 
     pub fn koel_url(&self) -> &str {

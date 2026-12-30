@@ -159,6 +159,12 @@ pub struct ScTrackLike {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct ScChartItem {
+    pub track: Option<ScTrack>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct ScTokenRefreshResponse {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,

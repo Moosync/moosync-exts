@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use moosync_edk::{
@@ -14,10 +15,11 @@ use moosync_edk::{
         ExtensionAccountDetail, OauthCallbackRequest, OauthCallbackResponse,
         PerformAccountLoginRequest, PerformAccountLoginResponse, PlaybackDetailsRequestedRequest,
         PlaybackDetailsRequestedResponse, Playlist, PreferenceChangedRequest,
-        RegisterOauthRequest, RegisterUserPreferenceRequest,
+        RecommendationContext, RegisterOauthRequest, RegisterUserPreferenceRequest,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
+        RequestedRecommendationsRequest, RequestedRecommendationsResponse,
         RequestedSearchResultRequest, RequestedSearchResultResponse, SetAccountRequest, Song,
         Timestamp, WebviewKeySelector, WebviewLoginConfig, WebviewStorageKind,
     },
@@ -31,12 +33,14 @@ mod convert;
 mod drm;
 mod matching;
 mod models;
+mod recommendations;
 mod url_parser;
 
 use auth::{
     OAUTH_REFRESH_TOKEN_KEY, OAUTH_TOKEN_KEY, extract_token_from_text,
     extract_tokens_from_cookies,
 };
+use cache_keys::{RECOMMENDATIONS_EXPLORE_TTL_SECS, RECOMMENDATIONS_HISTORY_TTL_SECS};
 use client::{ResolvedPlayback, SoundcloudClient, webview_user_agent};
 use convert::{
     sc_playlist_to_album, sc_playlist_to_playlist, sc_track_to_song, sc_user_to_artist,
@@ -45,10 +49,19 @@ use matching::{
     TrackMatchCandidate, build_fallback_search_query, extract_own_track_id, rank_fallback_matches,
 };
 use models::{
-    LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN,
+    LIKES_PLAYLIST_ID, PACKAGE_PREFIX, SOUNDCLOUD_LOGIN_URL, SOUNDCLOUD_ORIGIN, ScTrack,
     effective_duration_ms, parse_sc_id, resolve_artist_name,
 };
+use recommendations::{
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds,
+    extract_owned_soundcloud_track_id, history_fingerprint, interleave_groups, interleave_lists,
+    resolve_recommendation_limit, sample_diverse_seeds,
+};
 use url_parser::{SoundcloudQuery, classify_query};
+
+const MAX_RECOMMENDATION_SEEDS: usize = 4;
+const MAX_LIKED_SUPPLEMENT_SEEDS: usize = 2;
+const RELATED_TRACKS_PER_SEED: usize = 15;
 
 const SEARCH_CACHE_TTL_SECS: u64 = 7200;
 const LIST_CACHE_TTL_SECS: u64 = 3600;
@@ -358,6 +371,106 @@ impl SoundcloudExtension {
         self.client.set_tokens(Some(oauth_token), refresh_token);
         self.sync_account(true);
         Ok(())
+    }
+
+    /// Resolves a seed song to a validated SoundCloud track ID via ownership check or search.
+    fn resolve_seed_track_id(&self, seed: &Song) -> Option<i64> {
+        let inner = seed.song.as_ref();
+        if let Some(track_id) = extract_owned_soundcloud_track_id(
+            inner.and_then(|s| s.id.as_deref()),
+            inner.and_then(|s| s.extension.as_deref()),
+        ) {
+            return Some(track_id);
+        }
+
+        let artists: Vec<&str> = seed
+            .artists
+            .iter()
+            .filter_map(|a| a.artist_name.as_deref())
+            .collect();
+        let title = inner.and_then(|s| s.title.as_deref());
+        let query = build_fallback_search_query(title, &artists).or_else(|| {
+            artists
+                .first()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+        })?;
+
+        let tracks = match self.client.search_tracks(&query, 5) {
+            Ok(tracks) => tracks,
+            Err(err) => {
+                warn!("SoundCloud recommendation seed search failed for '{query}': {err:?}");
+                return None;
+            }
+        };
+        if title.is_none_or(|t| t.trim().is_empty()) {
+            return tracks.first().map(|t| t.id);
+        }
+
+        let candidates: Vec<TrackMatchCandidate> = tracks
+            .iter()
+            .map(|track| TrackMatchCandidate {
+                id: track.id,
+                title: track.title.clone(),
+                artist: track
+                    .user
+                    .as_ref()
+                    .and_then(resolve_artist_name)
+                    .unwrap_or_default(),
+                duration_ms: Some(effective_duration_ms(track, false)),
+            })
+            .collect();
+        rank_fallback_matches(
+            title.unwrap_or_default(),
+            &artists,
+            inner.and_then(|s| s.duration.as_ref()).map(|d| d.seconds),
+            &candidates,
+        )
+        .into_iter()
+        .next()
+    }
+
+    /// Collects related tracks for resolved SoundCloud seed IDs, interleaved across seeds.
+    fn fetch_related_for_ids(&self, track_ids: &[i64]) -> Vec<ScTrack> {
+        let mut groups = Vec::with_capacity(track_ids.len());
+        for &track_id in track_ids {
+            match self
+                .client
+                .get_related_tracks(track_id, RELATED_TRACKS_PER_SEED)
+            {
+                Ok(related) if !related.is_empty() => groups.push(related),
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("SoundCloud related tracks fetch failed for {track_id}: {err:?}");
+                }
+            }
+        }
+        interleave_groups(groups)
+    }
+
+    /// Fetches related tracks seeded from up to 2 distinct liked tracks when logged in.
+    fn fetch_liked_supplement(&self, used_seed_ids: &HashSet<i64>) -> Vec<ScTrack> {
+        let (liked, _) = match self.client.get_liked_tracks(None) {
+            Ok(page) => page,
+            Err(err) => {
+                warn!("SoundCloud liked tracks supplement failed: {err:?}");
+                return Vec::new();
+            }
+        };
+        let mut like_seed_ids = Vec::new();
+        let mut seen_like_ids = HashSet::new();
+        for track in liked {
+            if like_seed_ids.len() >= MAX_LIKED_SUPPLEMENT_SEEDS {
+                break;
+            }
+            if track.id > 0
+                && !used_seed_ids.contains(&track.id)
+                && seen_like_ids.insert(track.id)
+            {
+                like_seed_ids.push(track.id);
+            }
+        }
+        self.fetch_related_for_ids(&like_seed_ids)
     }
 }
 
@@ -703,6 +816,114 @@ impl Provider for SoundcloudExtension {
             next_page_token,
         };
         let _ = set_cache_with_ttl(&cache_key, &response, Some(LIST_CACHE_TTL_SECS));
+        Ok(response)
+    }
+
+    /// Generates SoundCloud recommendations from related tracks, likes, and trending fallback.
+    fn requested_recommendations(
+        &self,
+        req: RequestedRecommendationsRequest,
+    ) -> MoosyncResult<RequestedRecommendationsResponse> {
+        let logged_in = self.client.has_auth();
+        let has_related = !req.related_songs.is_empty();
+        let is_autoplay = req.context == Some(RecommendationContext::Autoplay as i32);
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
+        let (cache_key, ttl_secs) = if has_related {
+            (
+                cache_keys::recommendations_history(
+                    logged_in,
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECOMMENDATIONS_HISTORY_TTL_SECS,
+            )
+        } else {
+            (
+                cache_keys::recommendations_explore(logged_in),
+                RECOMMENDATIONS_EXPLORE_TTL_SECS,
+            )
+        };
+
+        if !req.refresh
+            && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
+        {
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
+            }
+        }
+
+        let analytics_seeds = if has_related {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seed_source: &[Song] = if has_related {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
+
+        let mut seed_ids = Vec::new();
+        let mut used_seed_ids = HashSet::new();
+        for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
+            if let Some(track_id) = self.resolve_seed_track_id(seed)
+                && used_seed_ids.insert(track_id)
+            {
+                seed_ids.push(track_id);
+            }
+        }
+
+        let history_tracks = self.fetch_related_for_ids(&seed_ids);
+        let liked_tracks = if logged_in {
+            self.fetch_liked_supplement(&used_seed_ids)
+        } else {
+            Vec::new()
+        };
+
+        let blended = if liked_tracks.is_empty() {
+            history_tracks
+        } else if is_autoplay || has_related {
+            interleave_lists(history_tracks, liked_tracks)
+        } else {
+            interleave_lists(liked_tracks, history_tracks)
+        };
+
+        let date_added = Self::current_unix_secs().unwrap_or(0);
+        let mut collector = RecommendationCollector::from_request(seed_source, &opts);
+        collector.extend_unique(
+            blended
+                .iter()
+                .map(|track| sc_track_to_song(track, false, date_added)),
+        );
+
+        let sparse_threshold = (limit / 3).max(5).min(limit);
+        if collector.len() < sparse_threshold {
+            match self.client.get_charts_tracks(limit) {
+                Ok(chart_tracks) => {
+                    collector.extend_unique(
+                        chart_tracks
+                            .iter()
+                            .map(|track| sc_track_to_song(track, false, date_added)),
+                    );
+                }
+                Err(err) => {
+                    warn!("SoundCloud trending charts fallback failed: {err:?}");
+                }
+            }
+        }
+
+        let response = RequestedRecommendationsResponse {
+            songs: collector.into_songs(),
+        };
+        if !response.songs.is_empty() {
+            let _ = set_cache_with_ttl(&cache_key, &response, Some(ttl_secs));
+        }
         Ok(response)
     }
 }

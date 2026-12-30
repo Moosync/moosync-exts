@@ -22,11 +22,11 @@ use crate::drm::{
 };
 use crate::models::{
     API_BASE, SC_APPLICATION_ID, SOUNDCLOUD_HOME, SOUNDCLOUD_ORIGIN, SOUNDCLOUD_REFRESH_URL,
-    ScLibraryItem, ScMediaUrlResponse, ScPaginatedResponse, ScPlaylist, ScTokenRefreshResponse,
-    ScTrack, ScTrackLike, ScTranscoding, ScUser, WIDEVINE_LICENSE_URL, append_query_params,
-    effective_duration_ms, extract_asset_urls, extract_client_id, is_blocked_track,
-    is_ctr_drm_transcoding, is_playable_in_search, is_snipped_track, ranked_playable_transcodings,
-    select_unencrypted_transcoding,
+    ScChartItem, ScLibraryItem, ScMediaUrlResponse, ScPaginatedResponse, ScPlaylist,
+    ScTokenRefreshResponse, ScTrack, ScTrackLike, ScTranscoding, ScUser, WIDEVINE_LICENSE_URL,
+    append_query_params, effective_duration_ms, extract_asset_urls, extract_client_id,
+    is_blocked_track, is_ctr_drm_transcoding, is_playable_in_search, is_snipped_track,
+    ranked_playable_transcodings, select_unencrypted_transcoding,
 };
 use crate::url_parser::{is_short_link, normalize_soundcloud_url};
 
@@ -526,6 +526,46 @@ impl SoundcloudClient {
             .collection
             .into_iter()
             .filter(is_playable_in_search)
+            .collect())
+    }
+
+    fn is_usable_recommendation_track(track: &ScTrack) -> bool {
+        track.id > 0
+            && !track.title.trim().is_empty()
+            && !is_blocked_track(track)
+            && !is_snipped_track(track)
+    }
+
+    /// Fetches SoundCloud related tracks for `track_id`, excluding blocked and SNIP previews.
+    pub fn get_related_tracks(&self, track_id: i64, limit: usize) -> MoosyncResult<Vec<ScTrack>> {
+        let limit_str = limit.to_string();
+        let page: ScPaginatedResponse<ScTrack> = self.api_get_with_retry(
+            &format!("{API_BASE}/tracks/{track_id}/related"),
+            &[("limit", &limit_str)],
+        )?;
+        Ok(page
+            .collection
+            .into_iter()
+            .filter(Self::is_usable_recommendation_track)
+            .collect())
+    }
+
+    /// Fetches trending chart tracks as a cold-start fallback, excluding blocked and SNIP tracks.
+    pub fn get_charts_tracks(&self, limit: usize) -> MoosyncResult<Vec<ScTrack>> {
+        let limit_str = limit.to_string();
+        let page: ScPaginatedResponse<ScChartItem> = self.api_get_with_retry(
+            &format!("{API_BASE}/charts"),
+            &[
+                ("kind", "trending"),
+                ("genre", "soundcloud:genres:all-music"),
+                ("limit", &limit_str),
+            ],
+        )?;
+        Ok(page
+            .collection
+            .into_iter()
+            .filter_map(|item| item.track)
+            .filter(Self::is_usable_recommendation_track)
             .collect())
     }
 

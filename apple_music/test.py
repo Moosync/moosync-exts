@@ -9,6 +9,7 @@ import time
 import pytest
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Value
+import core.types.protos.extensions_pb2 as pb
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
     BatchHttpResponse,
@@ -54,10 +55,13 @@ from core.types.protos.extensions_pb2 import (
 )
 from core.types.protos.songs_pb2 import (
     Album,
+    AnalyticsQueryOptions,
+    AnalyticsSortBy,
     Artist,
     InnerSong,
     SearchResult,
     Song,
+    SongAnalytics,
 )
 import core.types.protos.preferences_pb2 as pref_pb
 from moounit import Moounit
@@ -155,16 +159,6 @@ def _register_common_mocks(moounit: Moounit) -> None:
                         id="media_user_token",
                         subtitle="Apple Music account media-user-token cookie",
                     ),
-                    pref_pb.PreferenceItem(
-                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_SINGLE_FILE_INPUT,
-                        title="Widevine Device (.wvd)",
-                        id="wvd_file",
-                        subtitle=(
-                            "Widevine L3 .wvd file required to decrypt "
-                            "Apple Music streams"
-                        ),
-                        validation="wvd",
-                    ),
                 ]
             )
         ),
@@ -224,7 +218,7 @@ def authed_entry(moounit: Moounit):
 def test_get_provider_scopes(entry: Moounit):
     scopes = sorted(s.scope for s in entry.manifest.scopes)
 
-    assert len(scopes) == 8
+    assert len(scopes) == 9
     expected = sorted(
         [
             ExtensionProviderScope.SEARCH,
@@ -235,6 +229,7 @@ def test_get_provider_scopes(entry: Moounit):
             ExtensionProviderScope.RECOMMENDATIONS,
             ExtensionProviderScope.PLAYBACK_DETAILS,
             ExtensionProviderScope.ACCOUNTS,
+            ExtensionProviderScope.ANALYTICS,
         ]
     )
     assert scopes == expected
@@ -711,6 +706,74 @@ def test_artist_songs(authed_entry: Moounit):
 
 
 def test_recommendations(authed_entry: Moounit):
+    authed_entry.expect_command(
+        MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.apple.music",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_listening_history=pb.GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_listening_history=pb.GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            get_top_artists=pb.GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_artists=pb.GetTopArtistsResponse(artists=[])),
+        times=1,
+    )
+    _mock_am_get(
+        authed_entry,
+        "https://amp-api.music.apple.com/v1/me/recommendations?limit=10",
+        {"data": []},
+    )
+    _mock_am_get(
+        authed_entry,
+        "https://amp-api.music.apple.com/v1/me/history/heavy-rotation?limit=10",
+        {"data": []},
+    )
     ret = authed_entry.send_command(
         ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
     )
@@ -778,35 +841,9 @@ def _assert_live_stream_playable_and_seekable(
 
 
 def test_playback_details(authed_entry: Moounit):
-    if not IS_RECORD_MODE:
-        authed_entry.expect_command(
-            MainCommand(get_cache=GetCacheRequest(key="playback_offline:269573364")),
-            MainCommandResponse(get_cache=GetCacheResponse()),
-            times=1,
-        )
-        with pytest.raises(Exception) as exc_info:
-            authed_entry.send_command(
-                ExtensionCommand(
-                    playback_details_requested=PlaybackDetailsRequestedRequest(
-                        song=Song(song=InnerSong(id="applemusic:269573364"))
-                    )
-                )
-            )
-        error_msg = str(exc_info.value).lower()
-        assert ".wvd" in error_msg
-        assert "not configured" in error_msg
-        return
-
     authed_entry.expect_command(
         MainCommand(set_cache=SetCacheRequest(key="playback_offline:269573364")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
-        times=1,
-    )
-    authed_entry.expect_command(
-        MainCommand(
-            set_secure=SetSecureRequest(data=PreferenceData(key="drm_key:269573364"))
-        ),
-        MainCommandResponse(set_secure=SetSecureResponse(success=True)),
         times=1,
     )
     ret = authed_entry.send_command(
@@ -824,6 +861,9 @@ def test_playback_details(authed_entry: Moounit):
         "mzaf_A269573364.rmhq.aac.wa.mp4"
     )
     assert resp.duration.seconds == 293
+    assert resp.HasField("widevine")
+    assert resp.widevine.license_url
+    assert resp.widevine.pssh
     if IS_RECORD_MODE:
         assert resp.decryption_key
         assert len(resp.decryption_key) == 32
@@ -833,21 +873,28 @@ def test_playback_details(authed_entry: Moounit):
 
 
 def test_search_cache_hit(entry: Moounit):
-    cached_search = SearchResult(
-        songs=[
-            Song(
-                song=InnerSong(
-                    id="applemusic:cached_apple_1",
-                    title="Cached Apple Song",
-                )
-            )
-        ]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "applemusic:cached_apple_1",
+                        "title": "Cached Apple Song",
+                        "type": 1,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+            "genres": [],
+        }
+    ).encode("utf-8")
     entry.expect_command(
         command=MainCommand(get_cache=GetCacheRequest(key="search:chill")),
-        response=MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached_search.SerializeToString())
-        ),
+        response=MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
     )
 
     ret = entry.send_command(
@@ -1169,34 +1216,6 @@ def test_playback_details_fallback_resolves_other_extension_song(
         artists=[Artist(artist_name="Michael Jackson")],
         album=Album(album_name="Thriller"),
     )
-    if not IS_RECORD_MODE:
-        authed_entry.expect_command(
-            MainCommand(get_cache=GetCacheRequest(key="playback_offline:273048789")),
-            MainCommandResponse(get_cache=GetCacheResponse()),
-            times=1,
-        )
-        authed_entry.expect_command(
-            MainCommand(
-                get_cache=GetCacheRequest(
-                    key="fallback_match:billie jean michael jackson"
-                )
-            ),
-            MainCommandResponse(get_cache=GetCacheResponse()),
-            times=1,
-        )
-        with pytest.raises(Exception) as exc_info:
-            authed_entry.send_command(
-                ExtensionCommand(
-                    playback_details_requested=PlaybackDetailsRequestedRequest(
-                        song=foreign_song
-                    )
-                )
-            )
-        error_msg = str(exc_info.value).lower()
-        assert ".wvd" in error_msg
-        assert "not configured" in error_msg
-        return
-
     authed_entry.expect_command(
         MainCommand(set_cache=SetCacheRequest(key="playback_offline:273048789")),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
@@ -1207,13 +1226,6 @@ def test_playback_details_fallback_resolves_other_extension_song(
             set_cache=SetCacheRequest(key="fallback_match:billie jean michael jackson")
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
-        times=1,
-    )
-    authed_entry.expect_command(
-        MainCommand(
-            set_secure=SetSecureRequest(data=PreferenceData(key="drm_key:273048789"))
-        ),
-        MainCommandResponse(set_secure=SetSecureResponse(success=True)),
         times=1,
     )
 
@@ -1232,6 +1244,7 @@ def test_playback_details_fallback_resolves_other_extension_song(
         "mzaf_A273048789.rmhq.aac.wa.mp4"
     )
     assert resp.duration.seconds == 294
+    assert resp.HasField("widevine")
     if IS_RECORD_MODE:
         assert resp.decryption_key
         assert len(resp.decryption_key) == 32
@@ -1411,20 +1424,32 @@ def test_search_ignores_foreign_and_unsupported_urls(moounit: Moounit):
 def test_search_apple_music_urls_resolved_and_cached(moounit: Moounit):
     _setup_self_contained_apple_music_entry(moounit)
     song_url = "https://music.apple.com/us/album/thriller/269572838?i=269573364"
-    cached = SearchResult(
-        songs=[
-            Song(song=InnerSong(id="applemusic:269573364", title="Cached Billie Jean"))
-        ]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "applemusic:269573364",
+                        "title": "Cached Billie Jean",
+                        "type": 1,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+            "genres": [],
+        }
+    ).encode("utf-8")
     moounit.expect_command(
         MainCommand(
             get_cache=GetCacheRequest(
                 key=f"app.moosync.apple.music.search:{song_url.lower()}"
             )
         ),
-        MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached.SerializeToString())
-        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
         times=1,
     )
     cached_ret = moounit.send_command(
@@ -1590,5 +1615,583 @@ def test_playback_details_offline_hydrates_drm_key_from_secure(moounit: Moounit)
     resp = ret.playback_details_requested
     assert resp.url == "https://example.com/apple_track.m3u8"
     assert resp.cache_key == "apple_music:123456789"
-    assert resp.decryption_key == "deadbeef01234567"
+    assert not resp.decryption_key
     assert resp.duration.seconds == 210
+
+
+def _am_song_json(song_id: str, title: str, artist: str) -> dict:
+    return {
+        "id": song_id,
+        "type": "songs",
+        "attributes": {
+            "name": title,
+            "artistName": artist,
+            "albumName": f"{artist} Album",
+            "durationInMillis": 210000,
+            "trackNumber": 1,
+            "releaseDate": "2024-01-01",
+            "url": f"https://music.apple.com/us/song/{song_id}",
+            "artwork": {"url": "https://is1-ssl.mzstatic.com/{w}x{h}.{f}"},
+        },
+    }
+
+
+def _mock_am_get(moounit: Moounit, url: str, payload: dict) -> None:
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url=url, method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=json.dumps(payload).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+
+def _setup_self_contained_authed_apple_music_entry(moounit: Moounit) -> None:
+    _register_common_mocks(moounit)
+    moounit.expect_command(
+        MainCommand(
+            get_secure=GetSecureRequest(data=PreferenceData(key="media_user_token"))
+        ),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(
+                    key="media_user_token",
+                    value=Value(string_value="dummy_token_value"),
+                )
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(url="https://beta.music.apple.com/", method="GET")
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=b'<script src="/assets/index~test.js"></script>',
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    fake_jwt = f'const t="eyJ{"a" * 40}.{"b" * 40}.{"c" * 40}";'.encode("utf-8")
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url="https://beta.music.apple.com/assets/index~test.js",
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(
+                        response=HttpResponse(
+                            status_code=200,
+                            status_text="OK",
+                            body=fake_jwt,
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    _mock_am_get(
+        moounit,
+        "https://amp-api.music.apple.com/v1/me/storefront",
+        {"data": [{"id": "us", "attributes": {"defaultLanguageTag": "en-US"}}]},
+    )
+    _mock_am_get(
+        moounit,
+        "https://amp-api.music.apple.com/v1/me/social-profile",
+        {"data": [{"attributes": {"name": "Apple Listener"}}]},
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_account=SetAccountRequest(
+                account=ExtensionAccountDetail(id="apple_music")
+            )
+        ),
+        MainCommandResponse(set_account=SetAccountResponse(success=True)),
+        times=1,
+    )
+    moounit.call_entry()
+
+
+def test_recommendations_logged_out_history_seeded_and_cache(moounit: Moounit):
+    _setup_self_contained_apple_music_entry(moounit)
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="anon:us:explore")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.apple.music",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_listening_history=pb.GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_listening_history=pb.GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    foreign_seed = Song(
+        song=InnerSong(
+            id="92712705",
+            title="One More Time",
+            extension="app.moosync.tidal",
+        ),
+        artists=[Artist(artist_name="Daft Punk")],
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_analytics=pb.GetAnalyticsResponse(
+                songs=[
+                    SongAnalytics(
+                        song_id="92712705",
+                        play_count=7,
+                        skip_count=0,
+                        song=foreign_seed,
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_top_artists=pb.GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_artists=pb.GetTopArtistsResponse(artists=[])),
+        times=1,
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/search"
+            "?term=Daft+Punk&types=artists&limit=5"
+        ),
+        {
+            "results": {
+                "artists": {
+                    "data": [{"id": "5468295", "attributes": {"name": "Daft Punk"}}]
+                }
+            }
+        },
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/5468295"
+            "/view/similar-artists?limit=3"
+        ),
+        {"data": [{"id": "2001"}, {"id": "2002"}]},
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/2001"
+            "/view/top-songs?limit=8"
+        ),
+        {
+            "data": [
+                _am_song_json("10001", "Genesis", "Justice"),
+                _am_song_json("10002", "Phantom", "Justice"),
+                _am_song_json("10003", "Waters of Nazareth", "Justice"),
+            ]
+        },
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/2002"
+            "/view/top-songs?limit=8"
+        ),
+        {
+            "data": [
+                _am_song_json("20001", "Nightcall", "Kavinsky"),
+                _am_song_json("20002", "Odd Look", "Kavinsky"),
+            ]
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="anon:us:explore",
+                ttl_seconds=3600,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                limit=10,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "Genesis",
+        "Nightcall",
+        "Phantom",
+        "Odd Look",
+        "Waters of Nazareth",
+    ]
+
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {"id": "applemusic:10001", "title": "Genesis", "type": 1},
+                    "artists": [{"artist_name": "Justice", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {
+                        "id": "applemusic:20001",
+                        "title": "Nightcall",
+                        "type": 1,
+                    },
+                    "artists": [{"artist_name": "Kavinsky", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": "applemusic:10002", "title": "Phantom", "type": 1},
+                    "artists": [{"artist_name": "Justice", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="anon:us:explore")),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    filtered = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=["app.moosync.apple.music:applemusic:10001"],
+                exclude_titles_artists=["nightcall|kavinsky"],
+                limit=1,
+            )
+        )
+    ).requested_recommendations
+    assert [s.song.title for s in filtered.songs] == ["Phantom"]
+
+
+def test_recommendations_logged_in_blends_personal_and_history_seeds(moounit: Moounit):
+    _setup_self_contained_authed_apple_music_entry(moounit)
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/songs/269573364"
+            "?include=artists"
+        ),
+        {
+            "data": [
+                {
+                    "id": "269573364",
+                    "relationships": {"artists": {"data": [{"id": "32940"}]}},
+                }
+            ]
+        },
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/32940"
+            "/view/similar-artists?limit=3"
+        ),
+        {"data": [{"id": "4001"}]},
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/4001"
+            "/view/top-songs?limit=8"
+        ),
+        {
+            "data": [
+                _am_song_json("40011", "Purple Rain", "Prince"),
+                _am_song_json("40012", "Kiss", "Prince"),
+                _am_song_json("40013", "Raspberry Beret", "Prince"),
+            ]
+        },
+    )
+    _mock_am_get(
+        moounit,
+        "https://amp-api.music.apple.com/v1/me/recommendations?limit=10",
+        {
+            "data": [
+                {
+                    "id": "rec-group-1",
+                    "type": "personal-recommendation",
+                    "relationships": {
+                        "contents": {
+                            "data": [
+                                {"id": "pl.personal1", "type": "playlists"},
+                            ]
+                        }
+                    },
+                }
+            ]
+        },
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/playlists/pl.personal1"
+            "/tracks?limit=100"
+        ),
+        {
+            "data": [
+                _am_song_json("50011", "Personal Pick 1", "Curator A"),
+                _am_song_json("50012", "Personal Pick 2", "Curator B"),
+            ]
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="auth:us:history:applemusic:269573364",
+                ttl_seconds=1800,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="applemusic:269573364",
+                            title="Billie Jean",
+                            extension="app.moosync.apple.music",
+                        ),
+                        artists=[Artist(artist_name="Michael Jackson")],
+                    )
+                ],
+                refresh=True,
+                limit=5,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "Purple Rain",
+        "Personal Pick 1",
+        "Kiss",
+        "Personal Pick 2",
+        "Raspberry Beret",
+    ]
+
+
+def test_recommendations_heavy_rotation_library_album_fallback(moounit: Moounit):
+    _setup_self_contained_authed_apple_music_entry(moounit)
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/search"
+            "?term=Daft+Punk&types=artists&limit=5"
+        ),
+        {
+            "results": {
+                "artists": {
+                    "data": [{"id": "5468295", "attributes": {"name": "Daft Punk"}}]
+                }
+            }
+        },
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/5468295"
+            "/view/similar-artists?limit=3"
+        ),
+        {"data": [{"id": "5001"}]},
+    )
+    _mock_am_get(
+        moounit,
+        (
+            "https://amp-api.music.apple.com/v1/catalog/us/artists/5001"
+            "/view/top-songs?limit=8"
+        ),
+        {
+            "data": [
+                _am_song_json("50011", "Genesis", "Justice"),
+                _am_song_json("50012", "DVNO", "Justice"),
+            ]
+        },
+    )
+    _mock_am_get(
+        moounit,
+        "https://amp-api.music.apple.com/v1/me/recommendations?limit=10",
+        {
+            "data": [
+                {
+                    "id": "rec-station-only",
+                    "type": "personal-recommendation",
+                    "relationships": {
+                        "contents": {"data": [{"id": "ra.empty1", "type": "stations"}]}
+                    },
+                }
+            ]
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[
+                    HttpRequest(
+                        url=(
+                            "https://amp-api.music.apple.com/v1/catalog/us/stations/"
+                            "ra.empty1/next-tracks?limit=10"
+                        ),
+                        method="GET",
+                    )
+                ]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[
+                    HttpResult(response=HttpResponse(status_code=404, body=b"{}"))
+                ]
+            )
+        ),
+        times=1,
+    )
+    _mock_am_get(
+        moounit,
+        "https://amp-api.music.apple.com/v1/me/history/heavy-rotation?limit=10",
+        {
+            "data": [
+                {"id": "l.heavy1", "type": "library-albums"},
+            ]
+        },
+    )
+    _mock_am_get(
+        moounit,
+        "https://amp-api.music.apple.com/v1/me/library/albums/l.heavy1/tracks?limit=100",
+        {
+            "data": [
+                {
+                    "id": "i.libtrack1",
+                    "type": "library-songs",
+                    "attributes": {
+                        "name": "Heavy Rotation Cut",
+                        "artistName": "Parcels",
+                        "albumName": "Day/Night",
+                        "durationInMillis": 210000,
+                        "playParams": {"catalogId": "60011"},
+                    },
+                }
+            ]
+        },
+    )
+    moounit.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="auth:us:history:One More Time",
+                ttl_seconds=1800,
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                related_songs=[
+                    Song(
+                        song=InnerSong(id="", title="One More Time"),
+                        artists=[Artist(artist_name="Daft Punk")],
+                    )
+                ],
+                refresh=True,
+                limit=3,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "Genesis",
+        "Heavy Rotation Cut",
+        "DVNO",
+    ]

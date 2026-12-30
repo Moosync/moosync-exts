@@ -1,20 +1,29 @@
+//! Last.fm HTTP API client for authentication, scrobbling, and recommendation reads.
+
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use md5::{Digest, Md5};
-use moosync_edk::{MoosyncResult, api, error, http, info, types::Song};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use moosync_edk::{
+    MoosyncResult, api, error, http, info,
+    serde::{Deserialize, Serialize, de::DeserializeOwned},
+    serde_json::Value,
+    types::Song,
+};
 use url::{Url, form_urlencoded};
 
-const BASE_URL: &str = "http://ws.audioscrobbler.com/2.0";
+use crate::recommendations::{map_lastfm_track, select_best_cover_url};
+
+const BASE_URL: &str = "https://ws.audioscrobbler.com/2.0";
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(crate = "moosync_edk::serde")]
 struct GetSessionResponse {
     pub session: Session,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(crate = "moosync_edk::serde")]
 pub struct Session {
     pub name: String,
     pub key: String,
@@ -68,6 +77,73 @@ fn extract_token(callback: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
+fn extract_value_items(value: Option<&Value>) -> Vec<&Value> {
+    match value {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_duration_secs(value: Option<&Value>) -> Option<u64> {
+    match value {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_track_value(item: &Value) -> Option<Song> {
+    let title = item.get("name")?.as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artist_val = item.get("artist");
+    let artist_name = artist_val
+        .and_then(|a| a.get("name").and_then(Value::as_str).or_else(|| a.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let artist_mbid = artist_val
+        .and_then(|a| a.get("mbid").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mbid = item
+        .get("mbid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let url = item
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let duration_secs = parse_duration_secs(item.get("duration"));
+    let cover_url = item
+        .get("image")
+        .and_then(Value::as_array)
+        .and_then(|images| {
+            select_best_cover_url(images.iter().filter_map(|img| {
+                let size = img.get("size").and_then(Value::as_str).unwrap_or("");
+                let text = img.get("#text").and_then(Value::as_str)?;
+                Some((size, text))
+            }))
+        });
+
+    Some(map_lastfm_track(
+        title.to_string(),
+        artist_name,
+        artist_mbid,
+        mbid,
+        url,
+        duration_secs,
+        cover_url,
+    ))
+}
+
 impl Client {
     pub fn new(api_key: impl Into<String>, secret: impl Into<String>) -> Self {
         Self {
@@ -83,7 +159,7 @@ impl Client {
             ApiMethod::UpdateNowPlaying(_) | ApiMethod::Scrobble(_) => "POST",
         };
 
-        let mut params = HashMap::new();
+        let mut params = BTreeMap::new();
         params.insert("method".to_string(), method.to_string());
         params.insert("api_key".to_string(), self.api_key.clone());
         params.insert("format".to_string(), "json".to_string());
@@ -146,16 +222,115 @@ impl Client {
             .map_err(|e| format!("Failed to parse response: {e}").into())
     }
 
-    fn get_sig(&self, params: &HashMap<String, String>) -> String {
-        let mut keys: Vec<&String> = params
-            .keys()
-            .filter(|&k| k != "format" && k != "callback" && k != "cb")
-            .collect();
-        keys.sort();
+    /// Calls an unsigned Last.fm read endpoint using `api_key` and `format=json`.
+    fn get_public_json(&self, method: &str, extra_params: &[(&str, &str)]) -> MoosyncResult<Value> {
+        let mut url = Url::parse(BASE_URL).map_err(|e| format!("Invalid Last.fm base URL: {e}"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("method", method);
+            pairs.append_pair("api_key", &self.api_key);
+            pairs.append_pair("format", "json");
+            for (key, value) in extra_params {
+                if !value.trim().is_empty() {
+                    pairs.append_pair(key, value);
+                }
+            }
+        }
 
+        let request = http::HttpRequest::get(url.to_string());
+        let resp = http::request(&request)?;
+        if !resp.is_success() {
+            return Err(format!(
+                "Error calling lastfm {method}: status {} {}",
+                resp.status_code, resp.status_text
+            )
+            .into());
+        }
+        let json = resp
+            .json::<Value>()
+            .map_err(|e| format!("Failed to parse lastfm {method} response: {e}"))?;
+        if let Some(error_code) = json.get("error") {
+            let message = json
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!("Last.fm {method} API error {error_code}: {message}").into());
+        }
+        Ok(json)
+    }
+
+    /// Fetches similar tracks for `(artist, track)` via `track.getSimilar`.
+    pub fn get_similar_tracks(
+        &self,
+        artist: &str,
+        track: &str,
+        limit: usize,
+    ) -> MoosyncResult<Vec<Song>> {
+        let limit_str = limit.to_string();
+        let json = self.get_public_json(
+            "track.getSimilar",
+            &[
+                ("artist", artist),
+                ("track", track),
+                ("autocorrect", "1"),
+                ("limit", &limit_str),
+            ],
+        )?;
+        let items = extract_value_items(json.get("similartracks").and_then(|s| s.get("track")));
+        Ok(items.into_iter().filter_map(parse_track_value).collect())
+    }
+
+    /// Fetches similar artist names for `artist` via `artist.getSimilar`.
+    pub fn get_similar_artists(&self, artist: &str, limit: usize) -> MoosyncResult<Vec<String>> {
+        let limit_str = limit.to_string();
+        let json = self.get_public_json(
+            "artist.getSimilar",
+            &[
+                ("artist", artist),
+                ("autocorrect", "1"),
+                ("limit", &limit_str),
+            ],
+        )?;
+        let items = extract_value_items(json.get("similarartists").and_then(|s| s.get("artist")));
+        Ok(items
+            .into_iter()
+            .filter_map(|item| item.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// Fetches top tracks for `artist` via `artist.getTopTracks`.
+    pub fn get_artist_top_tracks(&self, artist: &str, limit: usize) -> MoosyncResult<Vec<Song>> {
+        let limit_str = limit.to_string();
+        let json = self.get_public_json(
+            "artist.getTopTracks",
+            &[
+                ("artist", artist),
+                ("autocorrect", "1"),
+                ("limit", &limit_str),
+            ],
+        )?;
+        let items = extract_value_items(json.get("toptracks").and_then(|s| s.get("track")));
+        Ok(items.into_iter().filter_map(parse_track_value).collect())
+    }
+
+    /// Fetches top tracks for a logged-in Last.fm `user` via `user.getTopTracks`.
+    pub fn get_user_top_tracks(&self, user: &str, limit: usize) -> MoosyncResult<Vec<Song>> {
+        let limit_str = limit.to_string();
+        let json = self.get_public_json(
+            "user.getTopTracks",
+            &[("user", user), ("period", "3month"), ("limit", &limit_str)],
+        )?;
+        let items = extract_value_items(json.get("toptracks").and_then(|s| s.get("track")));
+        Ok(items.into_iter().filter_map(parse_track_value).collect())
+    }
+
+    fn get_sig(&self, params: &BTreeMap<String, String>) -> String {
         let mut sig_raw = String::new();
-        for key in keys {
-            if let Some(value) = params.get(key) {
+        for (key, value) in params {
+            if key != "format" && key != "callback" && key != "cb" {
                 sig_raw.push_str(key);
                 sig_raw.push_str(value);
             }

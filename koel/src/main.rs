@@ -1,10 +1,14 @@
+//! Koel Moosync extension entrypoint for library browsing, scrobbling, and recommendations.
+
+use std::collections::HashSet;
 use std::sync::Mutex;
 
+use cache_keys::{RECOMMENDATIONS_EXPLORE_TTL_SECS, RECOMMENDATIONS_HISTORY_TTL_SECS};
 use moosync_edk::{
     MoosyncResult,
     api::{
         self, Accounts, Provider, from_proto_struct, get_cache, is_online, set_cache,
-        set_cache_with_ttl, text_input_pref,
+        set_cache_with_ttl, text_input_pref, unix_timestamp,
     },
     error,
     handler::register_extension,
@@ -17,16 +21,26 @@ use moosync_edk::{
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
         RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
-        RequestedSearchResultRequest, RequestedSearchResultResponse,
+        RequestedRecommendationsRequest, RequestedRecommendationsResponse,
+        RequestedSearchResultRequest, RequestedSearchResultResponse, ScrobbleRequest, Song,
     },
+    warn,
+};
+use recommendations::{
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds,
+    extract_owned_koel_entity_id, extract_owned_koel_song_id, history_fingerprint,
+    interleave_groups, resolve_recommendation_limit, sample_diverse_seeds,
 };
 
 mod cache_keys;
 mod error;
 mod koel;
 mod pagination;
+mod recommendations;
 mod url_parser;
 mod utils;
+
+const MAX_RECOMMENDATION_SEEDS: usize = 4;
 
 pub struct KoelExtension {
     pub inner: Mutex<koel::KoelClient>,
@@ -43,6 +57,109 @@ impl KoelExtension {
         Self {
             inner: Mutex::new(koel::KoelClient::new()),
         }
+    }
+
+    /// Resolves seed tracks/artists in Koel via owned IDs or `GET /api/search`, interleaving groups.
+    fn collect_seed_recommendations(
+        inner: &mut koel::KoelClient,
+        seed_source: &[Song],
+        collector: &mut RecommendationCollector,
+    ) {
+        let mut searched_queries = HashSet::new();
+        let mut fetched_artists = HashSet::new();
+        let mut fetched_albums = HashSet::new();
+        let mut groups: Vec<Vec<Song>> = Vec::new();
+
+        for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
+            let mut seed_songs = Vec::new();
+
+            if let Some(artist) = seed.artists.first()
+                && let Some(artist_id) = extract_owned_koel_entity_id(
+                    artist.artist_id.as_deref(),
+                    artist.extension.as_deref(),
+                )
+                && fetched_artists.insert(artist_id.clone())
+            {
+                match inner.get_songs_by_artist_id(&artist_id, None) {
+                    Ok(resp) => {
+                        if !resp.songs.is_empty() {
+                            groups.push(resp.songs);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!("Koel artist songs fetch failed for {artist_id}: {err}");
+                    }
+                }
+            }
+
+            let artist_name = seed
+                .artists
+                .first()
+                .and_then(|a| a.artist_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown artist"));
+            let title = seed
+                .song
+                .as_ref()
+                .and_then(|s| s.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let Some(query) = artist_name.or(title) else {
+                continue;
+            };
+            if !searched_queries.insert(query.to_lowercase()) {
+                continue;
+            }
+
+            let search_res = match inner.search(query.to_string()) {
+                Ok(res) => res,
+                Err(err) => {
+                    warn!("Koel recommendation seed search failed for '{query}': {err}");
+                    continue;
+                }
+            };
+            seed_songs.extend(search_res.songs);
+
+            if let Some(artist_id) = search_res
+                .artists
+                .first()
+                .and_then(|a| a.artist_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                && fetched_artists.insert(artist_id.to_string())
+            {
+                match inner.get_songs_by_artist_id(artist_id, None) {
+                    Ok(resp) => seed_songs.extend(resp.songs),
+                    Err(err) => {
+                        warn!("Koel artist expansion failed for {artist_id}: {err}");
+                    }
+                }
+            }
+
+            if let Some(album_id) = search_res
+                .albums
+                .first()
+                .and_then(|a| a.album_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                && fetched_albums.insert(album_id.to_string())
+            {
+                match inner.get_songs_by_album_id(album_id, None) {
+                    Ok(resp) => seed_songs.extend(resp.songs),
+                    Err(err) => {
+                        warn!("Koel album expansion failed for {album_id}: {err}");
+                    }
+                }
+            }
+
+            if !seed_songs.is_empty() {
+                groups.push(seed_songs);
+            }
+        }
+
+        collector.extend_unique(interleave_groups(groups));
     }
 }
 
@@ -65,7 +182,7 @@ impl Provider for KoelExtension {
             return Ok(RequestedSearchResultResponse::default());
         }
 
-        let cache_key = cache_keys::search(query);
+        let cache_key = cache_keys::search(inner.koel_url(), query);
         if let Ok(Some(cached)) = get_cache::<RequestedSearchResultResponse>(&cache_key) {
             return Ok(cached);
         }
@@ -116,7 +233,7 @@ impl Provider for KoelExtension {
             return Err("Not logged in".into());
         }
 
-        let cache_key = cache_keys::user_playlists();
+        let cache_key = cache_keys::user_playlists(inner.koel_url());
         if let Ok(Some(cached)) = get_cache::<RequestedPlaylistsResponse>(&cache_key) {
             return Ok(cached);
         }
@@ -132,14 +249,14 @@ impl Provider for KoelExtension {
         req: RequestedPlaylistSongsRequest,
     ) -> MoosyncResult<RequestedPlaylistSongsResponse> {
         let id = req.id.replace("app.moosync.koel:", "");
-        let cache_key = cache_keys::playlist_songs(&id, req.page_token.as_deref());
+        let mut inner = self.inner.lock().unwrap();
+        let cache_key = cache_keys::playlist_songs(inner.koel_url(), &id, req.page_token.as_deref());
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedPlaylistSongsResponse>(&cache_key)
         {
             return Ok(cached);
         }
 
-        let mut inner = self.inner.lock().unwrap();
         let res = inner.get_playlist_content(&id, req.page_token, req.refresh)?;
         let resp = RequestedPlaylistSongsResponse {
             songs: res.songs,
@@ -162,12 +279,13 @@ impl Provider for KoelExtension {
         let cache_id = artist_id
             .or(artist.artist_name.as_deref())
             .ok_or("Artist not found")?;
-        let cache_key = cache_keys::artist_songs(cache_id, req.page_token.as_deref());
+        let mut inner = self.inner.lock().unwrap();
+        let cache_key =
+            cache_keys::artist_songs(inner.koel_url(), cache_id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedArtistSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let mut inner = self.inner.lock().unwrap();
         let res = if let Some(id) = artist_id {
             inner.get_songs_by_artist_id(id, req.page_token)?
         } else {
@@ -195,12 +313,13 @@ impl Provider for KoelExtension {
         let cache_id = album_id
             .or(album.album_name.as_deref())
             .ok_or("Album not found")?;
-        let cache_key = cache_keys::album_songs(cache_id, req.page_token.as_deref());
+        let mut inner = self.inner.lock().unwrap();
+        let cache_key =
+            cache_keys::album_songs(inner.koel_url(), cache_id, req.page_token.as_deref());
         if let Ok(Some(cached)) = get_cache::<RequestedAlbumSongsResponse>(&cache_key) {
             return Ok(cached);
         }
 
-        let mut inner = self.inner.lock().unwrap();
         let res = if let Some(id) = album_id {
             inner.get_songs_by_album_id(id, req.page_token)?
         } else {
@@ -215,32 +334,137 @@ impl Provider for KoelExtension {
         Ok(resp)
     }
 
+    /// Records play interaction and best-effort Last.fm scrobble strictly for Koel-owned songs.
+    fn scrobble(&self, req: ScrobbleRequest) -> MoosyncResult<()> {
+        let Some(song) = req.song else {
+            return Ok(());
+        };
+        let Some(inner_song) = song.song.as_ref() else {
+            return Ok(());
+        };
+        let Some(track_id) = extract_owned_koel_song_id(
+            inner_song.id.as_deref(),
+            inner_song.extension.as_deref(),
+            inner_song.playback_url.as_ref().map(|p| p.url.as_str()),
+        ) else {
+            return Ok(());
+        };
+
+        let inner = self.inner.lock().unwrap();
+        if !inner.is_logged_in() {
+            return Ok(());
+        }
+        let timestamp = unix_timestamp().unwrap_or(0);
+        inner.scrobble(&track_id, timestamp)?;
+        Ok(())
+    }
+
+    /// Generates Koel recommendations from seed search/artist/album expansion, overview, and library fallback.
+    fn requested_recommendations(
+        &self,
+        req: RequestedRecommendationsRequest,
+    ) -> MoosyncResult<RequestedRecommendationsResponse> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.is_logged_in() {
+            return Err("Not logged in".into());
+        }
+
+        let has_related = !req.related_songs.is_empty();
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
+        let (cache_key, ttl_secs) = if has_related {
+            (
+                cache_keys::recommendations_history(
+                    inner.koel_url(),
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECOMMENDATIONS_HISTORY_TTL_SECS,
+            )
+        } else {
+            (
+                cache_keys::recommendations_explore(inner.koel_url()),
+                RECOMMENDATIONS_EXPLORE_TTL_SECS,
+            )
+        };
+
+        if !req.refresh
+            && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
+        {
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
+            }
+        }
+
+        let analytics_seeds = if has_related {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seed_source: &[Song] = if has_related {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
+
+        let mut collector = RecommendationCollector::from_request(seed_source, &opts);
+        Self::collect_seed_recommendations(&mut inner, seed_source, &mut collector);
+
+        if !collector.is_full() {
+            match inner.get_overview_songs() {
+                Ok(overview_songs) => collector.extend_unique(overview_songs),
+                Err(err) => {
+                    warn!("Koel /api/overview unavailable, falling back to /api/songs: {err}");
+                }
+            }
+        }
+
+        if !collector.is_full() {
+            match inner.get_all_songs(None) {
+                Ok(page) => collector.extend_unique(page.songs),
+                Err(err) => {
+                    warn!("Koel /api/songs fallback failed: {err}");
+                }
+            }
+        }
+
+        let response = RequestedRecommendationsResponse {
+            songs: collector.into_songs(),
+        };
+        if !response.songs.is_empty() {
+            let _ = set_cache_with_ttl(&cache_key, &response, Some(ttl_secs));
+        }
+        Ok(response)
+    }
+
     fn playback_details_requested(
         &self,
         req: PlaybackDetailsRequestedRequest,
     ) -> MoosyncResult<PlaybackDetailsRequestedResponse> {
         let song = req.song.ok_or("No song provided")?;
         let inner = song.song.ok_or("No inner song provided")?;
-        let is_koel_ext = matches!(
+        let track_id = extract_owned_koel_song_id(
+            inner.id.as_deref(),
             inner.extension.as_deref(),
-            Some("app.moosync.koel") | Some("koel")
-        );
-        let id_or_url = inner
-            .playback_url
-            .map(|p| p.url)
-            .or(inner.id)
-            .ok_or("No song id or playback_url")?;
-        let is_koel_url = id_or_url.starts_with("extension://app.moosync.koel/")
-            || id_or_url.starts_with("app.moosync.koel:");
-        if !is_koel_ext && !is_koel_url {
-            return Err("Not a Koel song".into());
-        }
-        let cleaned = id_or_url.replace("app.moosync.koel:", "");
-        let track_id = cleaned.replace("extension://app.moosync.koel/", "");
-        let offline_key = cache_keys::playback_offline(&track_id);
+            inner.playback_url.as_ref().map(|p| p.url.as_str()),
+        )
+        .ok_or("Not a Koel song")?;
         let online = is_online();
 
-        let resolved = self.inner.lock().unwrap().handle_custom_request(cleaned);
+        let (koel_url, resolved) = {
+            let client = self.inner.lock().unwrap();
+            (
+                client.koel_url().to_string(),
+                client.handle_custom_request(track_id.clone()),
+            )
+        };
+        let offline_key = cache_keys::playback_offline(&koel_url, &track_id);
+
         match resolved {
             Ok(stream_url) => {
                 let resp = PlaybackDetailsRequestedResponse {
@@ -251,9 +475,7 @@ impl Provider for KoelExtension {
                     expires_at: None,
                     widevine: None,
                 };
-                if let Err(err) =
-                    set_cache_with_ttl(&offline_key, &resp, None)
-                {
+                if let Err(err) = set_cache_with_ttl(&offline_key, &resp, None) {
                     error!(
                         "Failed to save offline playback cache for {}: {:?}",
                         track_id, err

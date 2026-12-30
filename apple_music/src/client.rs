@@ -20,6 +20,10 @@ use crate::pagination::{
     resolve_page_path,
 };
 use crate::pssh::wrap_pssh_box_from_uri;
+use crate::recommendations::{
+    PersonalRecResourceRef, extract_artist_ids_from_data, extract_personal_recommendation_refs,
+    extract_song_artist_ids, interleave_groups, is_catalog_digits,
+};
 use crate::url_parser::AppleMusicUrl;
 use crate::utils::{
     album_from_search, artist_from_search, candidate_from_search_json, catalog_song_from_json,
@@ -58,6 +62,18 @@ impl AppleMusicClient {
             .media_user_token()
             .trim()
             .is_empty()
+    }
+
+    /// Returns the active Apple Music catalog storefront code (e.g., `"us"`).
+    pub fn storefront(&self) -> String {
+        let sf = self
+            .downloader
+            .lock()
+            .unwrap()
+            .store_front()
+            .trim()
+            .to_ascii_lowercase();
+        if sf.is_empty() { "us".to_string() } else { sf }
     }
 
     pub fn set_user_token(&self, token: &str) -> MoosyncResult<()> {
@@ -391,6 +407,21 @@ impl AppleMusicClient {
         page_token: Option<&str>,
     ) -> MoosyncResult<(Vec<Song>, Option<String>)> {
         let downloader = self.downloader.lock().unwrap();
+        if id.starts_with("l.") {
+            let initial_path =
+                format!("/v1/me/library/albums/{id}/tracks?limit={TRACKS_PAGE_LIMIT}");
+            let path = resolve_page_path(&initial_path, page_token, TRACKS_PAGE_LIMIT)?;
+            let (items, next) = Self::get_amp_page(
+                &downloader,
+                &path,
+                true,
+                page_token.is_none(),
+                TRACKS_PAGE_LIMIT,
+            )?;
+            let songs = items.iter().filter_map(library_song_from_json).collect();
+            return Ok((songs, next));
+        }
+
         let initial_path = format!(
             "/v1/catalog/{}/albums/{id}/tracks?limit={TRACKS_PAGE_LIMIT}",
             downloader.store_front()
@@ -451,10 +482,227 @@ impl AppleMusicClient {
         Ok((songs, next))
     }
 
-    pub fn get_recommendations(&self) -> MoosyncResult<Vec<Song>> {
+    /// Fetches catalog artist IDs associated with an Apple Music catalog `song_id`.
+    pub fn get_song_artist_ids(&self, song_id: &str) -> MoosyncResult<Vec<String>> {
+        let downloader = self.downloader.lock().unwrap();
+        let url = format!(
+            "{AMP_API_URL}/v1/catalog/{}/songs/{song_id}?include=artists",
+            downloader.store_front()
+        );
+        let Some(json) = Self::fetch_amp_json(
+            &downloader,
+            &url,
+            false,
+            true,
+            &format!("song artists {song_id}"),
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(extract_song_artist_ids(&json))
+    }
+
+    /// Searches Apple Music catalog artists for `term`, preferring an exact name match.
+    pub fn search_catalog_artist_id(
+        &self,
+        term: &str,
+        expected_artist: Option<&str>,
+    ) -> MoosyncResult<Option<String>> {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let downloader = self.downloader.lock().unwrap();
+        let endpoint = format!("{AMP_API_URL}/v1/catalog/{}/search", downloader.store_front());
+        let url = Url::parse_with_params(
+            &endpoint,
+            &[("term", trimmed), ("types", "artists"), ("limit", "5")],
+        )
+        .map_err(|e| format!("Failed to build Apple Music artist search URL: {e}"))?;
+        let Some(json) =
+            Self::fetch_amp_json(&downloader, url.as_str(), false, true, "artist search")?
+        else {
+            return Ok(None);
+        };
+        let Some(items) = json
+            .pointer("/results/artists/data")
+            .and_then(JsonValue::as_array)
+        else {
+            return Ok(None);
+        };
+        if let Some(target) = expected_artist.map(str::trim).filter(|s| !s.is_empty()) {
+            let target_lower = target.to_lowercase();
+            if let Some(matched) = items.iter().find(|item| {
+                item.pointer("/attributes/name")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|name| name.trim().to_lowercase() == target_lower)
+            }) && let Some(id) = matched
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|id| is_catalog_digits(id))
+            {
+                return Ok(Some(id.to_string()));
+            }
+        }
+        Ok(items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(JsonValue::as_str).map(str::trim))
+            .find(|id| is_catalog_digits(id))
+            .map(ToString::to_string))
+    }
+
+    /// Fetches up to `limit` similar catalog artist IDs for `artist_id`.
+    pub fn get_similar_artist_ids(
+        &self,
+        artist_id: &str,
+        limit: usize,
+    ) -> MoosyncResult<Vec<String>> {
+        let downloader = self.downloader.lock().unwrap();
+        let url = format!(
+            "{AMP_API_URL}/v1/catalog/{}/artists/{artist_id}/view/similar-artists?limit={limit}",
+            downloader.store_front()
+        );
+        let Some(json) = Self::fetch_amp_json(
+            &downloader,
+            &url,
+            false,
+            true,
+            &format!("similar artists {artist_id}"),
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(extract_artist_ids_from_data(&json, limit))
+    }
+
+    /// Fetches up to `limit` top catalog songs for `artist_id`.
+    pub fn get_artist_top_songs_limited(
+        &self,
+        artist_id: &str,
+        limit: usize,
+    ) -> MoosyncResult<Vec<Song>> {
+        let downloader = self.downloader.lock().unwrap();
+        let path = format!(
+            "/v1/catalog/{}/artists/{artist_id}/view/top-songs?limit={limit}",
+            downloader.store_front()
+        );
+        let (items, _) = Self::get_amp_page(&downloader, &path, false, true, limit)?;
+        Ok(items.iter().filter_map(catalog_song_from_json).collect())
+    }
+
+    /// Fetches a personal Apple Music endpoint and extracts embedded songs plus bounded refs.
+    fn fetch_personal_refs(&self, path: &str) -> (Vec<JsonValue>, Vec<PersonalRecResourceRef>) {
+        let downloader = self.downloader.lock().unwrap();
+        if downloader.media_user_token().trim().is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let url = format!("{AMP_API_URL}{path}");
+        match Self::fetch_amp_json(&downloader, &url, true, true, path) {
+            Ok(Some(json)) => extract_personal_recommendation_refs(&json, 3),
+            Ok(None) => (Vec::new(), Vec::new()),
+            Err(err) => {
+                warn!("Apple Music {path} failed: {err:?}");
+                (Vec::new(), Vec::new())
+            }
+        }
+    }
+
+    /// Unpacks embedded songs and nested playlist/album/station refs into interleaved catalog tracks.
+    fn unpack_personal_recommendations(
+        &self,
+        direct_values: Vec<JsonValue>,
+        refs: Vec<PersonalRecResourceRef>,
+    ) -> Vec<Song> {
+        let mut groups: Vec<Vec<Song>> = Vec::new();
+        let direct_songs: Vec<Song> = direct_values
+            .iter()
+            .filter_map(catalog_song_from_json)
+            .collect();
+        if !direct_songs.is_empty() {
+            groups.push(direct_songs);
+        }
+
+        for resource_ref in refs {
+            match resource_ref {
+                PersonalRecResourceRef::Playlist(id) => match self.get_playlist_songs(&id, None) {
+                    Ok((songs, _)) if !songs.is_empty() => {
+                        groups.push(songs.into_iter().take(10).collect());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!("Failed to unpack recommended playlist {id}: {err:?}");
+                    }
+                },
+                PersonalRecResourceRef::Album(id) | PersonalRecResourceRef::LibraryAlbum(id) => {
+                    match self.get_album_songs(&id, None) {
+                        Ok((songs, _)) if !songs.is_empty() => {
+                            groups.push(songs.into_iter().take(8).collect());
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!("Failed to unpack recommended album {id}: {err:?}");
+                        }
+                    }
+                }
+                PersonalRecResourceRef::Station(id) => {
+                    let downloader = self.downloader.lock().unwrap();
+                    let url = format!(
+                        "{AMP_API_URL}/v1/catalog/{}/stations/{id}/next-tracks?limit=10",
+                        downloader.store_front()
+                    );
+                    match Self::fetch_amp_json(
+                        &downloader,
+                        &url,
+                        true,
+                        true,
+                        &format!("station {id}"),
+                    ) {
+                        Ok(Some(json)) => {
+                            let songs: Vec<Song> = json
+                                .get("data")
+                                .and_then(JsonValue::as_array)
+                                .map(|items| {
+                                    items.iter().filter_map(catalog_song_from_json).collect()
+                                })
+                                .unwrap_or_default();
+                            if !songs.is_empty() {
+                                groups.push(songs);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!("Failed to unpack recommended station {id}: {err:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        interleave_groups(groups)
+    }
+
+    /// Fetches personalized Apple Music recommendations, falling back to heavy rotation if empty.
+    pub fn get_personal_recommendations(&self) -> MoosyncResult<Vec<Song>> {
+        if !self.has_user_token() {
+            return Ok(Vec::new());
+        }
+        let (direct_values, refs) = self.fetch_personal_refs("/v1/me/recommendations?limit=10");
+        let primary = self.unpack_personal_recommendations(direct_values, refs);
+        if !primary.is_empty() {
+            return Ok(primary);
+        }
+
+        let (heavy_direct, heavy_refs) =
+            self.fetch_personal_refs("/v1/me/history/heavy-rotation?limit=10");
+        Ok(self.unpack_personal_recommendations(heavy_direct, heavy_refs))
+    }
+
+    /// Fetches catalog charts as a last-resort cold-start or sparse fallback.
+    pub fn get_charts(&self) -> MoosyncResult<Vec<Song>> {
         let downloader = self.downloader.lock().unwrap();
         let songs = block_on(downloader.get_charts())
-            .map_err(|e| format!("Failed to fetch recommendations: {:?}", e))?;
+            .map_err(|e| format!("Failed to fetch charts: {:?}", e))?;
         Ok(songs.iter().map(song_from_ramdl).collect())
     }
 

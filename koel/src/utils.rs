@@ -55,6 +55,31 @@ pub struct KoelSearchResponse {
     pub albums: Vec<KoelAlbum>,
 }
 
+/// Extracts valid `KoelSong` objects from Koel v6/v7 `GET /api/overview` JSON tolerantly.
+pub fn extract_overview_songs(value: &Value) -> Vec<KoelSong> {
+    const OVERVIEW_KEYS: &[&str] = &[
+        "most_played_songs",
+        "recently_played_songs",
+        "recently_played",
+        "recently_added_songs",
+    ];
+    let mut songs = Vec::new();
+    for key in OVERVIEW_KEYS {
+        let Some(items) = value.get(*key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            if item.is_object()
+                && let Ok(song) = serde_json::from_value::<KoelSong>(item.clone())
+                && (song.id.is_some() || song.title.is_some())
+            {
+                songs.push(song);
+            }
+        }
+    }
+    songs
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum KoelPlaylistsResponse {

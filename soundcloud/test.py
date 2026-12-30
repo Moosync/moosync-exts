@@ -7,7 +7,16 @@ from urllib.parse import quote
 import pytest
 import core.types.protos.extensions_pb2 as pb
 import core.types.protos.preferences_pb2 as pref_pb
-from core.types.protos.songs_pb2 import Album, Artist, InnerSong, SearchResult, Song
+from core.types.protos.songs_pb2 import (
+    Album,
+    AnalyticsQueryOptions,
+    AnalyticsSortBy,
+    Artist,
+    InnerSong,
+    SearchResult,
+    Song,
+    SongAnalytics,
+)
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Value
 from moounit import Moounit
@@ -94,16 +103,6 @@ def _register_common_mocks(moounit: Moounit) -> None:
                         title="OAuth Token",
                         id="oauth_token",
                         subtitle="SoundCloud oauth_token cookie for Go+ and library access",
-                    ),
-                    pref_pb.PreferenceItem(
-                        pref_type=pref_pb.PreferenceType.PREFERENCE_TYPE_SINGLE_FILE_INPUT,
-                        title="Widevine Device (.wvd)",
-                        id="wvd_file",
-                        subtitle=(
-                            "Optional Widevine L3 .wvd file to unlock Go+ and "
-                            "encrypted 256 kbps HQ streams"
-                        ),
-                        validation="wvd",
                     ),
                 ]
             )
@@ -210,7 +209,9 @@ def test_get_provider_scopes(entry: Moounit):
             pb.ExtensionProviderScope.PLAYLIST_SONGS,
             pb.ExtensionProviderScope.ARTIST_SONGS,
             pb.ExtensionProviderScope.ALBUM_SONGS,
+            pb.ExtensionProviderScope.RECOMMENDATIONS,
             pb.ExtensionProviderScope.ACCOUNTS,
+            pb.ExtensionProviderScope.ANALYTICS,
         ]
     )
     assert scopes == expected
@@ -532,20 +533,28 @@ def test_playlist_songs(entry: Moounit):
 
 
 def test_search_cache_hit(entry: Moounit):
-    cached_search = SearchResult(
-        songs=[
-            Song(
-                song=InnerSong(
-                    id="soundcloud:cached_sc_1",
-                    title="Cached SoundCloud Track",
-                )
-            )
-        ]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "soundcloud:cached_sc_1",
+                        "title": "Cached SoundCloud Track",
+                        "type": 1,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+        }
+    ).encode("utf-8")
     entry.expect_command(
         command=pb.MainCommand(get_cache=pb.GetCacheRequest(key="search:electronic")),
         response=pb.MainCommandResponse(
-            get_cache=pb.GetCacheResponse(data=cached_search.SerializeToString())
+            get_cache=pb.GetCacheResponse(data=cached_json)
         ),
     )
 
@@ -623,13 +632,24 @@ def test_search_ignores_foreign_urls(entry: Moounit):
 
 def test_search_soundcloud_url_cache_hit(entry: Moounit):
     track_url = "https://soundcloud.com/daft-punk/aerodynamic"
-    cached_search = SearchResult(
-        songs=[Song(song=InnerSong(id="12345", title="Resolved Track"))]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {"id": "12345", "title": "Resolved Track", "type": 1},
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+        }
+    ).encode("utf-8")
     entry.expect_command(
         command=pb.MainCommand(get_cache=pb.GetCacheRequest(key=f"search:{track_url}")),
         response=pb.MainCommandResponse(
-            get_cache=pb.GetCacheResponse(data=cached_search.SerializeToString())
+            get_cache=pb.GetCacheResponse(data=cached_json)
         ),
     )
     ret = entry.send_command(
@@ -855,7 +875,7 @@ def test_playback_details_offline_hydrates_drm_key_from_secure(entry: Moounit):
     resp = ret.playback_details_requested
     assert resp.url == "https://example.com/sc_track.m3u8"
     assert resp.cache_key == "soundcloud:987654"
-    assert resp.decryption_key == "cafebabe00112233"
+    assert not resp.decryption_key
 
 
 def test_playback_details_fallback_search_by_artist_and_title(entry: Moounit):
@@ -1147,7 +1167,7 @@ def test_playback_details_fallback_offline_cache_hit(entry: Moounit):
     resp = ret.playback_details_requested
     assert resp.url == "https://cf-media.sndcdn.com/wildfire_cached.m3u8"
     assert resp.cache_key == "soundcloud:5550002"
-    assert resp.decryption_key == "deadbeef00112233"
+    assert not resp.decryption_key
 
 
 def test_playback_details_foreign_without_title_rejected(entry: Moounit):
@@ -1165,3 +1185,501 @@ def test_playback_details_foreign_without_title_rejected(entry: Moounit):
             )
         )
     assert "without title" in str(exc_info.value)
+
+
+def _mock_sc_client_id(moounit: Moounit, client_id: str) -> None:
+    moounit.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[pb.HttpRequest(url="https://soundcloud.com", method="GET")]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=(
+                                b'<script src="https://a-v2.sndcdn.com/assets/'
+                                b'app.js"></script>'
+                            ),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[
+                    pb.HttpRequest(
+                        url="https://a-v2.sndcdn.com/assets/app.js", method="GET"
+                    )
+                ]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=f'client_id:"{client_id}"'.encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+
+def _mock_sc_get_json(moounit: Moounit, url: str, payload: dict) -> None:
+    moounit.expect_command(
+        pb.MainCommand(
+            batch_http_request=pb.BatchHttpRequest(
+                requests=[pb.HttpRequest(url=url, method="GET")]
+            )
+        ),
+        pb.MainCommandResponse(
+            batch_http_request=pb.BatchHttpResponse(
+                responses=[
+                    pb.HttpResult(
+                        response=pb.HttpResponse(
+                            status_code=200,
+                            body=json.dumps(payload).encode("utf-8"),
+                        )
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+
+
+def _sc_track_json(
+    track_id: int,
+    title: str,
+    artist: str,
+    policy: str = "ALLOW",
+    snipped: bool = False,
+) -> dict:
+    return {
+        "id": track_id,
+        "title": title,
+        "duration": 210000,
+        "full_duration": 210000,
+        "policy": policy,
+        "permalink_url": f"https://soundcloud.com/test/{track_id}",
+        "user": {"id": track_id + 100, "username": artist},
+        "media": {
+            "transcodings": [
+                {
+                    "url": f"https://api-v2.soundcloud.com/media/{track_id}/stream",
+                    "preset": "mp3_1_0",
+                    "quality": "sq",
+                    "snipped": snipped,
+                    "format": {
+                        "protocol": "progressive",
+                        "mime_type": "audio/mpeg",
+                    },
+                }
+            ]
+        },
+    }
+
+
+def test_recommendations_explore_filters_blocked_and_snipped_and_caches(entry: Moounit):
+    client_id = "1234567890abcdef1234567890abcdef"
+    entry.expect_command(
+        pb.MainCommand(
+            get_cache=pb.GetCacheRequest(key="recommendations:anon:explore")
+        ),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.soundcloud",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_listening_history=pb.GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(
+            get_listening_history=pb.GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    foreign_seed = Song(
+        song=InnerSong(
+            id="92712705",
+            title="Wildfire",
+            extension="app.moosync.tidal",
+        ),
+        artists=[Artist(artist_name="Fairlane")],
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(
+            get_analytics=pb.GetAnalyticsResponse(
+                songs=[
+                    SongAnalytics(
+                        song_id="92712705",
+                        play_count=6,
+                        skip_count=0,
+                        song=foreign_seed,
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_top_artists=pb.GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(get_top_artists=pb.GetTopArtistsResponse(artists=[])),
+        times=1,
+    )
+
+    _mock_sc_client_id(entry, client_id)
+    _mock_sc_get_json(
+        entry,
+        (
+            "https://api-v2.soundcloud.com/search/tracks"
+            f"?q=Wildfire+Fairlane&limit=5&offset=0&client_id={client_id}"
+        ),
+        {"collection": [_sc_track_json(5550002, "Wildfire", "Fairlane")]},
+    )
+    _mock_sc_get_json(
+        entry,
+        (
+            "https://api-v2.soundcloud.com/tracks/5550002/related"
+            f"?limit=15&client_id={client_id}"
+        ),
+        {
+            "collection": [
+                _sc_track_json(600001, "Blocked Track", "Artist X", policy="BLOCK"),
+                _sc_track_json(600002, "Go Plus Preview", "Artist Y", policy="SNIP"),
+                _sc_track_json(
+                    600003,
+                    "Snipped Transcoding",
+                    "Artist Z",
+                    policy="ALLOW",
+                    snipped=True,
+                ),
+                _sc_track_json(600004, "Playable One", "Artist A"),
+                _sc_track_json(600005, "Playable Two", "Artist B"),
+                _sc_track_json(600006, "Playable Three", "Artist C"),
+                _sc_track_json(600007, "Playable Four", "Artist D"),
+                _sc_track_json(600008, "Playable Five", "Artist E"),
+            ]
+        },
+    )
+    entry.expect_command(
+        pb.MainCommand(system_time=pb.SystemTimeRequest()),
+        pb.MainCommandResponse(system_time=pb.SystemTimeResponse(timestamp=1700000000)),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="recommendations:anon:explore",
+                ttl_seconds=3600,
+            )
+        ),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            requested_recommendations=pb.RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                limit=10,
+            )
+        )
+    )
+    titles = [s.song.title for s in ret.requested_recommendations.songs]
+    assert titles == [
+        "Playable One",
+        "Playable Two",
+        "Playable Three",
+        "Playable Four",
+        "Playable Five",
+    ]
+
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {"id": "600004", "title": "Playable One", "type": 1},
+                    "artists": [{"artist_name": "Artist A", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": "600005", "title": "Playable Two", "type": 1},
+                    "artists": [{"artist_name": "Artist B", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": "600006", "title": "Playable Three", "type": 1},
+                    "artists": [{"artist_name": "Artist C", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    entry.expect_command(
+        pb.MainCommand(
+            get_cache=pb.GetCacheRequest(key="recommendations:anon:explore")
+        ),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    filtered = entry.send_command(
+        pb.ExtensionCommand(
+            requested_recommendations=pb.RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=["app.moosync.soundcloud:600004"],
+                exclude_titles_artists=["playable   two|artist b"],
+                limit=1,
+            )
+        )
+    ).requested_recommendations
+    assert [s.song.title for s in filtered.songs] == ["Playable Three"]
+
+
+def test_recommendations_logged_in_autoplay_blends_likes(authed_entry: Moounit):
+    client_id = "1234567890abcdef1234567890abcdef"
+    _mock_sc_client_id(authed_entry, client_id)
+    _mock_sc_get_json(
+        authed_entry,
+        (
+            "https://api-v2.soundcloud.com/tracks/70001/related"
+            f"?limit=15&client_id={client_id}"
+        ),
+        {
+            "collection": [
+                _sc_track_json(70002, "History Related 1", "Rel Artist 1"),
+                _sc_track_json(70003, "History Related 2", "Rel Artist 2"),
+                _sc_track_json(70004, "History Related 3", "Rel Artist 3"),
+            ]
+        },
+    )
+    _mock_sc_get_json(
+        authed_entry,
+        f"https://api-v2.soundcloud.com/me?client_id={client_id}",
+        {"id": 42, "username": "sc_listener"},
+    )
+    _mock_sc_get_json(
+        authed_entry,
+        (
+            "https://api-v2.soundcloud.com/users/42/track_likes"
+            f"?limit=50&client_id={client_id}"
+        ),
+        {"collection": [{"track": _sc_track_json(80001, "Liked Seed", "Like Artist")}]},
+    )
+    _mock_sc_get_json(
+        authed_entry,
+        (
+            "https://api-v2.soundcloud.com/tracks/80001/related"
+            f"?limit=15&client_id={client_id}"
+        ),
+        {
+            "collection": [
+                _sc_track_json(80002, "Like Related 1", "Like Rel 1"),
+                _sc_track_json(80003, "Like Related 2", "Like Rel 2"),
+            ]
+        },
+    )
+    authed_entry.expect_command(
+        pb.MainCommand(system_time=pb.SystemTimeRequest()),
+        pb.MainCommandResponse(system_time=pb.SystemTimeResponse(timestamp=1700000000)),
+        times=1,
+    )
+    authed_entry.expect_command(
+        pb.MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="recommendations:auth:history:app.moosync.soundcloud:70001",
+                ttl_seconds=1800,
+            )
+        ),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = authed_entry.send_command(
+        pb.ExtensionCommand(
+            requested_recommendations=pb.RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="app.moosync.soundcloud:70001",
+                            title="Native Seed",
+                            extension="app.moosync.soundcloud",
+                        ),
+                        artists=[Artist(artist_name="Seed Artist")],
+                    )
+                ],
+                refresh=True,
+                limit=5,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "History Related 1",
+        "Like Related 1",
+        "History Related 2",
+        "Like Related 2",
+        "History Related 3",
+    ]
+
+
+def test_recommendations_cold_start_charts_fallback(entry: Moounit):
+    client_id = "1234567890abcdef1234567890abcdef"
+    entry.expect_command(
+        pb.MainCommand(
+            get_cache=pb.GetCacheRequest(key="recommendations:anon:explore")
+        ),
+        pb.MainCommandResponse(get_cache=pb.GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.soundcloud",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_listening_history=pb.GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(
+            get_listening_history=pb.GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_analytics=pb.GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(get_analytics=pb.GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            get_top_artists=pb.GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        pb.MainCommandResponse(get_top_artists=pb.GetTopArtistsResponse(artists=[])),
+        times=1,
+    )
+    entry.expect_command(
+        pb.MainCommand(system_time=pb.SystemTimeRequest()),
+        pb.MainCommandResponse(system_time=pb.SystemTimeResponse(timestamp=1700000000)),
+        times=1,
+    )
+    _mock_sc_client_id(entry, client_id)
+    _mock_sc_get_json(
+        entry,
+        (
+            "https://api-v2.soundcloud.com/charts"
+            "?kind=trending&genre=soundcloud%3Agenres%3Aall-music"
+            f"&limit=10&client_id={client_id}"
+        ),
+        {
+            "collection": [
+                {"track": _sc_track_json(90001, "Snipped Chart", "Ch", policy="SNIP")},
+                {"track": _sc_track_json(90002, "Trending Hit", "Chart Artist")},
+            ]
+        },
+    )
+    entry.expect_command(
+        pb.MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="recommendations:anon:explore",
+                ttl_seconds=3600,
+            )
+        ),
+        pb.MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        pb.ExtensionCommand(
+            requested_recommendations=pb.RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                limit=10,
+            )
+        )
+    )
+    assert [s.song.title for s in ret.requested_recommendations.songs] == [
+        "Trending Hit"
+    ]

@@ -1432,31 +1432,6 @@
       {
         "type": "send_main_command",
         "request": {
-          "register_user_preference": {
-            "prefs": [
-              {
-                "id": "oauth_token",
-                "pref_type": "PREFERENCE_TYPE_TEXT_INPUT_GROUP",
-                "title": "OAuth Token",
-                "subtitle": "SoundCloud oauth_token cookie for Go+ and library access"
-              },
-              {
-                "id": "wvd_file",
-                "pref_type": "PREFERENCE_TYPE_SINGLE_FILE_INPUT",
-                "title": "Widevine Device (.wvd)",
-                "subtitle": "Optional Widevine L3 .wvd file to unlock Go+ and encrypted 256 kbps HQ streams",
-                "validation": "wvd"
-              }
-            ]
-          }
-        },
-        "response": {
-          "register_user_preference": {}
-        }
-      },
-      {
-        "type": "send_main_command",
-        "request": {
           "set_secure": {
             "data": {
               "key": "app.moosync.soundcloud.oauth_token",

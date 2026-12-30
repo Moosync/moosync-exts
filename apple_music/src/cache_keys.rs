@@ -1,12 +1,29 @@
+//! Cache key builders and TTL constants for Apple Music responses.
+
 pub const SEARCH_PREFIX: &str = "search:";
 pub const SONG_PREFIX: &str = "song:";
 pub const USER_PLAYLISTS_KEY: &str = "user_playlists";
 pub const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 pub const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
-pub const RECOMMENDATIONS_KEY: &str = "recommendations";
 pub const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
 pub const FALLBACK_MATCH_PREFIX: &str = "fallback_match:";
+
+pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
+
+fn auth_scope(authenticated: bool) -> &'static str {
+    if authenticated { "auth" } else { "anon" }
+}
+
+fn normalized_storefront(storefront: &str) -> String {
+    let trimmed = storefront.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "us".to_string()
+    } else {
+        trimmed
+    }
+}
 
 pub fn search(query: &str) -> String {
     format!("{SEARCH_PREFIX}{}", query.trim().to_lowercase())
@@ -38,8 +55,22 @@ pub fn artist_songs(id: &str, page_token: Option<&str>) -> String {
     )
 }
 
-pub fn recommendations() -> String {
-    RECOMMENDATIONS_KEY.to_string()
+/// Returns the cache key for Explore recommendations scoped by login status and storefront.
+pub fn recommendations_explore(authenticated: bool, storefront: &str) -> String {
+    format!(
+        "{}:{}:explore",
+        auth_scope(authenticated),
+        normalized_storefront(storefront)
+    )
+}
+
+/// Returns the cache key for history-seeded recommendations scoped by login status and storefront.
+pub fn recommendations_history(authenticated: bool, storefront: &str, fingerprint: &str) -> String {
+    format!(
+        "{}:{}:history:{fingerprint}",
+        auth_scope(authenticated),
+        normalized_storefront(storefront)
+    )
 }
 
 pub fn playback_offline(catalog_id: &str) -> String {
@@ -49,4 +80,3 @@ pub fn playback_offline(catalog_id: &str) -> String {
 pub fn fallback_match(query: &str) -> String {
     format!("{FALLBACK_MATCH_PREFIX}{}", query.trim().to_lowercase())
 }
-

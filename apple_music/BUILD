@@ -36,6 +36,7 @@ rust_extension(
         PROVIDER_SCOPES.RECOMMENDATIONS,
         PROVIDER_SCOPES.PLAYBACK_DETAILS,
         PROVIDER_SCOPES.ACCOUNTS,
+        PROVIDER_SCOPES.ANALYTICS,
     ],
     deps = all_crate_deps(),
     version = "0.0.1",
@@ -125,12 +126,31 @@ rust_test(
     ],
 )
 
+rust_library(
+    name = "recommendations_helper_lib",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+    deps = [
+        "@apple_music_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "recommendations_helper_test",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+    deps = [
+        "@apple_music_crates//:serde_json",
+    ],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":matching_test",
         ":pagination_test",
         ":pssh_test",
+        ":recommendations_helper_test",
         ":url_parser_test",
     ],
 )
