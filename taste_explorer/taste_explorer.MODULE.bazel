@@ -1,0 +1,8 @@
+taste_explorer_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+taste_explorer_crate.from_cargo(
+    name = "taste_explorer_crates",
+    cargo_lockfile = "//taste_explorer:Cargo.lock",
+    lockfile = "//taste_explorer:Cargo.Bazel.lock",
+    manifests = ["//taste_explorer:Cargo.toml"],
+)
+use_repo(taste_explorer_crate, "taste_explorer_crates")

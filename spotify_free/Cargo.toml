@@ -1,0 +1,14 @@
+[package]
+name = "spotify_free"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+serde_json = "1.0"
+
+[dev-dependencies]
+rstest = { version = "0.28.0", default-features = false }
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
