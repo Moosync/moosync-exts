@@ -13,7 +13,7 @@
 //! | --- | --- |
 //! | [`MIME_RESULT`] | Finished: an encoded `SearchResult` (songs and playlists) |
 //! | [`MIME_PENDING`] | Not finished: the task id to poll with |
-//! | [`MIME_NEED_LIBRARY`] | Not cached: repeat the request with the library attached |
+//! | [`MIME_NEED_LIBRARY`] | The saved taste is outdated: repeat the request with the library attached |
 //! | [`MIME_UNKNOWN_TASK`] | The task was lost in a restart: start over |
 //!
 //! Songs travel as encoded bytes because the host rewrites the ids in typed
@@ -32,19 +32,22 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use moosync_edk::{
     api::{
         Accounts, ContextMenu, DatabaseEvents, Extension, MoosyncResult, PlayerEvents,
-        PlayerProvider, PreferenceEvents, Provider, register_extension,
+        PlayerProvider, PreferenceEvents, Provider, host_get_cache, host_set_cache,
+        register_extension,
     },
     http::{HttpRequest, batch_request_settled},
     prost::Message,
     types::{
-        CustomRequest, CustomRequestResponse, GetListeningHistoryResponse, SearchResult, Song,
-        Struct, value::Kind,
+        CustomRequest, CustomRequestResponse, GetCacheRequest, GetListeningHistoryResponse,
+        SearchResult, SetCacheRequest, Song, Struct, value::Kind,
     },
     warn,
 };
 use taste_explorer_core::{
     runtime::{Clock, HttpQueue, Step, TaskRunner},
     service::{Library, Operation, Output, RecommendationService, Settings, SmartPlaylistInput},
+    songs::song_to_metadata,
+    taste::{LibraryState, Storage},
 };
 
 const REQUEST_RUN: &str = "taste_explorer/run";
@@ -58,6 +61,36 @@ const MIME_UNKNOWN_TASK: &str = "application/x-moosync-unknown-task";
 const USER_AGENT: &str = "Moosync-Recommendations/1.0 (https://moosync.app)";
 const HTTP_TIMEOUT_MS: u64 = 5_000;
 
+/// Storage Moosync keeps on disk for this extension.
+struct HostStorage;
+
+impl Storage for HostStorage {
+    fn load(&self, key: &str) -> Option<Vec<u8>> {
+        let request = GetCacheRequest {
+            key: key.to_string(),
+        };
+        match host_get_cache(request) {
+            Ok(response) => response.data,
+            Err(error) => {
+                warn!("Failed to read '{}': {:?}", key, error);
+                None
+            }
+        }
+    }
+
+    fn save(&self, key: &str, data: &[u8], ttl_secs: u64) {
+        let request = SetCacheRequest {
+            key: key.to_string(),
+            data: data.to_vec(),
+            ttl_seconds: Some(ttl_secs),
+        };
+        match host_set_cache(request) {
+            Ok(response) if response.success => {}
+            other => warn!("Failed to save '{}': {:?}", key, other),
+        }
+    }
+}
+
 struct TasteExplorer {
     clock: Clock,
     service: Rc<RecommendationService>,
@@ -70,7 +103,11 @@ impl TasteExplorer {
         let http = HttpQueue::default();
         let first_task_id = RandomState::new().build_hasher().finish();
         Self {
-            service: Rc::new(RecommendationService::new(http.clone(), clock.clone())),
+            service: Rc::new(RecommendationService::new(
+                http.clone(),
+                clock.clone(),
+                Box::new(HostStorage),
+            )),
             tasks: RefCell::new(TaskRunner::new(http, clock.clone(), first_task_id)),
             clock,
         }
@@ -83,18 +120,27 @@ impl TasteExplorer {
         if let Some(output) = self.service.answer_from_cache(&operation, &settings) {
             return Ok(result_response(output));
         }
-        let library = match operation {
-            Operation::Enrich { .. } => Library::default(),
-            _ if !payload.fields.contains_key("library") => {
-                return Ok(response(MIME_NEED_LIBRARY, Vec::new()));
+        let uses_taste = !matches!(operation, Operation::ListMixes | Operation::Enrich { .. });
+        let mut session = Vec::new();
+        if uses_taste {
+            let state = parse_library_state(payload)?;
+            if self.service.needs_library(&settings, state) {
+                if !payload.fields.contains_key("library") {
+                    return Ok(response(MIME_NEED_LIBRARY, Vec::new()));
+                }
+                self.service
+                    .learn(&settings, parse_library(payload)?, state);
             }
-            _ => parse_library(payload)?,
-        };
+            session = songs(payload, "session")?
+                .iter()
+                .map(song_to_metadata)
+                .collect();
+        }
         let service = Rc::clone(&self.service);
         let id = self
             .tasks
             .borrow_mut()
-            .spawn(async move { service.run(operation, settings, library, epoch).await });
+            .spawn(async move { service.run(operation, settings, session, epoch).await });
         Ok(self.step(id))
     }
 
@@ -157,6 +203,14 @@ fn parse_run(payload: &Struct) -> MoosyncResult<(Operation, Settings)> {
     Ok((operation, settings))
 }
 
+fn parse_library_state(payload: &Struct) -> MoosyncResult<LibraryState> {
+    Ok(LibraryState {
+        plays: number(payload, "play_count")? as u64,
+        songs: number(payload, "song_count")? as u64,
+        playlist_songs: number(payload, "playlist_song_count")? as u64,
+    })
+}
+
 fn parse_library(payload: &Struct) -> MoosyncResult<Library> {
     let history: GetListeningHistoryResponse = message(payload, "history")?;
     Ok(Library::new(
@@ -164,7 +218,6 @@ fn parse_library(payload: &Struct) -> MoosyncResult<Library> {
         &songs(payload, "favorites")?,
         &songs(payload, "playlist_songs")?,
         &songs(payload, "library")?,
-        &songs(payload, "session")?,
     ))
 }
 

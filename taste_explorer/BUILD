@@ -14,6 +14,7 @@ rust_library(
     deps = [
         "@extensions_sdk//protos:songs_rs",
         "@taste_explorer_crates//:futures",
+        "@taste_explorer_crates//:serde",
         "@taste_explorer_crates//:serde_json",
     ],
 )
@@ -38,7 +39,7 @@ rust_extension(
         },
     ],
     display_name = "Taste Explorer",
-    version = "2.0.0",
+    version = "2.1.0",
     deps = [
         ":taste_explorer_core",
         "@taste_explorer_crates//:base64",

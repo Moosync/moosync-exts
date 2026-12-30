@@ -13,6 +13,8 @@
 //!    ultra-fast signed feature hashing over tags, language, vibe, artist,
 //!    title, and decade (64 dims). Runs effortlessly on slower devices.
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     config::EngineMode,
     context::{EnergyVibe, classify_vibe, detect_language},
@@ -31,7 +33,7 @@ const ACOUSTIC_FEATURE_COUNT: usize = 16;
 /// When available, these come directly from AcousticBrainz (Essentia models).
 /// When offline or unavailable, `estimate_from_metadata` produces a sensible
 /// fallback estimate from genres, tags, duration, and release year.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AcousticFeatures {
     pub energy: f32,
     pub danceability: f32,
@@ -251,7 +253,7 @@ impl AcousticFeatures {
 
 /// Shared track description used by profiles, clustering, ranking, and
 /// discovery.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackMetadata {
     pub id: String,
     pub title: String,

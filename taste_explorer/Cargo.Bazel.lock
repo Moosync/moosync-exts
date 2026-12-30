@@ -1,5 +1,5 @@
 {
-  "checksum": "4d3d602650b7355f87d6d10ef2be0eeefd92f3059974f170f96159204e007b4f",
+  "checksum": "628da4b96806bf8445d5323b54608ed8db8341d53c4e4065a91091f4dc99c617",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -1153,6 +1153,12 @@
     "serde 1.0.230": {
       "build_script_attrs": {},
       "common_attrs": {
+        "crate_features": [
+          "default",
+          "derive",
+          "serde_derive",
+          "std"
+        ],
         "deps": [
           {
             "id": "serde_core 1.0.230",
@@ -1162,6 +1168,12 @@
         "edition": "2021",
         "extra_deps": [
           ":build_script_build"
+        ],
+        "proc_macro_deps": [
+          {
+            "id": "serde_derive 1.0.230",
+            "target": "serde_derive"
+          }
         ]
       },
       "library_target_name": "serde",
@@ -1199,6 +1211,7 @@
       "build_script_attrs": {},
       "common_attrs": {
         "crate_features": [
+          "result",
           "std"
         ],
         "edition": "2021",
@@ -1250,6 +1263,9 @@
     },
     "serde_derive 1.0.230": {
       "common_attrs": {
+        "crate_features": [
+          "default"
+        ],
         "deps": [
           {
             "id": "proc-macro2 1.0.113",
@@ -1500,7 +1516,7 @@
       ],
       "version": "3.0.12"
     },
-    "taste_explorer 2.0.0": {
+    "taste_explorer 2.1.0": {
       "common_attrs": {
         "deps": [
           {
@@ -1510,6 +1526,10 @@
           {
             "id": "futures 0.3.34",
             "target": "futures"
+          },
+          {
+            "id": "serde 1.0.230",
+            "target": "serde"
           },
           {
             "id": "serde_json 1.0.158",
@@ -1527,7 +1547,7 @@
       "name": "taste_explorer",
       "repository": null,
       "targets": [],
-      "version": "2.0.0"
+      "version": "2.1.0"
     },
     "unicode-ident 1.0.27": {
       "common_attrs": {
@@ -1601,12 +1621,13 @@
   "direct_deps": [
     "base64 0.22.1",
     "futures 0.3.34",
+    "serde 1.0.230",
     "serde_json 1.0.158"
   ],
   "direct_dev_deps": [
     "rstest 0.28.0"
   ],
   "workspace_members": {
-    "taste_explorer 2.0.0": "taste_explorer"
+    "taste_explorer 2.1.0": "taste_explorer"
   }
 }

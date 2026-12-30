@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     config::TasteConfig,
     context::{DayOfWeek, DayType, EnergyVibe, LocalClock, TimeOfDay},
@@ -178,8 +180,26 @@ impl ProfileAccumulator {
     }
 }
 
+/// Saved form of all profiles. Most songs are part of several profiles, so
+/// they are kept once and referred to by position.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProfiles {
+    tracks: Vec<(TrackMetadata, Vec<f32>)>,
+    profiles: HashMap<String, StoredProfile>,
+    heard_track_ids: HashSet<String>,
+    heard_artists: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredProfile {
+    positive_centroid: Vec<f32>,
+    negative_centroid: Vec<f32>,
+    language_weights: HashMap<String, f32>,
+    positive_tracks: Vec<(usize, f32)>,
+}
+
 /// Collection of all contextual taste profiles derived from listening history.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TasteProfileStore {
     profiles: HashMap<String, TasteProfile>,
     heard_track_ids: HashSet<String>,
@@ -298,6 +318,65 @@ impl TasteProfileStore {
             heard_track_ids,
             heard_artists,
         }
+    }
+
+    pub fn to_stored(&self) -> StoredProfiles {
+        let mut tracks = Vec::new();
+        let mut positions: HashMap<&str, usize> = HashMap::new();
+        let mut profiles = HashMap::new();
+        for (id, profile) in &self.profiles {
+            let positive_tracks = profile
+                .positive_tracks
+                .iter()
+                .map(|(track, embedding, weight)| {
+                    let position = *positions.entry(&track.id).or_insert_with(|| {
+                        tracks.push((track.clone(), embedding.clone()));
+                        tracks.len() - 1
+                    });
+                    (position, *weight)
+                })
+                .collect();
+            let stored = StoredProfile {
+                positive_centroid: profile.positive_centroid.clone(),
+                negative_centroid: profile.negative_centroid.clone(),
+                language_weights: profile.language_weights.clone(),
+                positive_tracks,
+            };
+            profiles.insert(id.clone(), stored);
+        }
+        StoredProfiles {
+            tracks,
+            profiles,
+            heard_track_ids: self.heard_track_ids.clone(),
+            heard_artists: self.heard_artists.clone(),
+        }
+    }
+
+    /// Returns `None` if the saved profiles are damaged.
+    pub fn from_stored(stored: StoredProfiles) -> Option<Self> {
+        let mut profiles = HashMap::new();
+        for (id, profile) in stored.profiles {
+            let positive_tracks = profile
+                .positive_tracks
+                .into_iter()
+                .map(|(position, weight)| {
+                    let (track, embedding) = stored.tracks.get(position)?.clone();
+                    Some((track, embedding, weight))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let restored = TasteProfile {
+                positive_centroid: profile.positive_centroid,
+                negative_centroid: profile.negative_centroid,
+                language_weights: profile.language_weights,
+                positive_tracks,
+            };
+            profiles.insert(id, restored);
+        }
+        Some(Self {
+            profiles,
+            heard_track_ids: stored.heard_track_ids,
+            heard_artists: stored.heard_artists,
+        })
     }
 
     /// Looks up a single profile by ID (for example `"time:evening"`).

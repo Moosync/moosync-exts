@@ -2,7 +2,8 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashSet,
+    rc::Rc,
 };
 
 use songs_proto::moosync::types::{ListeningHistoryEntry, PlaybackSource, Playlist, Song};
@@ -16,18 +17,18 @@ use crate::{
         },
         context::EnergyVibe,
         features::TrackMetadata,
-        profiles::{ListeningEvent, PlaybackOrigin, TasteProfileStore},
+        profiles::{ListeningEvent, PlaybackOrigin},
         ranker::{CandidateSource, CandidateTrack, rank_and_select},
     },
     online::OnlineDiscoveryClient,
     playlists,
     runtime::{Clock, HttpQueue},
     songs::{metadata_to_song, parse_seed_songs, song_to_metadata},
+    taste::{LibraryState, MixFactors, Storage, Taste, TasteStore},
 };
 
 const COLD_START_HISTORY_THRESHOLD: usize = 3;
-const RECOMMENDATIONS_CACHE_TTL_SECS: i64 = 5 * 60;
-const EXPLORE_CACHE_KEY: &str = "explore::default";
+const EXPLORE_CACHE_TTL_SECS: i64 = 5 * 60;
 
 /// Recommendation settings exactly as the user saved them in the app. A
 /// missing setting means its default.
@@ -74,14 +75,13 @@ impl Settings {
     }
 }
 
-/// The user's listening data, read from the app's database for one request.
+/// The user's listening data, read from the app's database.
 #[derive(Debug, Clone, Default)]
 pub struct Library {
     history: Vec<ListeningEvent>,
     favorites: Vec<TrackMetadata>,
     playlist_songs: Vec<TrackMetadata>,
     songs: Vec<TrackMetadata>,
-    session: Vec<TrackMetadata>,
 }
 
 impl Library {
@@ -90,7 +90,6 @@ impl Library {
         favorites: &[Song],
         playlist_songs: &[Song],
         songs: &[Song],
-        session: &[Song],
     ) -> Self {
         let to_tracks = |songs: &[Song]| songs.iter().map(song_to_metadata).collect();
         Self {
@@ -98,8 +97,32 @@ impl Library {
             favorites: to_tracks(favorites),
             playlist_songs: to_tracks(playlist_songs),
             songs: to_tracks(songs),
-            session: to_tracks(session),
         }
+    }
+
+    /// Favorites and saved playlist songs count as finished plays.
+    fn listening_events(&self, now_secs: i64) -> Vec<ListeningEvent> {
+        let finished = |track: &TrackMetadata, listened_secs| ListeningEvent {
+            track: track.clone(),
+            started_at_secs: now_secs,
+            listened_secs,
+            completed: true,
+            skipped: false,
+            replayed: false,
+            origin: PlaybackOrigin::Manual,
+        };
+        let mut events = self.history.clone();
+        let mut seen_ids = HashSet::new();
+        for track in &self.favorites {
+            seen_ids.insert(track.id.clone());
+            events.push(finished(track, 200.0));
+        }
+        for track in &self.playlist_songs {
+            if seen_ids.insert(track.id.clone()) {
+                events.push(finished(track, 180.0));
+            }
+        }
+        events
     }
 }
 
@@ -117,12 +140,18 @@ pub struct SmartPlaylistInput {
 pub enum Operation {
     /// Lists the Taste Mixes that fit the current time of the week.
     ListMixes,
-    MixSongs { playlist_id: String },
+    MixSongs {
+        playlist_id: String,
+    },
     Explore,
-    Autoplay { queue: Vec<Song> },
+    Autoplay {
+        queue: Vec<Song>,
+    },
     SmartPlaylist(SmartPlaylistInput),
     /// Fills in missing covers and genres of the given songs.
-    Enrich { songs: Vec<Song> },
+    Enrich {
+        songs: Vec<Song>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -143,31 +172,59 @@ impl Output {
 pub struct RecommendationService {
     clock: Clock,
     online: OnlineDiscoveryClient,
-    /// Counts the app's cache invalidations. Results are only reused while the
-    /// app still reports the epoch they were generated for.
+    store: TasteStore,
+    taste: RefCell<Option<Rc<Taste>>>,
+    /// Counts the app's cache invalidations. Explore songs are only reused
+    /// while the app still reports the epoch they were generated for.
     epoch: Cell<u64>,
-    cache: RefCell<HashMap<String, (i64, Vec<Song>)>>,
+    explore: RefCell<Option<(i64, Vec<Song>)>>,
 }
 
 impl RecommendationService {
-    pub fn new(http: HttpQueue, clock: Clock) -> Self {
+    pub fn new(http: HttpQueue, clock: Clock, storage: Box<dyn Storage>) -> Self {
         Self {
             online: OnlineDiscoveryClient::new(http, clock.clone()),
+            store: TasteStore::new(storage, clock.clone()),
             clock,
+            taste: RefCell::new(None),
             epoch: Cell::new(0),
-            cache: RefCell::new(HashMap::new()),
+            explore: RefCell::new(None),
         }
     }
 
-    /// Drops cached songs if the app invalidated them since the last request.
+    /// Drops cached Explore songs if the app invalidated them since the last
+    /// request.
     pub fn sync_epoch(&self, epoch: u64) {
         if epoch > self.epoch.get() {
             self.epoch.set(epoch);
-            self.cache.borrow_mut().clear();
+            *self.explore.borrow_mut() = None;
         }
     }
 
-    /// Answers `operation` without the user's library if that is possible.
+    /// Whether the profiles are missing or outdated, so that `learn` has to be
+    /// called before `run`.
+    pub fn needs_library(&self, settings: &Settings, state: LibraryState) -> bool {
+        let config = settings.to_config();
+        let mut taste = self.taste.borrow_mut();
+        if taste.is_none() {
+            *taste = self.store.load_taste();
+        }
+        !taste
+            .as_ref()
+            .is_some_and(|taste| self.store.is_current(taste, &config, state))
+    }
+
+    /// Builds the taste profiles from the user's library and saves them.
+    pub fn learn(&self, settings: &Settings, library: Library, state: LibraryState) {
+        let now_secs = self.clock.now();
+        let events = library.listening_events(now_secs);
+        let config = settings.to_config();
+        let taste = Taste::learn(&events, library.songs, state, &config, now_secs);
+        self.store.save_taste(&taste);
+        *self.taste.borrow_mut() = Some(Rc::new(taste));
+    }
+
+    /// Answers `operation` without generating songs if that is possible.
     pub fn answer_from_cache(&self, operation: &Operation, settings: &Settings) -> Option<Output> {
         match operation {
             Operation::ListMixes => Some(Output {
@@ -178,46 +235,49 @@ impl RecommendationService {
                 if playlists::resolve_blend_override(playlist_id).is_none() {
                     return Some(Output::default());
                 }
-                self.read_cached_songs(&mix_cache_key(playlist_id))
-                    .map(Output::songs)
+                let factors = MixFactors::new(&settings.to_config(), self.clock.now());
+                let tracks = self.store.load_mix(playlist_id, &factors)?;
+                Some(Output::songs(to_songs(&tracks)))
             }
-            Operation::Explore => self.read_cached_songs(EXPLORE_CACHE_KEY).map(Output::songs),
+            Operation::Explore => self.cached_explore_songs().map(Output::songs),
             Operation::Autoplay { .. } | Operation::SmartPlaylist(_) | Operation::Enrich { .. } => {
                 None
             }
         }
     }
 
-    /// `epoch` is the epoch reported by the request that supplied `library`.
+    /// `session` are the last played songs and `epoch` is the epoch reported by
+    /// the same request.
     pub async fn run(
         &self,
         operation: Operation,
         settings: Settings,
-        library: Library,
+        session: Vec<TrackMetadata>,
         epoch: u64,
     ) -> Output {
         let config = settings.to_config();
+        let taste = self.taste.borrow().clone().unwrap_or_default();
         match operation {
             Operation::ListMixes => Output {
                 songs: Vec::new(),
                 playlists: playlists::build_playlist_list(&config, self.clock.now()),
             },
             Operation::MixSongs { playlist_id } => {
-                let Some(blend_override) = playlists::resolve_blend_override(&playlist_id) else {
-                    return Output::default();
-                };
-                let key = mix_cache_key(&playlist_id);
-                self.generate_cached(key, epoch, &config, &library, Some(blend_override))
-                    .await
+                Output::songs(self.mix_songs(&config, &taste, session, &playlist_id).await)
             }
             Operation::Explore => {
-                self.generate_cached(EXPLORE_CACHE_KEY.to_string(), epoch, &config, &library, None)
-                    .await
+                let songs = to_songs(&self.generate(&config, &taste, session, None, &[]).await);
+                if !songs.is_empty() && self.epoch.get() == epoch {
+                    *self.explore.borrow_mut() = Some((self.clock.now(), songs.clone()));
+                }
+                Output::songs(songs)
             }
             Operation::Autoplay { queue } => {
-                Output::songs(self.queue_autoplay(&config, &library, &queue).await)
+                Output::songs(self.queue_autoplay(&config, &taste, session, &queue).await)
             }
-            Operation::SmartPlaylist(input) => self.smart_playlist(&config, &library, input).await,
+            Operation::SmartPlaylist(input) => {
+                self.smart_playlist(&config, &taste, session, input).await
+            }
             Operation::Enrich { mut songs } => {
                 self.online.enrich_songs_metadata(&mut songs).await;
                 Output::songs(songs)
@@ -225,29 +285,39 @@ impl RecommendationService {
         }
     }
 
-    async fn generate_cached(
-        &self,
-        key: String,
-        epoch: u64,
-        config: &TasteConfig,
-        library: &Library,
-        blend_override: Option<BlendOverride>,
-    ) -> Output {
-        let songs = self.generate(config, library, blend_override, &[]).await;
-        if !songs.is_empty() && self.epoch.get() == epoch {
-            self.cache
-                .borrow_mut()
-                .insert(key, (self.clock.now(), songs.clone()));
-        }
-        Output::songs(songs)
+    fn cached_explore_songs(&self) -> Option<Vec<Song>> {
+        let explore = self.explore.borrow();
+        let (stored_at, songs) = explore.as_ref()?;
+        self.clock
+            .is_fresh(*stored_at, EXPLORE_CACHE_TTL_SECS)
+            .then(|| songs.clone())
     }
 
-    fn read_cached_songs(&self, key: &str) -> Option<Vec<Song>> {
-        let cache = self.cache.borrow();
-        let (stored_at, songs) = cache.get(key)?;
-        self.clock
-            .is_fresh(*stored_at, RECOMMENDATIONS_CACHE_TTL_SECS)
-            .then(|| songs.clone())
+    /// Generates a Taste Mix and saves it. It then stays the same until its
+    /// factors change.
+    async fn mix_songs(
+        &self,
+        config: &TasteConfig,
+        taste: &Taste,
+        session: Vec<TrackMetadata>,
+        playlist_id: &str,
+    ) -> Vec<Song> {
+        let Some(blend_override) = playlists::resolve_blend_override(playlist_id) else {
+            return Vec::new();
+        };
+        let factors = MixFactors::new(config, self.clock.now());
+        let tracks = self
+            .generate(config, taste, session, Some(blend_override), &[])
+            .await;
+        // The app may ask for the same mix twice at once. The first one stays.
+        if let Some(saved) = self.store.load_mix(playlist_id, &factors) {
+            return to_songs(&saved);
+        }
+        let songs = to_songs(&tracks);
+        if !tracks.is_empty() {
+            self.store.save_mix(playlist_id, factors, tracks);
+        }
+        songs
     }
 
     /// Continues the queue: one song starts a song radio, several songs are
@@ -255,11 +325,12 @@ impl RecommendationService {
     async fn queue_autoplay(
         &self,
         config: &TasteConfig,
-        library: &Library,
+        taste: &Taste,
+        session: Vec<TrackMetadata>,
         queue: &[Song],
     ) -> Vec<Song> {
         if queue.is_empty() {
-            return self.generate(config, library, None, &[]).await;
+            return to_songs(&self.generate(config, taste, session, None, &[]).await);
         }
         let mut seen_ids = HashSet::new();
         let seed_tracks = queue
@@ -275,14 +346,17 @@ impl RecommendationService {
             exploration_ratio: Some(exploration_ratio),
             ..BlendOverride::default()
         };
-        self.generate(config, library, Some(override_cfg), queue)
-            .await
+        let tracks = self
+            .generate(config, taste, session, Some(override_cfg), queue)
+            .await;
+        filter_out_songs(to_songs(&tracks), queue)
     }
 
     async fn smart_playlist(
         &self,
         config: &TasteConfig,
-        library: &Library,
+        taste: &Taste,
+        session: Vec<TrackMetadata>,
         input: SmartPlaylistInput,
     ) -> Output {
         let vibe = match parse_vibe_preference(&input.mood) {
@@ -294,7 +368,7 @@ impl RecommendationService {
         };
         let languages = parse_preferred_languages(&input.languages);
         let forced_tags = parse_genre_list(&input.genres);
-        let library_tracks = &library.songs;
+        let library_tracks = &taste.songs;
         let mut seed_tracks = Vec::new();
         let mut seen_seed_ids = HashSet::new();
         for seed_id in &input.seed_song_ids {
@@ -334,9 +408,10 @@ impl RecommendationService {
             ..BlendOverride::default()
         };
 
-        let mut songs = self
-            .generate(config, library, Some(override_cfg), &[])
+        let tracks = self
+            .generate(config, taste, session, Some(override_cfg), &[])
             .await;
+        let mut songs = to_songs(&tracks);
         if !songs.is_empty() {
             self.online.enrich_songs_metadata(&mut songs).await;
         }
@@ -361,61 +436,27 @@ impl RecommendationService {
         }
     }
 
+    /// Returns the best songs first.
     async fn generate(
         &self,
         config: &TasteConfig,
-        library: &Library,
+        taste: &Taste,
+        session: Vec<TrackMetadata>,
         explicit_override: Option<BlendOverride>,
         excluded_songs: &[Song],
-    ) -> Vec<Song> {
+    ) -> Vec<TrackMetadata> {
         let now_secs = self.clock.now();
-        let mut listening_history = library.history.clone();
-        let mut seen_positive_ids = HashSet::new();
-        for favorite_track in library.favorites.iter().cloned() {
-            seen_positive_ids.insert(favorite_track.id.clone());
-            listening_history.push(ListeningEvent {
-                track: favorite_track,
-                started_at_secs: now_secs,
-                listened_secs: 200.0,
-                completed: true,
-                skipped: false,
-                replayed: false,
-                origin: PlaybackOrigin::Manual,
-            });
-        }
-        for playlist_track in library.playlist_songs.iter().cloned() {
-            if !seen_positive_ids.insert(playlist_track.id.clone()) {
-                continue;
-            }
-            listening_history.push(ListeningEvent {
-                track: playlist_track,
-                started_at_secs: now_secs,
-                listened_secs: 180.0,
-                completed: true,
-                skipped: false,
-                replayed: false,
-                origin: PlaybackOrigin::Manual,
-            });
-        }
-        let library_tracks = library.songs.clone();
-
-        let store = TasteProfileStore::build_from_history(
-            &listening_history,
-            &library_tracks,
-            config,
-            now_secs,
-        );
-
+        let library_tracks = &taste.songs;
         let mut merged_override = explicit_override.unwrap_or_default();
         if merged_override.seed_tracks.is_empty() {
-            merged_override.seed_tracks = library.session.clone();
+            merged_override.seed_tracks = session;
         }
         if merged_override.seed_dominance.is_some() && !merged_override.seed_tracks.is_empty() {
-            self.hydrate_seed_tracks(&mut merged_override.seed_tracks, &library_tracks)
+            self.hydrate_seed_tracks(&mut merged_override.seed_tracks, library_tracks)
                 .await;
         }
 
-        if listening_history.len() < COLD_START_HISTORY_THRESHOLD {
+        if taste.event_count < COLD_START_HISTORY_THRESHOLD {
             if merged_override.forced_tags.is_empty() {
                 if !config.preferred_genres.is_empty() {
                     merged_override.forced_tags = config.preferred_genres.clone();
@@ -433,13 +474,17 @@ impl RecommendationService {
             }
         }
 
-        let blended =
-            ProfileBlender::blend_and_cluster(&store, config, now_secs, Some(merged_override));
+        let blended = ProfileBlender::blend_and_cluster(
+            &taste.profiles,
+            config,
+            now_secs,
+            Some(merged_override),
+        );
 
         let mut candidates = self.online.fetch_online_candidates(&blended, config).await;
         for track in library_tracks {
             candidates.push(CandidateTrack {
-                metadata: track,
+                metadata: track.clone(),
                 source: CandidateSource::LocalLibrary,
                 collaborative_score: 0.45,
             });
@@ -451,20 +496,12 @@ impl RecommendationService {
         let ranked = rank_and_select(
             candidates,
             &blended,
-            &store,
+            &taste.profiles,
             config.engine_mode,
             config.playlist_size,
         );
 
-        let songs: Vec<Song> = ranked
-            .into_iter()
-            .map(|item| metadata_to_song(&item.metadata))
-            .collect();
-        if excluded_songs.is_empty() {
-            songs
-        } else {
-            filter_out_songs(songs, excluded_songs)
-        }
+        ranked.into_iter().map(|item| item.metadata).collect()
     }
 
     async fn hydrate_seed_tracks(
@@ -526,8 +563,8 @@ impl RecommendationService {
     }
 }
 
-fn mix_cache_key(playlist_id: &str) -> String {
-    format!("mix::{playlist_id}")
+fn to_songs(tracks: &[TrackMetadata]) -> Vec<Song> {
+    tracks.iter().map(metadata_to_song).collect()
 }
 
 fn history_event(entry: ListeningHistoryEntry) -> Option<ListeningEvent> {

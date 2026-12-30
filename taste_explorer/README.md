@@ -11,16 +11,28 @@ Moosync downloads this extension by itself. If you remove it, these features sta
 
 ## How it works
 
-Moosync sends the extension your settings and the relevant part of your library. The extension groups your plays and skips into taste profiles (time of day, weekday, vibe, language), blends the ones that fit right now, and ranks songs from your library and from open music databases.
+Moosync sends the extension your settings and, when it changed, the relevant part of your library. The extension groups your plays and skips into taste profiles (time of day, weekday, vibe, language), blends the ones that fit right now, and ranks songs from your library and from open music databases.
 
-Songs from a mix or the Explore page are kept for 5 minutes, responses from music databases for 6 hours. Both are only kept in memory. Moosync's settings can turn online discovery off.
+### What is saved
+
+Moosync stores two things on disk for the extension, so they survive restarts. If they are missing or damaged, the extension makes them again.
+
+| Saved | Made again when |
+| --- | --- |
+| Taste profiles | songs, favorites or playlist songs were added or removed, about a tenth more plays were recorded (at most 20), the engine or time zone changed, or after a day |
+| Each Taste Mix | the time of day, the day or a recommendation setting changed. New plays, skips and library changes do not alter a mix; Moosync only leaves out songs that were deleted |
+
+With every request Moosync sends how many plays, songs and playlist songs there are. The extension asks for the library itself only if these numbers show that the taste profiles are outdated.
+
+Explore songs are kept for 5 minutes and responses from music databases for 6 hours, both only in memory. Moosync's settings can turn online discovery off.
 
 The extension has no scopes. It only answers the `custom_request` calls that Moosync's `core/recommendations` makes; [src/main.rs](src/main.rs) describes them. Calls into an extension run one at a time, so a request that needs the network returns after each round of downloads and is continued by the next call. That way several requests make progress together.
 
 | Path | Purpose |
 | --- | --- |
 | [src/main.rs](src/main.rs) | WASM entry point and request format |
-| [src/service.rs](src/service.rs) | Mixes, Explore, autoplay, smart playlists and their cache |
+| [src/service.rs](src/service.rs) | Mixes, Explore, autoplay and smart playlists |
+| [src/taste.rs](src/taste.rs) | Saved taste profiles and mixes |
 | [src/online.rs](src/online.rs) | ListenBrainz, MusicBrainz, AcousticBrainz and iTunes lookups |
 | [src/runtime.rs](src/runtime.rs) | Runs requests in steps |
 | [src/engine](src/engine) | Taste profiles, clustering and ranking |

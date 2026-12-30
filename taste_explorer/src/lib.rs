@@ -9,6 +9,7 @@ pub mod playlists;
 pub mod runtime;
 pub mod service;
 pub mod songs;
+pub mod taste;
 
 #[cfg(test)]
 mod runtime_test;

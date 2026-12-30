@@ -6,10 +6,13 @@
 //! - `EngineMode::MetadataLite` (Option 3): super-fast metadata feature hashing
 //!   for older phones or slower laptops.
 
+use serde::{Deserialize, Serialize};
+
 /// Selects which ML embedding model scores songs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EngineMode {
     /// Option 1: Acoustic features + tiny 2-layer neural audio encoder.
+    #[default]
     AudioMl,
     /// Option 3: Lightweight metadata-only feature hashing for slower devices.
     MetadataLite,
