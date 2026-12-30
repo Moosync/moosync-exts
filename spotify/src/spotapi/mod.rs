@@ -18,8 +18,9 @@ use serde_json::Value;
 use crate::errors::SpotApiError;
 use crate::pagination::Pagination;
 use crate::recommendations::{
-    MAX_RECOMMENDATIONS, RecommendationCollector, artist_name_matches, extract_known_spotify_id,
-    extract_spotify_raw_id, song_raw_id,
+    RecommendationCollector, RecommendationOptions, artist_name_matches, collect_skip_track_ids,
+    extract_direct_seed_uri, extract_known_spotify_id, extract_spotify_raw_id,
+    sample_diverse_seeds,
 };
 
 use models::{
@@ -462,9 +463,11 @@ impl SpotApi {
         Ok((songs, pagination.next_page()))
     }
 
+    /// Generates Spotify radio recommendations for `related_songs`, respecting exclusions and limit.
     pub async fn get_recommendations_for_songs(
         &self,
         related_songs: &[Song],
+        opts: &RecommendationOptions<'_>,
     ) -> Result<Vec<Song>, SpotApiError> {
         if related_songs.is_empty() {
             return Ok(Vec::new());
@@ -472,13 +475,18 @@ impl SpotApi {
 
         self.ensure_session().await?;
 
-        let mut collector = RecommendationCollector::from_history(related_songs, MAX_RECOMMENDATIONS);
-        let skip_track_ids = collector.seen_ids_sample(50);
-        let seed_uris = collect_seed_uris(related_songs);
+        let mut collector = RecommendationCollector::from_request(related_songs, opts);
+        let related_ids: Vec<String> = related_songs
+            .iter()
+            .filter_map(|song| song.song.as_ref().and_then(|s| s.id.clone()))
+            .collect();
+        let skip_track_ids = collect_skip_track_ids(opts.exclude_song_ids, &related_ids, 50);
+        let seed_uris = self.resolve_seed_uris(related_songs).await;
         if seed_uris.is_empty() {
             return Ok(Vec::new());
         }
 
+        let per_seed_results = opts.limit.min(20);
         for seed_uri in seed_uris {
             if collector.is_full() {
                 break;
@@ -486,7 +494,10 @@ impl SpotApi {
             match self.get_radio_playlist(&seed_uri).await {
                 Ok(Some(playlist_uri)) => {
                     info!("SpotApi resolved radio playlist {playlist_uri} for {seed_uri}");
-                    match self.extend_playlist(&playlist_uri, &skip_track_ids, 20).await {
+                    match self
+                        .extend_playlist(&playlist_uri, &skip_track_ids, per_seed_results)
+                        .await
+                    {
                         Ok(tracks) => {
                             for song in tracks {
                                 collector.push_unique(song);
@@ -501,43 +512,74 @@ impl SpotApi {
         }
         Ok(collector.into_songs())
     }
-}
 
-fn collect_seed_uris(related_songs: &[Song]) -> Vec<String> {
-    let mut seed_uris = Vec::new();
-    let step = (related_songs.len() / 5).max(1);
-
-    for song in related_songs.iter().step_by(step) {
-        if seed_uris.len() >= 3 {
-            break;
+    /// Resolves up to 3 validated Spotify seed URIs, searching Spotify for non-Spotify seeds.
+    async fn resolve_seed_uris(&self, related_songs: &[Song]) -> Vec<String> {
+        let mut seed_uris = Vec::new();
+        for song in sample_diverse_seeds(related_songs, 5) {
+            if seed_uris.len() >= 3 {
+                break;
+            }
+            let song_id = song.song.as_ref().and_then(|s| s.id.as_deref());
+            let artist_id = song.artists.first().and_then(|a| a.artist_id.as_deref());
+            let uri = match extract_direct_seed_uri(song_id, artist_id) {
+                Some(direct) => Some(direct),
+                None => self.search_seed_uri(song).await,
+            };
+            if let Some(uri) = uri
+                && !seed_uris.contains(&uri)
+            {
+                seed_uris.push(uri);
+            }
         }
-        let track_uri = song
-            .song
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .filter(|id| {
-                id.starts_with("app.moosync.spotify:")
-                    || id.starts_with("spotify:track:")
-                    || id.starts_with("spotify:")
-            })
-            .and_then(|_| song_raw_id(song))
-            .map(|id| format!("spotify:track:{id}"));
-
-        let uri = track_uri.or_else(|| {
-            song.artists
-                .first()
-                .and_then(|a| a.artist_id.as_deref())
-                .map(extract_spotify_raw_id)
-                .filter(|id| !id.is_empty())
-                .map(|id| format!("spotify:artist:{id}"))
-        });
-
-        if let Some(uri) = uri
-            && !seed_uris.contains(&uri)
-        {
-            seed_uris.push(uri);
-        }
+        seed_uris
     }
 
-    seed_uris
+    /// Resolves a non-Spotify seed song to a validated Spotify track or artist URI via search.
+    async fn search_seed_uri(&self, song: &Song) -> Option<String> {
+        let title = song
+            .song
+            .as_ref()
+            .and_then(|s| s.title.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        let artist = song
+            .artists
+            .first()
+            .and_then(|a| a.artist_name.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        let query = if !artist.is_empty() && !title.is_empty() && !title.eq_ignore_ascii_case(artist)
+        {
+            format!("{artist} {title}")
+        } else if !title.is_empty() {
+            title.to_string()
+        } else {
+            artist.to_string()
+        };
+        if query.is_empty() {
+            return None;
+        }
+        let search_res = match self.search(query).await {
+            Ok(res) => res,
+            Err(e) => {
+                warn!("SpotApi seed search failed: {e}");
+                return None;
+            }
+        };
+        if let Some(track_id) = search_res
+            .songs
+            .iter()
+            .filter_map(|s| s.song.as_ref().and_then(|inner| inner.id.as_deref()))
+            .find_map(extract_known_spotify_id)
+        {
+            return Some(format!("spotify:track:{track_id}"));
+        }
+        search_res
+            .artists
+            .iter()
+            .filter_map(|a| a.artist_id.as_deref())
+            .find_map(extract_known_spotify_id)
+            .map(|artist_id| format!("spotify:artist:{artist_id}"))
+    }
 }

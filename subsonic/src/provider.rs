@@ -30,7 +30,8 @@ use opensubsonic::{
 use crate::SubsonicExtension;
 use crate::cache_keys::{
     self, ALBUM_CACHE_TTL_SECS, ARTIST_CACHE_TTL_SECS, PLAYLIST_CACHE_TTL_SECS,
-    RECS_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS, SONG_CACHE_TTL_SECS,
+    RECS_EXPLORE_CACHE_TTL_SECS, RECS_HISTORY_CACHE_TTL_SECS, SEARCH_CACHE_TTL_SECS,
+    SONG_CACHE_TTL_SECS,
 };
 use crate::client::SubsonicSession;
 use moosync_edk::serde_json::Value as JsonValue;
@@ -42,8 +43,8 @@ use crate::matching::{
     strip_package_prefix,
 };
 use crate::recommendations::{
-    MAX_RECOMMENDATIONS, RecommendationCollector, build_analytics_seeds, history_fingerprint,
-    load_top_genre_names, sample_diverse_seeds,
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds, history_fingerprint,
+    load_top_genre_names, resolve_recommendation_limit, sample_diverse_seeds,
 };
 
 pub(crate) const SONG_PAGE_SIZE: usize = 100;
@@ -807,18 +808,41 @@ impl Provider for SubsonicExtension {
         req: RequestedRecommendationsRequest,
     ) -> MoosyncResult<RequestedRecommendationsResponse> {
         let has_related = !req.related_songs.is_empty();
-        let fingerprint = has_related.then(|| history_fingerprint(&req.related_songs));
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
 
         let mut session = self.session.lock().unwrap();
         if !session.is_connected() {
             return Err("Not connected to a Subsonic server".into());
         }
 
-        let cache_key = cache_keys::recommendations(&session.cache_namespace(), fingerprint.as_deref());
+        let namespace = session.cache_namespace();
+        let (cache_key, ttl_secs) = if has_related {
+            (
+                cache_keys::recommendations_history(
+                    &namespace,
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECS_HISTORY_CACHE_TTL_SECS,
+            )
+        } else {
+            (
+                cache_keys::recommendations_explore(&namespace),
+                RECS_EXPLORE_CACHE_TTL_SECS,
+            )
+        };
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
         {
-            return Ok(cached);
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
+            }
         }
 
         let analytics_seeds = if has_related {
@@ -831,8 +855,9 @@ impl Provider for SubsonicExtension {
         } else {
             &analytics_seeds
         };
-        let mut collector = RecommendationCollector::from_seeds(seed_source, MAX_RECOMMENDATIONS);
+        let mut collector = RecommendationCollector::from_request(seed_source, &opts);
 
+        let per_seed_count = limit.min(15);
         for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
             if collector.is_full() {
                 break;
@@ -843,7 +868,8 @@ impl Provider for SubsonicExtension {
                 find_exact_song(&session, seed).map(|child| child.id)
             };
             if let Some(id) = seed_id
-                && let Ok(similar) = session.fetch_similar_songs(&id, 15)
+                && let Ok(similar) =
+                    session.fetch_similar_songs(&id, i32::try_from(per_seed_count).unwrap_or(15))
             {
                 collector.extend_unique(similar);
             }
@@ -854,14 +880,14 @@ impl Provider for SubsonicExtension {
                 if collector.is_full() {
                     break;
                 }
-                if let Ok(songs) = session.fetch_random_songs(15, Some(&genre)) {
+                if let Ok(songs) = session.fetch_random_songs(per_seed_count, Some(&genre)) {
                     collector.extend_unique(songs);
                 }
             }
         }
 
         if !collector.is_full()
-            && let Ok(random_songs) = session.fetch_random_songs(MAX_RECOMMENDATIONS, None)
+            && let Ok(random_songs) = session.fetch_random_songs(limit, None)
         {
             collector.extend_unique(random_songs);
         }
@@ -876,7 +902,7 @@ impl Provider for SubsonicExtension {
             songs: collector.into_songs(),
         };
         if !resp.songs.is_empty() {
-            let _ = set_cache_with_ttl(&cache_key, &resp, Some(RECS_CACHE_TTL_SECS));
+            let _ = set_cache_with_ttl(&cache_key, &resp, Some(ttl_secs));
         }
         Ok(resp)
     }

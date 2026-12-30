@@ -7,6 +7,8 @@ export const ARTIST_SONGS_PREFIX = "artist_songs:";
 export const ALBUM_SONGS_PREFIX = "album_songs:";
 export const USER_PLAYLISTS_KEY = "user_playlists";
 export const RECOMMENDATIONS_PREFIX = "recommendations:";
+export const RECOMMENDATIONS_EXPLORE_TTL_SECONDS = 3600;
+export const RECOMMENDATIONS_HISTORY_TTL_SECONDS = 1800;
 
 export function searchCacheKey(query: string): string {
   return `${SEARCH_PREFIX}${query.trim().toLowerCase()}`;
@@ -54,11 +56,15 @@ export function userPlaylistsCacheKey(): string {
   return USER_PLAYLISTS_KEY;
 }
 
-export function recommendationsCacheKey(
+/** Returns the Explore recommendations cache key scoped by login status. */
+export function recommendationsExploreCacheKey(authStatus: string): string {
+  return `${RECOMMENDATIONS_PREFIX}${authStatus}:explore`;
+}
+
+/** Returns the history-seeded recommendations cache key scoped by login status. */
+export function recommendationsHistoryCacheKey(
   authStatus: string,
-  historyKey?: string,
+  historyKey: string,
 ): string {
-  return historyKey
-    ? `${RECOMMENDATIONS_PREFIX}${authStatus}:${historyKey}`
-    : `${RECOMMENDATIONS_PREFIX}${authStatus}`;
+  return `${RECOMMENDATIONS_PREFIX}${authStatus}:history:${historyKey}`;
 }

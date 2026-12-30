@@ -5,7 +5,8 @@ pub const PLAYLIST_CACHE_TTL_SECS: u64 = 1800;
 pub const ALBUM_CACHE_TTL_SECS: u64 = 86400;
 pub const ARTIST_CACHE_TTL_SECS: u64 = 43200;
 pub const SONG_CACHE_TTL_SECS: u64 = 86400;
-pub const RECS_CACHE_TTL_SECS: u64 = 3600;
+pub const RECS_EXPLORE_CACHE_TTL_SECS: u64 = 3600;
+pub const RECS_HISTORY_CACHE_TTL_SECS: u64 = 1800;
 
 /// Formats a cache key for a paginated entity collection.
 fn paginated_key(namespace: &str, kind: &str, key: &str, page_token: Option<&str>) -> String {
@@ -47,12 +48,14 @@ pub fn song(namespace: &str, song_id: &str) -> String {
     format!("subsonic:{namespace}:song:{song_id}")
 }
 
-/// Returns the cache key for recommendations, keyed by an optional history fingerprint.
-pub fn recommendations(namespace: &str, fingerprint: Option<&str>) -> String {
-    match fingerprint.filter(|fp| !fp.is_empty()) {
-        Some(fp) => format!("subsonic:{namespace}:recs:{fp}"),
-        None => format!("subsonic:{namespace}:recs:default"),
-    }
+/// Returns the cache key for Explore recommendations within `namespace`.
+pub fn recommendations_explore(namespace: &str) -> String {
+    format!("subsonic:{namespace}:recs:explore")
+}
+
+/// Returns the cache key for history-seeded recommendations within `namespace`.
+pub fn recommendations_history(namespace: &str, fingerprint: &str) -> String {
+    format!("subsonic:{namespace}:recs:history:{fingerprint}")
 }
 
 /// Returns the cache key for lyrics lookup within `namespace`.

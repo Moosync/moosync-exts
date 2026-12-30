@@ -8,17 +8,30 @@ use std::ptr;
 use moosync_edk::{
     api::{get_analytics, get_listening_history, get_top_artists, get_top_genres},
     types::{
-        AnalyticsQueryOptions, Artist, GetAnalyticsRequest, GetListeningHistoryRequest,
-        GetTopArtistsRequest, GetTopGenresRequest, InnerSong, Song,
+        AnalyticsQueryOptions, AnalyticsSortBy, Artist, GetAnalyticsRequest,
+        GetListeningHistoryRequest, GetTopArtistsRequest, GetTopGenresRequest, InnerSong, Song,
+        SongAnalytics,
     },
 };
 
-use self::helper::{accept_unique_recommendation, format_song_identity_key};
+pub use self::helper::{
+    accept_unique_recommendation, format_song_identity_key, normalize_identity_key,
+    normalize_subsonic_song_id, resolve_recommendation_limit,
+};
 use crate::mapper::song_raw_id;
-use crate::matching::history_fingerprint_from_pieces;
+use crate::matching::{PACKAGE_NAME, history_fingerprint_from_pieces};
 
-pub const MAX_RECOMMENDATIONS: usize = 30;
+const MAX_ANALYTICS_SEEDS: usize = 15;
+const MAX_RECENT_HISTORY_SEEDS: usize = 5;
 
+/// Request-scoped exclusions and limit for Subsonic recommendations.
+pub struct RecommendationOptions<'a> {
+    pub exclude_song_ids: &'a [String],
+    pub exclude_titles_artists: &'a [String],
+    pub limit: usize,
+}
+
+/// Deduplicating accumulator pre-seeded with seeds and host exclusions.
 pub struct RecommendationCollector {
     results: Vec<Song>,
     seen_ids: HashSet<String>,
@@ -27,15 +40,8 @@ pub struct RecommendationCollector {
 }
 
 impl RecommendationCollector {
-    /// Creates a collector pre-seeded with `seed_songs` so seeds are excluded from results.
-    ///
-    /// # Examples
-    /// ```ignore
-    /// let mut collector = RecommendationCollector::from_seeds(&seeds, MAX_RECOMMENDATIONS);
-    /// collector.extend_unique(similar_songs);
-    /// let songs = collector.into_songs();
-    /// ```
-    pub fn from_seeds(seed_songs: &[Song], limit: usize) -> Self {
+    /// Creates a collector pre-seeded with `seed_songs` and request exclusions.
+    pub fn from_request(seed_songs: &[Song], opts: &RecommendationOptions<'_>) -> Self {
         let mut seen_ids = HashSet::new();
         let mut seen_keys = HashSet::new();
         for song in seed_songs {
@@ -47,12 +53,34 @@ impl RecommendationCollector {
                 seen_keys.insert(key);
             }
         }
+        for excluded_id in opts.exclude_song_ids {
+            let normalized = normalize_subsonic_song_id(excluded_id);
+            if !normalized.is_empty() {
+                seen_ids.insert(normalized);
+            }
+        }
+        for excluded_key in opts.exclude_titles_artists {
+            if let Some(key) = normalize_identity_key(excluded_key) {
+                seen_keys.insert(key);
+            }
+        }
         Self {
             results: Vec::new(),
             seen_ids,
             seen_keys,
-            limit,
+            limit: opts.limit,
         }
+    }
+
+    /// Filters a cached recommendation list against current seeds, exclusions, and limit.
+    pub fn filter_cached(
+        songs: Vec<Song>,
+        seed_songs: &[Song],
+        opts: &RecommendationOptions<'_>,
+    ) -> Vec<Song> {
+        let mut collector = Self::from_request(seed_songs, opts);
+        collector.extend_unique(songs);
+        collector.into_songs()
     }
 
     /// Returns `true` when the collector has reached its configured item limit.
@@ -143,52 +171,134 @@ pub fn history_fingerprint(songs: &[Song]) -> String {
     }))
 }
 
-/// Builds seed songs from Moosync listening history, analytics, and top artists.
-pub fn build_analytics_seeds() -> Vec<Song> {
-    let mut seeds = Vec::new();
-    let mut seen_song_ids = HashSet::new();
+/// Returns a stable deduplication key for an analytics or history seed song.
+fn seed_dedup_key(explicit_id: String, song: &Song) -> String {
+    if !explicit_id.trim().is_empty() {
+        return explicit_id;
+    }
+    song.song
+        .as_ref()
+        .and_then(|s| s.id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| song_identity_key(song))
+}
 
-    if let Ok(history) = get_listening_history(GetListeningHistoryRequest {
-        options: Some(AnalyticsQueryOptions {
-            limit: Some(25),
-            ..Default::default()
-        }),
-    }) {
-        for entry in history.entries {
-            if !entry.skipped
-                && let Some(song) = entry.song
-                && seen_song_ids.insert(entry.song_id)
-            {
+/// Appends eligible analytics tracks, prioritizing strong positive signals first.
+fn append_analytics_items(
+    items: Vec<SongAnalytics>,
+    seeds: &mut Vec<Song>,
+    seen_song_ids: &mut HashSet<String>,
+) {
+    let (prioritized, regular): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .filter(|item| {
+            helper::is_eligible_analytics_seed(
+                item.play_count,
+                item.skip_count,
+                item.playlist_add_count,
+                item.replay_count,
+                item.feedback,
+            )
+        })
+        .partition(|item| {
+            helper::has_strong_positive_signal(
+                item.playlist_add_count,
+                item.replay_count,
+                item.feedback,
+            )
+        });
+
+    for item in prioritized.into_iter().chain(regular) {
+        if seeds.len() >= MAX_ANALYTICS_SEEDS {
+            break;
+        }
+        if let Some(song) = item.song {
+            let dedup_key = seed_dedup_key(item.song_id, &song);
+            if dedup_key != "|" && seen_song_ids.insert(dedup_key) {
                 seeds.push(song);
             }
         }
     }
+}
 
-    if seeds.len() < 15
-        && let Ok(analytics) = get_analytics(GetAnalyticsRequest {
-            options: Some(AnalyticsQueryOptions {
-                limit: Some(15),
-                ..Default::default()
-            }),
-        })
-    {
-        for item in analytics.songs {
-            if seeds.len() >= 15 {
-                break;
-            }
-            if item.play_count > item.skip_count
-                && let Some(song) = item.song
-                && seen_song_ids.insert(item.song_id)
-            {
+/// Queries Moosync analytics with `AFFINITY` sorting, excluding skipped and dismissed tracks.
+fn fetch_affinity_analytics(extension: Option<&str>, limit: u32) -> Vec<SongAnalytics> {
+    get_analytics(GetAnalyticsRequest {
+        options: Some(AnalyticsQueryOptions {
+            limit: Some(limit),
+            sort_by: Some(AnalyticsSortBy::Affinity as i32),
+            extension: extension.map(ToOwned::to_owned),
+            exclude_skipped: Some(true),
+            exclude_dismissed: Some(true),
+            ..Default::default()
+        }),
+    })
+    .map(|resp| resp.songs)
+    .unwrap_or_default()
+}
+
+/// Appends recent non-skipped listening history, preferring replayed and completed tracks.
+fn append_recent_history(seeds: &mut Vec<Song>, seen_song_ids: &mut HashSet<String>) {
+    let Ok(history) = get_listening_history(GetListeningHistoryRequest {
+        options: Some(AnalyticsQueryOptions {
+            limit: Some(25),
+            exclude_skipped: Some(true),
+            exclude_dismissed: Some(true),
+            ..Default::default()
+        }),
+    }) else {
+        return;
+    };
+
+    let (preferred, other): (Vec<_>, Vec<_>) = history
+        .entries
+        .into_iter()
+        .filter(|entry| !entry.skipped)
+        .partition(|entry| entry.replayed || entry.completed);
+
+    let mut added = 0usize;
+    for entry in preferred.into_iter().chain(other) {
+        if seeds.len() >= MAX_ANALYTICS_SEEDS || added >= MAX_RECENT_HISTORY_SEEDS {
+            break;
+        }
+        if let Some(song) = entry.song {
+            let dedup_key = seed_dedup_key(entry.song_id, &song);
+            if dedup_key != "|" && seen_song_ids.insert(dedup_key) {
                 seeds.push(song);
+                added += 1;
             }
         }
+    }
+}
+
+/// Builds seed songs from native-first and cross-provider affinity analytics and history.
+pub fn build_analytics_seeds() -> Vec<Song> {
+    let mut seeds = Vec::new();
+    let mut seen_song_ids = HashSet::new();
+
+    append_analytics_items(
+        fetch_affinity_analytics(Some(PACKAGE_NAME), 15),
+        &mut seeds,
+        &mut seen_song_ids,
+    );
+    if seeds.len() < MAX_ANALYTICS_SEEDS {
+        append_recent_history(&mut seeds, &mut seen_song_ids);
+    }
+    if seeds.len() < MAX_ANALYTICS_SEEDS {
+        append_analytics_items(
+            fetch_affinity_analytics(None, 15),
+            &mut seeds,
+            &mut seen_song_ids,
+        );
     }
 
     if seeds.len() < 5
         && let Ok(top_artists) = get_top_artists(GetTopArtistsRequest {
             options: Some(AnalyticsQueryOptions {
                 limit: Some(5),
+                sort_by: Some(AnalyticsSortBy::Affinity as i32),
+                exclude_skipped: Some(true),
+                exclude_dismissed: Some(true),
                 ..Default::default()
             }),
         })
@@ -215,19 +325,35 @@ pub fn build_analytics_seeds() -> Vec<Song> {
     seeds
 }
 
-/// Loads up to `limit` non-empty top genre names from Moosync analytics.
+/// Loads up to `limit` top affinity genre names, preferring native Subsonic genres first.
 pub fn load_top_genre_names(limit: u32) -> Vec<String> {
-    let Ok(resp) = get_top_genres(GetTopGenresRequest {
-        options: Some(AnalyticsQueryOptions {
-            limit: Some(limit),
-            ..Default::default()
-        }),
-    }) else {
-        return Vec::new();
-    };
-    resp.genres
-        .into_iter()
-        .map(|genre| genre.genre_name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .collect()
+    let max_genres = limit as usize;
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for extension in [Some(PACKAGE_NAME), None] {
+        if names.len() >= max_genres {
+            break;
+        }
+        if let Ok(resp) = get_top_genres(GetTopGenresRequest {
+            options: Some(AnalyticsQueryOptions {
+                limit: Some(limit),
+                sort_by: Some(AnalyticsSortBy::Affinity as i32),
+                extension: extension.map(ToOwned::to_owned),
+                exclude_skipped: Some(true),
+                exclude_dismissed: Some(true),
+                ..Default::default()
+            }),
+        }) {
+            for genre in resp.genres {
+                if names.len() >= max_genres {
+                    break;
+                }
+                let trimmed = genre.genre_name.trim().to_owned();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+                    names.push(trimmed);
+                }
+            }
+        }
+    }
+    names
 }

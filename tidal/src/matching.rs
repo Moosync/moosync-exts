@@ -22,6 +22,24 @@ pub fn parse_track_id(raw: &str) -> Option<u64> {
     stripped.parse::<u64>().ok()
 }
 
+/// Parses a TIDAL track ID only when the song is not owned by a foreign extension.
+pub fn parse_native_track_id(raw: &str, extension: Option<&str>) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(ext) = extension.map(str::trim).filter(|e| !e.is_empty())
+        && ext != PACKAGE_NAME
+    {
+        return None;
+    }
+    if trimmed.starts_with(PACKAGE_PREFIX)
+        || trimmed.starts_with("tidal:track:")
+        || trimmed.starts_with("track:")
+        || extension.is_some_and(|e| e.trim() == PACKAGE_NAME)
+    {
+        return parse_track_id(trimmed);
+    }
+    None
+}
+
 pub fn format_album_id(id: u64) -> String {
     format!("album:{id}")
 }

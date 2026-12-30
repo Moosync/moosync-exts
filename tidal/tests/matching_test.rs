@@ -1,6 +1,7 @@
 use matching_lib::{
-    MatchCandidate, format_album_id, format_artist_id, format_playlist_id, format_track_id,
-    parse_album_id, parse_artist_id, parse_playlist_id, parse_track_id, select_best_match,
+    MatchCandidate, PACKAGE_NAME, format_album_id, format_artist_id, format_playlist_id,
+    format_track_id, parse_album_id, parse_artist_id, parse_native_track_id, parse_playlist_id,
+    parse_track_id, select_best_match,
 };
 
 #[test]
@@ -16,6 +17,27 @@ fn test_id_roundtrip() {
         parse_playlist_id(&format_playlist_id("abc-def")),
         Some("abc-def")
     );
+}
+
+#[test]
+fn test_parse_native_track_id_rejects_foreign_numeric_ids() {
+    assert_eq!(
+        parse_native_track_id("app.moosync.tidal:track:1550546", None),
+        Some(1550546)
+    );
+    assert_eq!(
+        parse_native_track_id("1550546", Some(PACKAGE_NAME)),
+        Some(1550546)
+    );
+    assert_eq!(
+        parse_native_track_id("1440857781", Some("app.moosync.apple_music")),
+        None
+    );
+    assert_eq!(
+        parse_native_track_id("track:1440857781", Some("app.moosync.soundcloud")),
+        None
+    );
+    assert_eq!(parse_native_track_id("1440857781", None), None);
 }
 
 #[test]

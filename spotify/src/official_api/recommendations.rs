@@ -7,19 +7,28 @@ use rspotify::{
 };
 
 use crate::recommendations::{
-    MAX_RECOMMENDATIONS, RecommendationCollector, extract_spotify_raw_id, sample_diverse_seeds,
+    RecommendationCollector, RecommendationOptions, extract_known_spotify_id, sample_diverse_seeds,
 };
 
 use super::{ApiClient, OfficialApiResult, mapper};
 
 impl ApiClient {
-    pub async fn get_suggestions(&self) -> OfficialApiResult<Vec<Song>> {
-        let mut songs = Vec::new();
+    /// Fetches the logged-in user's top tracks filtered against exclusions and limit.
+    pub async fn get_suggestions(
+        &self,
+        opts: &RecommendationOptions<'_>,
+    ) -> OfficialApiResult<Vec<Song>> {
+        let mut collector = RecommendationCollector::from_request(&[], opts);
         let mut top_tracks = self.api_client.current_user_top_tracks(None);
+        let mut fetched = 0usize;
+        let max_fetch = opts.limit.max(20) + opts.exclude_song_ids.len().min(30);
 
-        while songs.len() < 20 {
+        while !collector.is_full() && fetched < max_fetch {
             match top_tracks.next().await {
-                Some(Ok(track)) => songs.push(mapper::parse_track(track)),
+                Some(Ok(track)) => {
+                    fetched += 1;
+                    collector.push_unique(mapper::parse_track(track));
+                }
                 Some(Err(e)) => {
                     warn!("get_suggestions top_tracks error: {e}");
                     break;
@@ -28,31 +37,33 @@ impl ApiClient {
             }
         }
 
-        Ok(songs)
+        Ok(collector.into_songs())
     }
 
+    /// Generates Official API recommendations seeded by `related_songs` with exclusions applied.
     pub async fn get_recommendations_for_songs(
         &self,
         related_songs: &[Song],
+        opts: &RecommendationOptions<'_>,
     ) -> OfficialApiResult<Vec<Song>> {
         if related_songs.is_empty() {
-            return self.get_suggestions().await;
+            return self.get_suggestions(opts).await;
         }
 
-        let mut collector = RecommendationCollector::from_history(related_songs, MAX_RECOMMENDATIONS);
+        let mut collector = RecommendationCollector::from_request(related_songs, opts);
         let seeds = sample_diverse_seeds(related_songs, 5);
         let (seed_artist_ids, seed_artist_names) = self.collect_seed_artists(&seeds).await;
 
         self.fetch_artist_top_tracks(&seed_artist_ids, &mut collector)
             .await;
 
-        if collector.len() < 15 {
+        if collector.len() < opts.limit.min(15) {
             self.supplement_with_artist_search(&seed_artist_names, &mut collector)
                 .await;
         }
 
         if collector.is_empty() {
-            return self.get_suggestions().await;
+            return self.get_suggestions(opts).await;
         }
 
         Ok(collector.into_songs())
@@ -82,14 +93,16 @@ impl ApiClient {
                         }
                     }
                 }
-                if let Some(aid) = artist.artist_id.as_deref() {
-                    let raw = extract_spotify_raw_id(aid);
-                    if let Ok(parsed) = ArtistId::from_id(raw) {
-                        has_artist_id = true;
-                        let owned = parsed.into_static();
-                        if !seed_artist_ids.contains(&owned) {
-                            seed_artist_ids.push(owned);
-                        }
+                if let Some(raw) = artist
+                    .artist_id
+                    .as_deref()
+                    .and_then(extract_known_spotify_id)
+                    && let Ok(parsed) = ArtistId::from_id(raw)
+                {
+                    has_artist_id = true;
+                    let owned = parsed.into_static();
+                    if !seed_artist_ids.contains(&owned) {
+                        seed_artist_ids.push(owned);
                     }
                 }
             }

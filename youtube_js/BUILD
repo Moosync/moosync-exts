@@ -17,6 +17,7 @@ js_extension(
         "src/pagination.ts",
         "src/parsers.ts",
         "src/po_token.ts",
+        "src/recommendations.ts",
         "src/streaming.ts",
         "src/url_parser.ts",
     ],
@@ -25,6 +26,7 @@ js_extension(
     scopes = [
         PROVIDER_SCOPES.ACCOUNTS,
         PROVIDER_SCOPES.ALBUM_SONGS,
+        PROVIDER_SCOPES.ANALYTICS,
         PROVIDER_SCOPES.ARTIST_SONGS,
         PROVIDER_SCOPES.PLAYBACK_DETAILS,
         PROVIDER_SCOPES.PLAYLISTS,

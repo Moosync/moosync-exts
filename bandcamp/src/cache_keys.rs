@@ -3,7 +3,8 @@
 pub const SEARCH_CACHE_TTL_SECS: u64 = 7200;
 pub const LIST_CACHE_TTL_SECS: u64 = 3600;
 pub const ARTIST_CACHE_TTL_SECS: u64 = 86400;
-pub const RECOMMENDATIONS_CACHE_TTL_SECS: u64 = 3600;
+pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
 pub const LYRICS_CACHE_TTL_SECS: u64 = 86400;
 pub const COVER_ART_CACHE_TTL_SECS: u64 = 86400;
 
@@ -40,8 +41,22 @@ pub fn playlist_songs(fan_id: u64, id: &str, page_token: Option<&str>) -> String
     }
 }
 
-pub fn recommendations() -> String {
-    "bc:recommendations".to_string()
+/// Returns `"auth"` or `"anon"` for auth-scoped cache keys.
+fn auth_scope(logged_in: bool) -> &'static str {
+    if logged_in { "auth" } else { "anon" }
+}
+
+/// Returns the cache key for Bandcamp Explore recommendations scoped by login state.
+pub fn recommendations_explore(logged_in: bool) -> String {
+    format!("bc:recommendations:{}:explore", auth_scope(logged_in))
+}
+
+/// Returns the cache key for history-seeded Bandcamp recommendations scoped by login state.
+pub fn recommendations_history(logged_in: bool, fingerprint: &str) -> String {
+    format!(
+        "bc:recommendations:{}:history:{fingerprint}",
+        auth_scope(logged_in)
+    )
 }
 
 pub fn lyrics(track_id: &str) -> String {

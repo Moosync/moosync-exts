@@ -22,6 +22,7 @@ mod jellyfin_client;
 mod mapper;
 mod player_events;
 mod provider;
+mod recommendations;
 mod url_parser;
 
 use config::{

@@ -5,6 +5,8 @@ pub const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 pub const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 pub const RECOMMENDATIONS_KEY: &str = "recommendations";
+pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
 pub const FALLBACK_PLAYBACK_PREFIX: &str = "fallback_playback:";
 
 pub fn search(term: &str) -> String {
@@ -51,12 +53,22 @@ pub fn artist_songs_for_artist(
     None
 }
 
-pub fn recommendations() -> String {
-    RECOMMENDATIONS_KEY.to_string()
+/// Returns `"auth"` or `"anon"` for auth-scoped cache keys.
+fn auth_scope(logged_in: bool) -> &'static str {
+    if logged_in { "auth" } else { "anon" }
 }
 
-pub fn recommendations_for_history(history_key: &str) -> String {
-    format!("{RECOMMENDATIONS_KEY}:{history_key}")
+/// Returns the cache key for Explore recommendations scoped by login state.
+pub fn recommendations_explore(logged_in: bool) -> String {
+    format!("{RECOMMENDATIONS_KEY}:{}:explore", auth_scope(logged_in))
+}
+
+/// Returns the cache key for history-seeded recommendations scoped by login state.
+pub fn recommendations_history(logged_in: bool, history_key: &str) -> String {
+    format!(
+        "{RECOMMENDATIONS_KEY}:{}:history:{history_key}",
+        auth_scope(logged_in)
+    )
 }
 
 pub fn fallback_playback(query: &str) -> String {

@@ -5,7 +5,8 @@ use std::sync::LazyLock;
 use bandcamp::Album as BcAlbum;
 use moosync_edk::{
     MoosyncResult,
-    http::{HttpRequest, request},
+    http::{HttpRequest, batch_request, request},
+    warn,
 };
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -197,12 +198,13 @@ pub fn fetch_following_bands(
     Ok((parsed.followeers, next_token))
 }
 
-pub fn fetch_tralbum_raw_json(
+/// Builds a Bandcamp mobile `tralbum_details` HTTP request with optional `identity` cookie.
+pub fn build_tralbum_details_request(
     identity: Option<&str>,
     band_id: u64,
     tralbum_type: char,
     tralbum_id: u64,
-) -> MoosyncResult<String> {
+) -> HttpRequest {
     let url = format!(
         "{TRALBUM_DETAILS_URL}?band_id={band_id}&tralbum_id={tralbum_id}&tralbum_type={tralbum_type}"
     );
@@ -210,12 +212,54 @@ pub fn fetch_tralbum_raw_json(
     if let Some(cookie) = identity {
         req = req.header("Cookie", cookie_header(cookie));
     }
+    req
+}
+
+pub fn fetch_tralbum_raw_json(
+    identity: Option<&str>,
+    band_id: u64,
+    tralbum_type: char,
+    tralbum_id: u64,
+) -> MoosyncResult<String> {
+    let req = build_tralbum_details_request(identity, band_id, tralbum_type, tralbum_id);
     let resp = request(&req).map_err(|e| format!("Bandcamp tralbum_details request failed: {e}"))?;
     if !resp.is_success() {
         return Err(format!("Bandcamp tralbum_details HTTP {}", resp.status_code).into());
     }
     resp.text()
         .map_err(|e| format!("Bandcamp tralbum_details UTF-8 error: {e}").into())
+}
+
+/// Fetches multiple Bandcamp tralbums concurrently via host `batch_request`.
+pub fn fetch_tralbums_batch(
+    identity: Option<&str>,
+    targets: &[(u64, char, u64)],
+) -> Vec<Option<BcAlbum>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let requests: Vec<HttpRequest> = targets
+        .iter()
+        .map(|&(band_id, tralbum_type, tralbum_id)| {
+            build_tralbum_details_request(identity, band_id, tralbum_type, tralbum_id)
+        })
+        .collect();
+    let responses = match batch_request(&requests) {
+        Ok(resps) => resps,
+        Err(err) => {
+            warn!("Bandcamp batch tralbum_details request failed: {err}");
+            return Vec::new();
+        }
+    };
+    responses
+        .into_iter()
+        .map(|resp| {
+            if !resp.is_success() {
+                return None;
+            }
+            serde_json::from_slice::<BcAlbum>(&resp.body).ok()
+        })
+        .collect()
 }
 
 pub fn fetch_authenticated_tralbum(

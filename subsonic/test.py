@@ -33,12 +33,15 @@ from core.types.protos.extensions_pb2 import (
 )
 from core.types.protos.songs_pb2 import (
     Album,
+    AnalyticsQueryOptions,
+    AnalyticsSortBy,
     Artist,
     InnerSong,
     PlaybackUrl,
     Playlist,
     SearchResult,
     Song,
+    SongAnalytics,
 )
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.struct_pb2 import Value
@@ -82,9 +85,8 @@ def _register_ignore_rules(moounit: Moounit):
         ignore_fields=["set_account"],
     )
     moounit.replay_ignore(
-        request=MainCommand(),
-        ignore_fields=["set_cache.data"],
-        regex=VOLATILE_PARAM_REGEX,
+        request=pb.SetCacheRequest(),
+        ignore_fields=["data"],
     )
 
 
@@ -480,6 +482,45 @@ def test_custom_request(logged_in_entry: Moounit):
 
 
 def test_recommendations(logged_in_entry: Moounit):
+    logged_in_entry.expect_command(
+        MainCommand(
+            get_top_genres=pb.GetTopGenresRequest(
+                options=AnalyticsQueryOptions(
+                    limit=3,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension=PKG,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_genres=pb.GetTopGenresResponse(genres=[])),
+        times=1,
+    )
+    logged_in_entry.expect_command(
+        MainCommand(
+            get_top_genres=pb.GetTopGenresRequest(
+                options=AnalyticsQueryOptions(
+                    limit=3,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_genres=pb.GetTopGenresResponse(genres=[])),
+        times=1,
+    )
+    logged_in_entry.expect_command(
+        MainCommand(
+            set_cache=pb.SetCacheRequest(
+                key="subsonic:bc69481174474a71:recs:history:3c7a381a578e1351",
+                ttl_seconds=1800,
+            )
+        ),
+        MainCommandResponse(set_cache=pb.SetCacheResponse(success=True)),
+        times=1,
+    )
     ret = logged_in_entry.send_command(
         ExtensionCommand(
             requested_recommendations=RequestedRecommendationsRequest(
@@ -494,6 +535,53 @@ def test_recommendations(logged_in_entry: Moounit):
     rec_ids = [s.song.id for s in ret.requested_recommendations.songs]
     assert f"{PKG}:{SONG_1_ID}" not in rec_ids
     assert f"{PKG}:{SONG_2_ID}" in rec_ids or f"{PKG}:{SONG_3_ID}" in rec_ids
+
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {"id": "excl-id-1", "title": "Excluded By Id", "type": 1},
+                    "artists": [{"artist_name": "Artist Ex", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": "excl-key-1", "title": "Excluded By Key", "type": 1},
+                    "artists": [
+                        {"artist_name": "Artist Key", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": SONG_2_ID, "title": "Fresh Subsonic 1", "type": 1},
+                    "artists": [{"artist_name": "Artist A", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {"id": SONG_3_ID, "title": "Fresh Subsonic 2", "type": 1},
+                    "artists": [{"artist_name": "Artist B", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    logged_in_entry.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="subsonic:bc69481174474a71:recs:explore")
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    filtered = logged_in_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=pb.RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=[f"{PKG}:excl-id-1"],
+                exclude_titles_artists=["excluded by key|artist key"],
+                limit=1,
+            )
+        )
+    ).requested_recommendations
+    assert [s.song.title for s in filtered.songs] == ["Fresh Subsonic 1"]
 
 
 def test_cover_art_song_album_artist(logged_in_entry: Moounit):
@@ -617,16 +705,29 @@ def test_context_menu_star_unstar(logged_in_entry: Moounit):
 
 
 def test_search_cache_hit(logged_in_entry: Moounit):
-    cached = RequestedSearchResultResponse(
-        songs=[Song(song=InnerSong(id="cached-1", title="Cached Subsonic Song"))]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "cached-1",
+                        "title": "Cached Subsonic Song",
+                        "type": 1,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+        }
+    ).encode("utf-8")
     logged_in_entry.expect_command(
         MainCommand(
             get_cache=GetCacheRequest(key="subsonic:bc69481174474a71:search:cached")
         ),
-        MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached.SerializeToString())
-        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
     )
     ret = logged_in_entry.send_command(
         ExtensionCommand(
@@ -766,18 +867,27 @@ def test_search_ignores_foreign_urls(moounit: Moounit):
 def test_search_subsonic_url_cache_hit(moounit: Moounit):
     _setup_self_contained_subsonic_entry(moounit, configured=True)
     album_url = f"{SERVER_URL}/app/#/album/{ALBUM_1_ID}/show"
-    cached = RequestedSearchResultResponse(
-        albums=[Album(album_id=ALBUM_1_ID, album_name="Resolved Subsonic Album")]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [],
+            "playlists": [],
+            "artists": [],
+            "albums": [
+                {
+                    "album_id": ALBUM_1_ID,
+                    "album_name": "Resolved Subsonic Album",
+                    "album_song_count": 0.0,
+                }
+            ],
+        }
+    ).encode("utf-8")
     moounit.expect_command(
         MainCommand(
             get_cache=GetCacheRequest(
                 key=f"subsonic:bc69481174474a71:search:{album_url.lower()}"
             )
         ),
-        MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached.SerializeToString())
-        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
     )
     ret = moounit.send_command(
         ExtensionCommand(

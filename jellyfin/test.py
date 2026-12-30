@@ -1,7 +1,8 @@
-# pylint: disable=no-member,unused-import,too-many-arguments,too-many-positional-arguments,redefined-outer-name
+# pylint: disable=no-member,unused-import,too-many-arguments,too-many-positional-arguments,redefined-outer-name,too-many-lines
 import json
 import pytest
-from google.protobuf.struct_pb2 import Value
+from google.protobuf.json_format import ParseDict
+from google.protobuf.struct_pb2 import Struct, Value
 
 from core.types.protos.extensions_pb2 import (
     BatchHttpRequest,
@@ -11,8 +12,12 @@ from core.types.protos.extensions_pb2 import (
     ExtensionAccountDetail,
     ExtensionCommand,
     ExtensionProviderScope,
+    GetAnalyticsRequest,
+    GetAnalyticsResponse,
     GetCacheRequest,
     GetCacheResponse,
+    GetListeningHistoryRequest,
+    GetListeningHistoryResponse,
     GetNetworkStatusRequest,
     GetNetworkStatusResponse,
     GetPreferenceRequest,
@@ -20,6 +25,8 @@ from core.types.protos.extensions_pb2 import (
     GetRemoteUrlRequest,
     GetSecureRequest,
     GetSecureResponse,
+    GetTopArtistsRequest,
+    GetTopArtistsResponse,
     HttpRequest,
     HttpResponse,
     HttpResult,
@@ -31,6 +38,7 @@ from core.types.protos.extensions_pb2 import (
     PlayerState,
     PlayerStateChangedRequest,
     PreferenceData,
+    RecommendationContext,
     RegisterOauthRequest,
     RegisterOauthResponse,
     RegisterUserPreferenceRequest,
@@ -58,12 +66,15 @@ from core.types.protos.extensions_pb2 import (
 )
 from core.types.protos.songs_pb2 import (
     Album,
+    AnalyticsQueryOptions,
+    AnalyticsSortBy,
     Artist,
     InnerSong,
     PlaybackUrl,
     Playlist,
     SearchResult,
     Song,
+    SongAnalytics,
 )
 from moounit import Moounit
 
@@ -131,6 +142,10 @@ def _stub_common_host_cmds(moounit: Moounit):
             "body",
         ],
     )
+    moounit.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["data"],
+    )
     moounit.expect_command(
         MainCommand(register_oauth=RegisterOauthRequest(url="jellyfinquickconnect")),
         MainCommandResponse(register_oauth=RegisterOauthResponse(success=True)),
@@ -185,11 +200,20 @@ def _stub_prefs(
         _secure_resp("jellyfin_api_key", api_key or None),
         times=-1,
     )
+    session_val = (
+        Value(struct_value=ParseDict(json.loads(session_json), Struct()))
+        if session_json is not None
+        else None
+    )
     moounit.expect_command(
         MainCommand(
             get_secure=GetSecureRequest(data=PreferenceData(key="jellyfin_session"))
         ),
-        _secure_resp("jellyfin_session", session_json),
+        MainCommandResponse(
+            get_secure=GetSecureResponse(
+                data=PreferenceData(key="jellyfin_session", value=session_val)
+            )
+        ),
         times=-1,
     )
 
@@ -542,6 +566,15 @@ def test_custom_request_and_song_from_id_and_remote_url(logged_in_entry: Moounit
 
 
 def test_recommendations_autoplay_and_explore(logged_in_entry: Moounit):
+    logged_in_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["key", "data", "ttl_seconds"]
+    )
+    logged_in_entry.replay_ignore(
+        request=GetListeningHistoryRequest(), ignore_fields=["options"]
+    )
+    logged_in_entry.replay_ignore(
+        request=GetTopArtistsRequest(), ignore_fields=["options"]
+    )
     autoplay = logged_in_entry.send_command(
         ExtensionCommand(
             requested_recommendations=RequestedRecommendationsRequest(
@@ -561,6 +594,35 @@ def test_recommendations_autoplay_and_explore(logged_in_entry: Moounit):
     assert autoplay.HasField("requested_recommendations")
     assert len(autoplay.requested_recommendations.songs) >= 5
 
+    logged_in_entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension=PKG,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    logged_in_entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
     explore = logged_in_entry.send_command(
         ExtensionCommand(
             requested_recommendations=RequestedRecommendationsRequest(refresh=True)
@@ -568,6 +630,73 @@ def test_recommendations_autoplay_and_explore(logged_in_entry: Moounit):
     )
     assert explore.HasField("requested_recommendations")
     assert len(explore.requested_recommendations.songs) >= 5
+
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "excl0000000000000000000000000001",
+                        "title": "Excluded Id Track",
+                        "type": 1,
+                    },
+                    "artists": [{"artist_name": "Artist Ex", "artist_song_count": 0.0}],
+                    "genre": [],
+                },
+                {
+                    "song": {
+                        "id": "excl0000000000000000000000000002",
+                        "title": "Excluded   Key   Track",
+                        "type": 1,
+                    },
+                    "artists": [
+                        {"artist_name": "Artist   Key", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+                {
+                    "song": {
+                        "id": "good0000000000000000000000000001",
+                        "title": "Fresh Jellyfin One",
+                        "type": 1,
+                    },
+                    "artists": [
+                        {"artist_name": "Artist One", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+                {
+                    "song": {
+                        "id": "good0000000000000000000000000002",
+                        "title": "Fresh Jellyfin Two",
+                        "type": 1,
+                    },
+                    "artists": [
+                        {"artist_name": "Artist Two", "artist_song_count": 0.0}
+                    ],
+                    "genre": [],
+                },
+            ]
+        }
+    ).encode("utf-8")
+    logged_in_entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="jf:e3bbbc84fbfdac9a:recs:explore")),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
+        times=1,
+    )
+    filtered = logged_in_entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=[f"{PKG}:jellyfin:excl0000000000000000000000000001"],
+                exclude_titles_artists=["excluded key track|artist key"],
+                limit=1,
+            )
+        )
+    )
+    assert [s.song.title for s in filtered.requested_recommendations.songs] == [
+        "Fresh Jellyfin One"
+    ]
 
 
 def test_cover_art_song_album_artist(logged_in_entry: Moounit):
@@ -733,17 +862,31 @@ def test_search_cache_hit(moounit: Moounit):
         }
     )
     _stub_prefs(moounit, session_json=saved_session)
-    cached = SearchResult(
-        songs=[Song(song=InnerSong(id="cached_jf_1", title="Cached Jellyfin Song"))]
-    )
+    cached_json = json.dumps(
+        {
+            "songs": [
+                {
+                    "song": {
+                        "id": "cached_jf_1",
+                        "title": "Cached Jellyfin Song",
+                        "type": 1,
+                    },
+                    "artists": [],
+                    "genre": [],
+                }
+            ],
+            "playlists": [],
+            "artists": [],
+            "albums": [],
+            "genres": [],
+        }
+    ).encode("utf-8")
     moounit.call_entry()
     moounit.expect_command(
         MainCommand(
             get_cache=GetCacheRequest(key="jf:e3bbbc84fbfdac9a:search:all:cached")
         ),
-        MainCommandResponse(
-            get_cache=GetCacheResponse(data=cached.SerializeToString())
-        ),
+        MainCommandResponse(get_cache=GetCacheResponse(data=cached_json)),
     )
 
     ret = moounit.send_command(
@@ -813,6 +956,10 @@ def _setup_self_contained_jellyfin_entry(
         ),
         MainCommandResponse(set_account=SetAccountResponse(success=True)),
         times=1,
+    )
+    moounit.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["data"],
     )
     moounit.expect_command(
         MainCommand(register_oauth=RegisterOauthRequest(url="jellyfinquickconnect")),

@@ -45,16 +45,27 @@ import {
   extractYtPlaylistNextToken,
 } from "./pagination";
 import {
+  RECOMMENDATIONS_EXPLORE_TTL_SECONDS,
+  RECOMMENDATIONS_HISTORY_TTL_SECONDS,
   albumSongsCacheKey,
   artistSongsCacheKey,
   fallbackMatchCacheKey,
   playbackCacheKey,
   playbackOfflineCacheKey,
   playlistSongsCacheKey,
-  recommendationsCacheKey,
+  recommendationsExploreCacheKey,
+  recommendationsHistoryCacheKey,
   searchCacheKey,
   userPlaylistsCacheKey,
 } from "./cache_keys";
+import {
+  MAX_ANALYTICS_SEEDS,
+  RecommendationCollector,
+  buildAnalyticsSeeds,
+  interleaveSongs,
+  resolveRecommendationLimit,
+  sampleDiverseSeeds,
+} from "./recommendations";
 import {
   buildHistoryFingerprint,
   extractArtistSectionSongs,
@@ -69,7 +80,6 @@ import {
   isRecord,
   isYoutubeSong,
   parseLibraryPlaylistItem,
-  songIdentityKey,
 } from "./parsers";
 import {
   CLIENT_PRIORITY,
@@ -294,12 +304,48 @@ class YoutubeJsExtension {
     return this.playerPromise;
   }
 
+  /** Parses OAuth tokens from either structured secure storage or legacy JSON strings. */
+  private parseStoredTokens(raw: unknown): OAuth2Tokens | undefined {
+    let candidate: unknown = raw;
+    if (typeof raw === "string") {
+      try {
+        candidate = JSON.parse(raw);
+      } catch {
+        return undefined;
+      }
+    }
+    if (!isRecord(candidate)) {
+      return undefined;
+    }
+    const accessToken = getString(candidate, "access_token");
+    const refreshToken = getString(candidate, "refresh_token");
+    const expiryDate = getString(candidate, "expiry_date");
+    if (!accessToken || !refreshToken || !expiryDate) {
+      return undefined;
+    }
+    const clientRec = getRecord(candidate, "client");
+    const clientId = getString(clientRec, "client_id");
+    const clientSecret = getString(clientRec, "client_secret");
+    return {
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      expiry_date: expiryDate,
+      token_type: getString(candidate, "token_type"),
+      scope: getString(candidate, "scope"),
+      client:
+        clientId && clientSecret
+          ? { client_id: clientId, client_secret: clientSecret }
+          : undefined,
+    };
+  }
+
   private async save_tokens(tokens: OAuth2Tokens): Promise<void> {
     await api.setSecure("youtube_oauth_tokens", tokens);
   }
 
   private async load_tokens(): Promise<OAuth2Tokens | undefined> {
-    return api.getSecure<OAuth2Tokens>("youtube_oauth_tokens");
+    const raw = await api.getSecure<unknown>("youtube_oauth_tokens");
+    return this.parseStoredTokens(raw);
   }
 
   private async save_cached_username(username?: string): Promise<void> {
@@ -634,40 +680,22 @@ class YoutubeJsExtension {
     return songs;
   }
 
+  /** Generates deduplicated up-next/related recommendations from seed songs. */
   private async getHistoryRecommendations(
-    relatedSongs: Song[],
+    seedSongs: Song[],
+    excludeSongIds: string[],
+    excludeTitlesArtists: string[],
+    limit: number,
   ): Promise<Song[]> {
-    if (!this.innertube || relatedSongs.length === 0) return [];
+    if (!this.innertube || seedSongs.length === 0) return [];
 
-    const seenKeys = new Set<string>();
-    const seenIds = new Set<string>();
-    for (const s of relatedSongs) {
-      const id = extractVideoId(s.song?.id ?? "");
-      if (id) seenIds.add(id);
-      const key = songIdentityKey(s);
-      if (key !== "|") seenKeys.add(key);
-    }
-
-    // Pick up to 4 diverse seed songs across the listen history
-    const seeds: Song[] = [];
-    const seenArtists = new Set<string>();
-    const step = Math.max(1, Math.floor(relatedSongs.length / 4));
-    for (let i = 0; i < relatedSongs.length && seeds.length < 4; i += step) {
-      const candidate = relatedSongs[i];
-      const artistName = (candidate.artists[0]?.artistName ?? "")
-        .trim()
-        .toLowerCase();
-      if (!artistName || !seenArtists.has(artistName)) {
-        seeds.push(candidate);
-        if (artistName) seenArtists.add(artistName);
-      }
-    }
-    for (const candidate of relatedSongs) {
-      if (seeds.length >= 4) break;
-      if (!seeds.includes(candidate)) {
-        seeds.push(candidate);
-      }
-    }
+    const collector = new RecommendationCollector(
+      seedSongs,
+      excludeSongIds,
+      excludeTitlesArtists,
+      limit,
+    );
+    const seeds = sampleDiverseSeeds(seedSongs, MAX_ANALYTICS_SEEDS);
 
     const seedVideoIds = await Promise.all(
       seeds.map(async (seed): Promise<string | undefined> => {
@@ -678,12 +706,15 @@ class YoutubeJsExtension {
           const vid = extractVideoId(rawId);
           if (vid) return vid;
         }
-        const title = seed.song?.title ?? "";
+        const title = (seed.song?.title ?? "").trim();
         const artists = seed.artists
-          .map((a) => a.artistName ?? "")
+          .map((a) => (a.artistName ?? "").trim())
           .filter(Boolean)
           .join(" ");
-        const query = `${artists} ${title}`.trim();
+        const query =
+          artists && title && title.toLowerCase() !== artists.toLowerCase()
+            ? `${artists} ${title}`
+            : title || artists;
         if (!query) return undefined;
         try {
           const searchRes = await this.innertube.music.search(query, {
@@ -723,7 +754,10 @@ class YoutubeJsExtension {
         if (collected.length < 8) {
           try {
             const related = await this.innertube.music.getRelated(videoId);
-            if (related instanceof YTNodes.SectionList && Array.isArray(related.contents)) {
+            if (
+              related instanceof YTNodes.SectionList &&
+              Array.isArray(related.contents)
+            ) {
               for (const sec of related.contents) {
                 if (
                   sec instanceof YTNodes.MusicCarouselShelf ||
@@ -741,25 +775,15 @@ class YoutubeJsExtension {
       }),
     );
 
-    // Interleave across seeds, filtering out songs already in listen history
-    const result: Song[] = [];
     const maxLen = Math.max(...perSeedLists.map((l) => l.length), 0);
-    for (let idx = 0; idx < maxLen && result.length < 30; idx++) {
+    for (let idx = 0; idx < maxLen && !collector.isFull(); idx += 1) {
       for (const list of perSeedLists) {
-        if (idx >= list.length || result.length >= 30) continue;
-        const candidate = list[idx];
-        const vid = extractVideoId(candidate.song?.id ?? "");
-        const key = songIdentityKey(candidate);
-        if ((vid && seenIds.has(vid)) || (key !== "|" && seenKeys.has(key))) {
-          continue;
-        }
-        if (vid) seenIds.add(vid);
-        if (key !== "|") seenKeys.add(key);
-        result.push(candidate);
+        if (idx >= list.length || collector.isFull()) continue;
+        collector.pushUnique(list[idx]);
       }
     }
 
-    return result;
+    return collector.intoSongs();
   }
 
   private async fetchUserPlaylists(): Promise<Playlist[]> {
@@ -1368,48 +1392,120 @@ class YoutubeJsExtension {
       }
     });
 
-    api.on("requestedRecommendations", async ({ refresh, relatedSongs }) => {
-      await this.ensureReady();
-      if (!this.innertube) {
-        return new RequestedRecommendationsResponse();
-      }
-      const loggedIn = this.innertube.session.logged_in;
-      const authStatus = loggedIn ? "auth" : "anon";
-      const hasHistory = Boolean(relatedSongs && relatedSongs.length > 0);
-      const cacheKey = hasHistory
-        ? recommendationsCacheKey(
-            authStatus,
-            buildHistoryFingerprint(relatedSongs),
-          )
-        : recommendationsCacheKey(authStatus);
-      if (!refresh) {
-        const cached = await api.getCache(
-          cacheKey,
-          RequestedRecommendationsResponse,
-        );
-        if (cached) {
-          return cached;
+    api.on(
+      "requestedRecommendations",
+      async ({
+        refresh,
+        relatedSongs,
+        excludeSongIds,
+        excludeTitlesArtists,
+        limit,
+      }) => {
+        await this.ensureReady();
+        if (!this.innertube) {
+          return new RequestedRecommendationsResponse();
         }
-      }
-      try {
-        let songs = hasHistory
-          ? await this.getHistoryRecommendations(relatedSongs)
-          : [];
-        if (songs.length === 0) {
-          songs = loggedIn
-            ? await this.getHomeFeedRecommendations()
-            : await this.getExploreRecommendations();
+        const loggedIn = this.innertube.session.logged_in;
+        const authStatus = loggedIn ? "auth" : "anon";
+        const hasHistory = relatedSongs.length > 0;
+        const effectiveLimit = resolveRecommendationLimit(limit);
+        const cacheKey = hasHistory
+          ? recommendationsHistoryCacheKey(
+              authStatus,
+              buildHistoryFingerprint(relatedSongs),
+            )
+          : recommendationsExploreCacheKey(authStatus);
+        const ttlSeconds = hasHistory
+          ? RECOMMENDATIONS_HISTORY_TTL_SECONDS
+          : RECOMMENDATIONS_EXPLORE_TTL_SECONDS;
+        if (!refresh) {
+          const cached = await api.getCache(
+            cacheKey,
+            RequestedRecommendationsResponse,
+          );
+          if (cached) {
+            const filtered = RecommendationCollector.filter(
+              cached.songs,
+              relatedSongs,
+              excludeSongIds,
+              excludeTitlesArtists,
+              effectiveLimit,
+            );
+            if (filtered.length > 0) {
+              return new RequestedRecommendationsResponse({ songs: filtered });
+            }
+          }
         }
-        const resp = new RequestedRecommendationsResponse({ songs });
-        if (songs.length > 0) {
-          await api.setCache(cacheKey, resp, CACHE_TTL_SECONDS);
+        try {
+          let songs: Song[] = [];
+          if (hasHistory) {
+            songs = await this.getHistoryRecommendations(
+              relatedSongs,
+              excludeSongIds,
+              excludeTitlesArtists,
+              effectiveLimit,
+            );
+            if (songs.length === 0) {
+              const fallback = loggedIn
+                ? await this.getHomeFeedRecommendations()
+                : await this.getExploreRecommendations();
+              songs = RecommendationCollector.filter(
+                fallback,
+                relatedSongs,
+                excludeSongIds,
+                excludeTitlesArtists,
+                effectiveLimit,
+              );
+            }
+          } else {
+            const analyticsSeeds = await buildAnalyticsSeeds(api);
+            const historySongs =
+              analyticsSeeds.length > 0
+                ? await this.getHistoryRecommendations(
+                    analyticsSeeds,
+                    excludeSongIds,
+                    excludeTitlesArtists,
+                    effectiveLimit,
+                  )
+                : [];
+            const collector = new RecommendationCollector(
+              analyticsSeeds,
+              excludeSongIds,
+              excludeTitlesArtists,
+              effectiveLimit,
+            );
+            if (loggedIn) {
+              let homeSongs: Song[] = [];
+              try {
+                homeSongs = await this.getHomeFeedRecommendations();
+              } catch (homeErr) {
+                console.warn("music.getHomeFeed failed", homeErr);
+              }
+              collector.extendUnique(interleaveSongs(historySongs, homeSongs));
+            } else {
+              collector.extendUnique(historySongs);
+            }
+            if (collector.intoSongs().length < Math.min(effectiveLimit, 8)) {
+              try {
+                const exploreSongs = await this.getExploreRecommendations();
+                collector.extendUnique(exploreSongs);
+              } catch (exploreErr) {
+                console.warn("music.getExplore failed", exploreErr);
+              }
+            }
+            songs = collector.intoSongs();
+          }
+          const resp = new RequestedRecommendationsResponse({ songs });
+          if (songs.length > 0) {
+            await api.setCache(cacheKey, resp, ttlSeconds);
+          }
+          return resp;
+        } catch (error_) {
+          console.error("failed to get recommendations", error_);
+          return new RequestedRecommendationsResponse();
         }
-        return resp;
-      } catch (error_) {
-        console.error("failed to get recommendations", error_);
-        return new RequestedRecommendationsResponse();
-      }
-    });
+      },
+    );
 
     api.on("requestedPlaylists", async ({ refresh }) => {
       await this.ensureReady();

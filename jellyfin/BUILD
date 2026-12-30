@@ -100,3 +100,15 @@ rust_test(
     edition = "2024",
     deps = [":url_parser"],
 )
+
+rust_library(
+    name = "recommendations_helper_lib",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+)
+
+rust_test(
+    name = "recommendations_helper_test",
+    srcs = ["src/recommendations/helper.rs"],
+    edition = "2024",
+)

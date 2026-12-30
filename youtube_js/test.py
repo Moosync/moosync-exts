@@ -16,13 +16,19 @@ from core.types.protos.extensions_pb2 import (
     ExtensionAccountDetail,
     ExtensionCommand,
     ExtensionProviderScope,
+    GetAnalyticsRequest,
+    GetAnalyticsResponse,
     GetCacheRequest,
     GetCacheResponse,
+    GetListeningHistoryRequest,
+    GetListeningHistoryResponse,
     GetNetworkStatusRequest,
     GetNetworkStatusResponse,
     GetProviderScopesRequest,
     GetSecureRequest,
     GetSecureResponse,
+    GetTopArtistsRequest,
+    GetTopArtistsResponse,
     HttpResponse,
     HttpResult,
     MainCommand,
@@ -32,6 +38,7 @@ from core.types.protos.extensions_pb2 import (
     PlaybackDetailsRequestedRequest,
     PlaybackDetailsRequestedResponse,
     PreferenceData,
+    RecommendationContext,
     RegisterOauthRequest,
     RegisterOauthResponse,
     RequestedAlbumSongsRequest,
@@ -53,7 +60,17 @@ from core.types.protos.extensions_pb2 import (
     SetSecureRequest,
     SetSecureResponse,
 )
-from core.types.protos.songs_pb2 import Album, Artist, InnerSong, Playlist, Song
+from core.types.protos.songs_pb2 import (
+    Album,
+    AnalyticsQueryOptions,
+    AnalyticsSortBy,
+    Artist,
+    InnerSong,
+    ListeningHistoryEntry,
+    Playlist,
+    Song,
+    SongAnalytics,
+)
 from moounit import Moounit
 
 
@@ -95,11 +112,12 @@ def entry(moounit: Moounit):
 def test_get_provider_scopes(entry: Moounit):
     scopes = sorted(s.scope for s in entry.manifest.scopes)
 
-    assert len(scopes) == 8
+    assert len(scopes) == 9
     expected = sorted(
         [
             ExtensionProviderScope.ACCOUNTS,
             ExtensionProviderScope.ALBUM_SONGS,
+            ExtensionProviderScope.ANALYTICS,
             ExtensionProviderScope.ARTIST_SONGS,
             ExtensionProviderScope.PLAYBACK_DETAILS,
             ExtensionProviderScope.PLAYLISTS,
@@ -294,8 +312,70 @@ def test_recommendations(entry: Moounit):
         ],
     )
     entry.replay_ignore(
+        request=GetCacheRequest(),
+        ignore_fields=["key"],
+    )
+    entry.replay_ignore(
         request=SetCacheRequest(),
-        ignore_fields=["data"],
+        ignore_fields=["key", "data", "ttl_seconds"],
+    )
+    entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=8,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.youtube.js",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_listening_history=GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_listening_history=GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=8,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_top_artists=GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=4,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_artists=GetTopArtistsResponse(artists=[])),
+        times=1,
     )
     ret = entry.send_command(
         ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
@@ -326,7 +406,7 @@ def test_oauth_flow(entry: Moounit):
     )
     entry.replay_ignore(
         request=MainCommand(),
-        ignore_fields=["set_secure.data.value.string_value"],
+        ignore_fields=["set_secure.data.value"],
     )
 
     pre_login_account = entry.accounts.get("youtube")
@@ -375,7 +455,7 @@ def test_requested_playlists(entry: Moounit):
     )
     entry.replay_ignore(
         request=MainCommand(),
-        ignore_fields=["set_secure.data.value.string_value"],
+        ignore_fields=["set_secure.data.value"],
     )
     entry.expect_command(
         MainCommand(get_cache=GetCacheRequest(key="user_playlists")),
@@ -621,8 +701,12 @@ def test_recommendations_from_history(entry: Moounit):
         ],
     )
     entry.replay_ignore(
+        request=GetCacheRequest(),
+        ignore_fields=["key"],
+    )
+    entry.replay_ignore(
         request=SetCacheRequest(),
-        ignore_fields=["data"],
+        ignore_fields=["key", "data", "ttl_seconds"],
     )
     history = [
         Song(
@@ -1185,7 +1269,7 @@ def test_recommendations_cache_hit(moounit: Moounit):
         ]
     )
     moounit.expect_command(
-        MainCommand(get_cache=GetCacheRequest(key="recommendations:anon")),
+        MainCommand(get_cache=GetCacheRequest(key="recommendations:anon:explore")),
         MainCommandResponse(
             get_cache=GetCacheResponse(data=cached.SerializeToString())
         ),
@@ -1197,6 +1281,69 @@ def test_recommendations_cache_hit(moounit: Moounit):
     )
     assert len(ret.requested_recommendations.songs) == 1
     assert ret.requested_recommendations.songs[0].song.title == "Cached Rec Song"
+
+
+def test_recommendations_cache_hit_filters_foreign_ids_and_whitespace_keys(
+    moounit: Moounit,
+):
+    _setup_unauthenticated(moounit)
+    cached = RequestedRecommendationsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:yPYZpwSpKmA",
+                    title="Excluded By Id",
+                ),
+                artists=[Artist(artist_name="Rick Astley")],
+            ),
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                    title="Extra   Spaces   Track",
+                ),
+                artists=[Artist(artist_name="Rick   Astley")],
+            ),
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:apple_music",
+                    title="Not Blocked By Foreign Id",
+                ),
+                artists=[Artist(artist_name="Real Artist")],
+            ),
+            Song(
+                song=InnerSong(
+                    id="app.moosync.youtube.js:youtube:9bZkp7q19f0",
+                    title="Over Limit Song",
+                ),
+                artists=[Artist(artist_name="Another Artist")],
+            ),
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="recommendations:anon:explore")),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached.SerializeToString())
+        ),
+    )
+
+    moounit.call_entry()
+    ret = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=[
+                    "app.moosync.youtube.js:youtube:yPYZpwSpKmA",
+                    "app.moosync.apple_music:1440857781",
+                    "app.moosync.spotify:4cOdK2wGLETKBW3PvgPWqT",
+                ],
+                exclude_titles_artists=["extra spaces track|rick astley"],
+                limit=1,
+            )
+        )
+    )
+    songs = ret.requested_recommendations.songs
+    assert [s.song.title for s in songs] == ["Not Blocked By Foreign Id"]
+    assert songs[0].song.id == "app.moosync.youtube.js:youtube:apple_music"
 
 
 def test_search_cache_hit(moounit: Moounit):
@@ -2261,3 +2408,177 @@ def test_playback_details_offline_returns_cached_without_http(moounit: Moounit):
     assert resp.url == "https://example.com/cached_yt.webm"
     assert resp.cache_key == "youtube:offVid1aaaa"
     assert resp.duration.seconds == 195
+
+
+def test_recommendations_explore_uses_moosync_history_logged_out_with_exclusions(
+    entry: Moounit,
+):
+    entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=[
+            "headers.X-Goog-Visitor-Id",
+            "body",
+            "headers.user-agent",
+        ],
+    )
+    seed = Song(
+        song=InnerSong(
+            id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+            title="Never Gonna Give You Up",
+            extension="app.moosync.youtube.js",
+        ),
+        artists=[Artist(artist_name="Rick Astley")],
+    )
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest(key="recommendations:anon:explore")),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=8,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.youtube.js",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_analytics=GetAnalyticsResponse(
+                songs=[
+                    SongAnalytics(
+                        song_id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                        play_count=4,
+                        playlist_add_count=1,
+                        song=seed,
+                    )
+                ]
+            )
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_listening_history=GetListeningHistoryRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(
+            get_listening_history=GetListeningHistoryResponse(entries=[])
+        ),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=8,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+        times=1,
+    )
+    entry.expect_command(
+        MainCommand(
+            get_top_artists=GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=4,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_top_artists=GetTopArtistsResponse(artists=[])),
+        times=1,
+    )
+    entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["data"])
+    entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="recommendations:anon:explore", ttl_seconds=3600
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                context=RecommendationContext.RECOMMENDATION_CONTEXT_EXPLORE,
+                exclude_song_ids=["app.moosync.youtube.js:youtube:yPYZpwSpKmA"],
+                exclude_titles_artists=["together forever|rick astley"],
+                limit=5,
+            )
+        )
+    )
+    songs = ret.requested_recommendations.songs
+    assert len(songs) == 5
+    for song in songs:
+        assert song.song.id.startswith("app.moosync.youtube.js:youtube:")
+        assert "dQw4w9WgXcQ" not in song.song.id
+        assert "yPYZpwSpKmA" not in song.song.id
+        assert song.song.title.lower() != "together forever"
+
+
+def test_recommendations_history_exclusions_limit_and_30m_ttl(entry: Moounit):
+    entry.replay_ignore(
+        request=BatchHttpRequest(),
+        ignore_fields=[
+            "headers.X-Goog-Visitor-Id",
+            "body",
+            "headers.user-agent",
+        ],
+    )
+    related = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:youtube:dQw4w9WgXcQ",
+                title="Never Gonna Give You Up",
+                extension="app.moosync.youtube.js",
+            ),
+            artists=[Artist(artist_name="Rick Astley")],
+        )
+    ]
+    entry.replay_ignore(request=GetCacheRequest(), ignore_fields=["key"])
+    entry.expect_command(
+        MainCommand(get_cache=GetCacheRequest()),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=1,
+    )
+    entry.replay_ignore(request=SetCacheRequest(), ignore_fields=["key", "data"])
+    entry.expect_command(
+        MainCommand(set_cache=SetCacheRequest(ttl_seconds=1800)),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
+    )
+
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=related,
+                context=RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                exclude_song_ids=["app.moosync.youtube.js:youtube:yPYZpwSpKmA"],
+                limit=4,
+            )
+        )
+    )
+    songs = ret.requested_recommendations.songs
+    assert len(songs) == 4
+    for song in songs:
+        assert song.song.id.startswith("app.moosync.youtube.js:youtube:")
+        assert "dQw4w9WgXcQ" not in song.song.id
+        assert "yPYZpwSpKmA" not in song.song.id
+        assert song.song.title

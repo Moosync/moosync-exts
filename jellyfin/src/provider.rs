@@ -1,17 +1,11 @@
 //! Moosync `Provider` implementation for Jellyfin/Emby.
 
-use std::collections::HashSet;
-
 use moosync_edk::{
     MoosyncResult,
-    api::{
-        Provider, get_cache, get_listening_history, get_top_artists, is_online, set_cache,
-        set_cache_with_ttl,
-    },
+    api::{Provider, get_cache, is_online, set_cache, set_cache_with_ttl},
     error,
     types::{
-        AnalyticsQueryOptions, CustomRequest, CustomRequestResponse, GetListeningHistoryRequest,
-        GetRemoteUrlRequest, GetRemoteUrlResponse, GetTopArtistsRequest, Lyrics,
+        CustomRequest, CustomRequestResponse, GetRemoteUrlRequest, GetRemoteUrlResponse, Lyrics,
         PlaybackDetailsRequestedRequest, PlaybackDetailsRequestedResponse,
         RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
         RequestedArtistSongsResponse, RequestedCoverArtRequest, RequestedCoverArtResponse,
@@ -24,17 +18,21 @@ use moosync_edk::{
     },
 };
 
-use crate::{JellyfinExtension, playlist_epoch, url_parser};
 use crate::jellyfin_client::DEFAULT_PAGE_LIMIT;
 use crate::mapper::{
     AudioQuality, is_jellyfin_id, map_duration, map_song, next_offset_token, opt_val,
     parse_offset, strip_item_id,
 };
+use crate::recommendations::{
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds, history_fingerprint,
+    normalize_jellyfin_song_id, resolve_recommendation_limit, sample_diverse_seeds,
+};
+use crate::{JellyfinExtension, playlist_epoch, url_parser};
 
 const HOUR_SECS: u64 = 3600;
+const HISTORY_RECS_TTL_SECS: u64 = 1800;
 const SEARCH_TTL_SECS: u64 = 7200;
 const ARTIST_TTL_SECS: u64 = 86400;
-const MAX_RECS: usize = 30;
 const MAX_SEEDS: usize = 4;
 
 fn offline_own_key(id: &str, quality: AudioQuality) -> String {
@@ -63,178 +61,88 @@ fn load_offline_playback(key: &str) -> Option<PlaybackDetailsRequestedResponse> 
         .filter(|r| !r.url.is_empty())
 }
 
-fn song_key(song: &Song) -> String {
-    let title = song
-        .song
-        .as_ref()
-        .and_then(|s| s.title.as_deref())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    let artist = song
-        .artists
-        .first()
-        .and_then(|a| a.artist_name.as_deref())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    format!("{title}|{artist}")
-}
-
-fn push_unique(
-    out: &mut Vec<Song>,
-    items: Vec<Song>,
-    seen_ids: &mut HashSet<String>,
-    seen_keys: &mut HashSet<String>,
-) {
-    for song in items {
-        if out.len() >= MAX_RECS {
-            break;
-        }
-        let id = song
-            .song
-            .as_ref()
-            .and_then(|s| s.id.as_deref())
-            .map(strip_item_id)
-            .unwrap_or_default();
-        let key = song_key(&song);
-        if (!id.is_empty() && seen_ids.contains(&id)) || (key != "|" && seen_keys.contains(&key)) {
-            continue;
-        }
-        if !id.is_empty() {
-            seen_ids.insert(id);
-        }
-        if key != "|" {
-            seen_keys.insert(key);
-        }
-        out.push(song);
-    }
-}
-
-fn analytics_seed_queries() -> Vec<(String, String)> {
-    let mut queries = Vec::new();
-    if let Ok(history) = get_listening_history(GetListeningHistoryRequest {
-        options: Some(AnalyticsQueryOptions {
-            limit: Some(10),
-            ..Default::default()
-        }),
-    }) {
-        for entry in history.entries.into_iter().filter(|e| !e.skipped) {
-            if let Some(song) = entry.song {
-                let title = song
-                    .song
-                    .as_ref()
-                    .and_then(|s| s.title.as_deref())
-                    .unwrap_or("")
-                    .trim();
-                let artist = song
-                    .artists
-                    .first()
-                    .and_then(|a| a.artist_name.as_deref())
-                    .unwrap_or("")
-                    .trim();
-                if !title.is_empty() {
-                    queries.push((title.to_string(), artist.to_string()));
-                }
-            }
-        }
-    }
-    if queries.len() < MAX_SEEDS
-        && let Ok(top) = get_top_artists(GetTopArtistsRequest {
-            options: Some(AnalyticsQueryOptions {
-                limit: Some(4),
-                ..Default::default()
-            }),
-        })
-    {
-        for a in top.artists {
-            let name = a.artist_name.trim();
-            if !name.is_empty() {
-                queries.push((name.to_string(), String::new()));
-            }
-        }
-    }
-    queries
-}
-
 impl JellyfinExtension {
-    fn generate_recommendations(&self, related: &[Song]) -> MoosyncResult<Vec<Song>> {
-        let mut seen_ids = HashSet::new();
-        let mut seen_keys = HashSet::new();
+    /// Generates Jellyfin/Emby recommendations, checking native IDs directly before searching.
+    fn generate_recommendations(
+        &self,
+        seed_songs: &[Song],
+        is_explore: bool,
+        opts: &RecommendationOptions<'_>,
+    ) -> MoosyncResult<Vec<Song>> {
+        let mut collector = RecommendationCollector::from_request(seed_songs, opts);
         let mut seed_ids = Vec::new();
+        let mut fallback_seeds = Vec::new();
 
         let client = self.client.lock().unwrap();
-        for song in related {
+        for song in sample_diverse_seeds(seed_songs, MAX_SEEDS * 2) {
+            if seed_ids.len() >= MAX_SEEDS {
+                break;
+            }
             let raw_id = song
                 .song
                 .as_ref()
                 .and_then(|s| s.id.as_deref())
                 .unwrap_or("");
-            if !raw_id.is_empty() && is_jellyfin_id(raw_id) {
-                let clean = strip_item_id(raw_id);
-                seen_ids.insert(clean.clone());
-                if seed_ids.len() < MAX_SEEDS {
+            if !raw_id.is_empty() && (is_jellyfin_id(raw_id) || self.is_own_song(song)) {
+                let clean = normalize_jellyfin_song_id(raw_id);
+                if !clean.is_empty() && !seed_ids.contains(&clean) {
                     seed_ids.push(clean);
                 }
             } else {
-                let key = song_key(song);
-                if key != "|" {
-                    seen_keys.insert(key);
-                }
-                if seed_ids.len() < MAX_SEEDS {
-                    let title = song
-                        .song
-                        .as_ref()
-                        .and_then(|s| s.title.as_deref())
-                        .unwrap_or("");
-                    let artist = song
-                        .artists
-                        .first()
-                        .and_then(|a| a.artist_name.as_deref())
-                        .unwrap_or("");
-                    if !title.is_empty()
-                        && let Ok(Some(found)) = client.find_song(title, artist)
-                        && let Some(id) = found.id.filter(|id| !seed_ids.contains(id))
-                    {
-                        seed_ids.push(id);
-                    }
-                }
+                fallback_seeds.push(song);
             }
         }
-        if related.is_empty() {
-            for (title, artist) in analytics_seed_queries().into_iter().take(MAX_SEEDS) {
-                if seed_ids.len() >= MAX_SEEDS {
-                    break;
-                }
-                if let Ok(Some(found)) = client.find_song(&title, &artist)
-                    && let Some(id) = found.id.filter(|id| !seed_ids.contains(id))
-                {
+
+        for song in fallback_seeds {
+            if seed_ids.len() >= MAX_SEEDS {
+                break;
+            }
+            let title = song
+                .song
+                .as_ref()
+                .and_then(|s| s.title.as_deref())
+                .unwrap_or("")
+                .trim();
+            let artist = song
+                .artists
+                .first()
+                .and_then(|a| a.artist_name.as_deref())
+                .unwrap_or("")
+                .trim();
+            if !title.is_empty()
+                && let Ok(Some(found)) = client.find_song(title, artist)
+                && let Some(id) = found.id.filter(|id| !seed_ids.contains(id))
+            {
+                seed_ids.push(id);
+            }
+        }
+
+        if is_explore
+            && seed_ids.len() < MAX_SEEDS
+            && let Ok(ids) = client.get_seed_ids(MAX_SEEDS as u64)
+        {
+            for id in ids {
+                if seed_ids.len() < MAX_SEEDS && !seed_ids.contains(&id) {
                     seed_ids.push(id);
                 }
             }
-            if let Ok(ids) = client.get_seed_ids(MAX_SEEDS as u64) {
-                for id in ids {
-                    if seed_ids.len() < MAX_SEEDS && !seed_ids.contains(&id) {
-                        seed_ids.push(id);
-                    }
-                }
-            }
         }
-        let mut results = Vec::new();
+
+        let per_seed_limit = u64::try_from(opts.limit.min(20)).unwrap_or(20);
         for seed in &seed_ids {
-            if results.len() >= MAX_RECS {
+            if collector.is_full() {
                 break;
             }
-            if let Ok(mix) = client.get_instant_mix(seed, 20) {
-                push_unique(&mut results, mix, &mut seen_ids, &mut seen_keys);
+            if let Ok(mix) = client.get_instant_mix(seed, per_seed_limit) {
+                collector.extend_unique(mix);
             }
         }
-        if results.len() < MAX_RECS
-            && let Ok(discovery) = client.get_discovery_songs(MAX_RECS as u64)
+        if !collector.is_full()
+            && let Ok(discovery) = client.get_discovery_songs(opts.limit as u64)
         {
-            push_unique(&mut results, discovery, &mut seen_ids, &mut seen_keys);
+            collector.extend_unique(discovery);
         }
-        Ok(results)
+        Ok(collector.into_songs())
     }
 }
 
@@ -595,38 +503,52 @@ impl Provider for JellyfinExtension {
         })
     }
 
+    /// Generates cached Jellyfin/Emby recommendations with exclusions and limit applied.
     fn requested_recommendations(
         &self,
         req: RequestedRecommendationsRequest,
     ) -> MoosyncResult<RequestedRecommendationsResponse> {
         let scope = self.cache_scope()?;
-        let pieces: Vec<&str> = req
-            .related_songs
-            .iter()
-            .map(|s| {
-                s.song
-                    .as_ref()
-                    .and_then(|i| i.id.as_deref().or(i.title.as_deref()))
-                    .unwrap_or("")
-            })
-            .take(12)
-            .collect();
-        let fp = if pieces.is_empty() {
-            "explore".to_string()
-        } else {
-            pieces.join(",")
+        let has_related = !req.related_songs.is_empty();
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
         };
-        let key = format!("{scope}:recs:{fp}");
+        let (key, ttl_secs) = if has_related {
+            (
+                format!("{scope}:recs:history:{}", history_fingerprint(&req.related_songs)),
+                HISTORY_RECS_TTL_SECS,
+            )
+        } else {
+            (format!("{scope}:recs:explore"), HOUR_SECS)
+        };
         if !req.refresh
-            && let Ok(Some(c)) = get_cache::<RequestedRecommendationsResponse>(&key)
+            && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&key)
         {
-            return Ok(c);
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
+            }
         }
+
+        let analytics_seeds = if has_related {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seed_source: &[Song] = if has_related {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
         let resp = RequestedRecommendationsResponse {
-            songs: self.generate_recommendations(&req.related_songs)?,
+            songs: self.generate_recommendations(seed_source, !has_related, &opts)?,
         };
         if !resp.songs.is_empty() {
-            let _ = set_cache_with_ttl(&key, &resp, Some(HOUR_SECS));
+            let _ = set_cache_with_ttl(&key, &resp, Some(ttl_secs));
         }
         Ok(resp)
     }

@@ -205,8 +205,14 @@ export function isYoutubeSong(song: Song): boolean {
 }
 
 export function songIdentityKey(song: Song): string {
-  const title = (song.song?.title ?? "").trim().toLowerCase();
-  const artist = (song.artists[0]?.artistName ?? "").trim().toLowerCase();
+  const title = (song.song?.title ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+  const artist = (song.artists[0]?.artistName ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
   return `${title}|${artist}`;
 }
 

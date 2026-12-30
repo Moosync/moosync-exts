@@ -63,6 +63,7 @@ from core.types.protos.extensions_pb2 import (
     PreferenceData,
     ProcessEventRequest,
     ProcessOutput,
+    RecommendationContext,
     RegisterOauthRequest,
     RegisterOauthResponse,
     RegisterUserPreferenceRequest,
@@ -101,6 +102,7 @@ from core.types.protos.preferences_pb2 import (
 from core.types.protos.songs_pb2 import (
     Album,
     AnalyticsQueryOptions,
+    AnalyticsSortBy,
     Artist,
     ArtistAnalytics,
     InnerSong,
@@ -524,8 +526,10 @@ def authed_entry(moounit: Moounit, request: pytest.FixtureRequest):
 
 def test_get_provider_scopes(entry: Moounit):
     scopes = [s.scope for s in entry.manifest.scopes]
-    assert len(scopes) == 12
+    assert len(scopes) == 10
     assert ExtensionProviderScope.PLAYBACK_DETAILS in scopes
+    assert ExtensionProviderScope.PLAYER_DATA_EVENTS not in scopes
+    assert ExtensionProviderScope.PLAYER_UI_EVENTS not in scopes
 
 
 def test_can_play_non_spotify(entry: Moounit):
@@ -904,11 +908,60 @@ def test_song_from_id(authed_entry: Moounit):
     )
 
 
+def _stub_spotapi_unavailable(moounit: Moounit):
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="app.moosync.spotify.spotapi:web_session")
+        ),
+        MainCommandResponse(get_cache=GetCacheResponse()),
+        times=-1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            batch_http_request=BatchHttpRequest(
+                requests=[HttpRequest(url="https://open.spotify.com/", method="GET")]
+            )
+        ),
+        MainCommandResponse(
+            batch_http_request=BatchHttpResponse(
+                responses=[HttpResult(error="spotapi unavailable")]
+            )
+        ),
+        times=-1,
+    )
+
+
 def test_recommendations(authed_entry: Moounit):
+    authed_entry.replay_ignore(
+        request=GetCacheRequest(),
+        ignore_fields=["key"],
+    )
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(),
+        ignore_fields=["key", "data", "ttl_seconds"],
+    )
+    authed_entry.expect_command(
+        command=MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.spotify",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        response=MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
+    )
     authed_entry.expect_command(
         command=MainCommand(
             get_listening_history=GetListeningHistoryRequest(
-                options=AnalyticsQueryOptions(limit=25)
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
             )
         ),
         response=MainCommandResponse(
@@ -917,15 +970,41 @@ def test_recommendations(authed_entry: Moounit):
     )
     authed_entry.expect_command(
         command=MainCommand(
-            get_analytics=GetAnalyticsRequest(options=AnalyticsQueryOptions(limit=15))
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
         ),
         response=MainCommandResponse(get_analytics=GetAnalyticsResponse(songs=[])),
     )
     authed_entry.expect_command(
         command=MainCommand(
-            get_top_artists=GetTopArtistsRequest(options=AnalyticsQueryOptions(limit=5))
+            get_top_artists=GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
         ),
         response=MainCommandResponse(get_top_artists=GetTopArtistsResponse(artists=[])),
+    )
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["data", "ttl_seconds"]
+    )
+    authed_entry.expect_command(
+        MainCommand(
+            set_cache=SetCacheRequest(
+                key="app.moosync.spotify.recommendations:auth:explore"
+            )
+        ),
+        MainCommandResponse(set_cache=SetCacheResponse(success=True)),
+        times=1,
     )
     ret = authed_entry.send_command(
         ExtensionCommand(requested_recommendations=RequestedRecommendationsRequest())
@@ -1328,6 +1407,11 @@ def test_logout_clears_playlists(moounit: Moounit):
 
 
 def test_recommendations_from_history(authed_entry: Moounit):
+    authed_entry.replay_ignore(request=GetCacheRequest(), ignore_fields=["key"])
+    authed_entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["key", "data", "ttl_seconds"]
+    )
+    _stub_spotapi_unavailable(authed_entry)
     history = [
         Song(
             song=InnerSong(
@@ -1593,6 +1677,9 @@ def test_unauthenticated_requested_playlists(entry: Moounit):
 
 def test_spotapi_unauthenticated_recommendations(entry: Moounit):
     _ignore_spotapi_dynamic_fields(entry)
+    entry.replay_ignore(
+        request=SetCacheRequest(), ignore_fields=["key", "data", "ttl_seconds"]
+    )
     history = [
         Song(
             song=InnerSong(
@@ -2392,9 +2479,10 @@ def test_recommendations_fallback_to_spotapi(authed_entry: Moounit):
         MainCommand(
             set_cache=SetCacheRequest(
                 key=(
-                    "app.moosync.spotify.recommendations:"
+                    "app.moosync.spotify.recommendations:auth:history:"
                     "app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
-                )
+                ),
+                ttl_seconds=1800,
             )
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
@@ -2539,7 +2627,7 @@ def test_recommendations_refresh_bypasses_cache(entry: Moounit):
         MainCommand(
             set_cache=SetCacheRequest(
                 key=(
-                    "app.moosync.spotify.recommendations:"
+                    "app.moosync.spotify.recommendations:anon:history:"
                     "app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
                 )
             )
@@ -2745,8 +2833,27 @@ def _sample_rspotify_track(track_id: str, name: str, artist_id: str, artist_name
 def test_recommendations_empty_history(authed_entry: Moounit):
     authed_entry.expect_command(
         MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.spotify",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse()),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
             get_listening_history=GetListeningHistoryRequest(
-                options=AnalyticsQueryOptions(limit=25)
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
             )
         ),
         MainCommandResponse(get_listening_history=GetListeningHistoryResponse()),
@@ -2754,14 +2861,28 @@ def test_recommendations_empty_history(authed_entry: Moounit):
     )
     authed_entry.expect_command(
         MainCommand(
-            get_analytics=GetAnalyticsRequest(options=AnalyticsQueryOptions(limit=15))
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
         ),
         MainCommandResponse(get_analytics=GetAnalyticsResponse()),
         times=1,
     )
     authed_entry.expect_command(
         MainCommand(
-            get_top_artists=GetTopArtistsRequest(options=AnalyticsQueryOptions(limit=5))
+            get_top_artists=GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
         ),
         MainCommandResponse(get_top_artists=GetTopArtistsResponse()),
         times=1,
@@ -2817,7 +2938,9 @@ def test_recommendations_empty_history(authed_entry: Moounit):
     )
     authed_entry.expect_command(
         MainCommand(
-            set_cache=SetCacheRequest(key="app.moosync.spotify.recommendations")
+            set_cache=SetCacheRequest(
+                key="app.moosync.spotify.recommendations:auth:explore"
+            )
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
@@ -2836,6 +2959,7 @@ def test_recommendations_empty_history(authed_entry: Moounit):
 
 
 def test_recommendations_local_seed_without_artist(authed_entry: Moounit):
+    _stub_spotapi_unavailable(authed_entry)
     authed_entry.replay_ignore(
         request=BatchHttpRequest(),
         ignore_fields=["requests[0].headers", "requests[0].body"],
@@ -2923,7 +3047,7 @@ def test_recommendations_local_seed_without_artist(authed_entry: Moounit):
     authed_entry.expect_command(
         MainCommand(
             set_cache=SetCacheRequest(
-                key="app.moosync.spotify.recommendations:local:bohemian"
+                key="app.moosync.spotify.recommendations:auth:history:local:bohemian"
             )
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
@@ -3322,6 +3446,7 @@ def test_soloist_dual_instance_guard_when_not_running(authed_entry: Moounit):
 
 
 def test_recommendations_uses_analytics_when_no_related_songs(authed_entry: Moounit):
+    _stub_spotapi_unavailable(authed_entry)
     skipped_song = Song(
         song=InnerSong(id="app.moosync.spotify:skip123", title="Skipped Track"),
         artists=[Artist(artist_id="skipArtist", artist_name="Skipped Artist")],
@@ -3335,8 +3460,27 @@ def test_recommendations_uses_analytics_when_no_related_songs(authed_entry: Moou
     )
     authed_entry.expect_command(
         MainCommand(
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    extension="app.moosync.spotify",
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
+        ),
+        MainCommandResponse(get_analytics=GetAnalyticsResponse()),
+        times=1,
+    )
+    authed_entry.expect_command(
+        MainCommand(
             get_listening_history=GetListeningHistoryRequest(
-                options=AnalyticsQueryOptions(limit=25)
+                options=AnalyticsQueryOptions(
+                    limit=25,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
             )
         ),
         MainCommandResponse(
@@ -3363,14 +3507,28 @@ def test_recommendations_uses_analytics_when_no_related_songs(authed_entry: Moou
     )
     authed_entry.expect_command(
         MainCommand(
-            get_analytics=GetAnalyticsRequest(options=AnalyticsQueryOptions(limit=15))
+            get_analytics=GetAnalyticsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=15,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
         ),
         MainCommandResponse(get_analytics=GetAnalyticsResponse()),
         times=1,
     )
     authed_entry.expect_command(
         MainCommand(
-            get_top_artists=GetTopArtistsRequest(options=AnalyticsQueryOptions(limit=5))
+            get_top_artists=GetTopArtistsRequest(
+                options=AnalyticsQueryOptions(
+                    limit=5,
+                    sort_by=AnalyticsSortBy.AFFINITY,
+                    exclude_skipped=True,
+                    exclude_dismissed=True,
+                )
+            )
         ),
         MainCommandResponse(get_top_artists=GetTopArtistsResponse()),
         times=1,
@@ -3420,7 +3578,9 @@ def test_recommendations_uses_analytics_when_no_related_songs(authed_entry: Moou
     )
     authed_entry.expect_command(
         MainCommand(
-            set_cache=SetCacheRequest(key="app.moosync.spotify.recommendations")
+            set_cache=SetCacheRequest(
+                key="app.moosync.spotify.recommendations:auth:explore"
+            )
         ),
         MainCommandResponse(set_cache=SetCacheResponse(success=True)),
         times=1,
@@ -3517,7 +3677,7 @@ def test_recommendations_ignores_analytics_when_related_songs_passed(entry: Moou
         MainCommand(
             set_cache=SetCacheRequest(
                 key=(
-                    "app.moosync.spotify.recommendations:"
+                    "app.moosync.spotify.recommendations:anon:history:"
                     "app.moosync.spotify:4uLU6hMCjMI75M1A2tKUQC"
                 )
             )
@@ -5391,3 +5551,47 @@ def test_playback_details_foreign_without_title_rejected(moounit: Moounit):
             )
         )
     assert "without title" in str(exc_info.value)
+
+
+def test_recommendations_spotapi_resolves_foreign_seed_and_validates_skip_ids(
+    entry: Moounit,
+):
+    _ignore_spotapi_dynamic_fields(entry)
+    related = [
+        Song(
+            song=InnerSong(
+                id="app.moosync.youtube.js:dQw4w9WgXcQ",
+                title="Never Gonna Give You Up",
+                extension="app.moosync.youtube.js",
+            ),
+            artists=[
+                Artist(
+                    artist_id="app.moosync.youtube.js:UCuAXFkgsw1L7xaCfnd5JJOw",
+                    artist_name="Rick Astley",
+                )
+            ],
+        )
+    ]
+
+    ret = entry.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=related,
+                context=RecommendationContext.RECOMMENDATION_CONTEXT_AUTOPLAY,
+                exclude_song_ids=[
+                    "app.moosync.spotify:0VjIjW4GlUZAMYd2vXMi3b",
+                    "local:not-a-spotify-id",
+                    "spotify:track:tooShort",
+                ],
+                exclude_titles_artists=["together forever|rick astley"],
+                limit=5,
+            )
+        )
+    )
+    songs = ret.requested_recommendations.songs
+    assert len(songs) == 5
+    for song in songs:
+        assert song.song.id.startswith("app.moosync.spotify:")
+        assert "0VjIjW4GlUZAMYd2vXMi3b" not in song.song.id
+        assert song.song.title.lower() != "together forever"
+        assert song.song.title

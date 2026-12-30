@@ -22,8 +22,8 @@ use tidalrs::SearchQuery;
 
 use crate::TidalExtension;
 use crate::cache_keys::{
-    self, ARTIST_CACHE_TTL_SECS, LIST_CACHE_TTL_SECS, RECOMMENDATIONS_CACHE_TTL_SECS,
-    SEARCH_CACHE_TTL_SECS,
+    self, ARTIST_CACHE_TTL_SECS, LIST_CACHE_TTL_SECS, RECOMMENDATIONS_EXPLORE_TTL_SECS,
+    RECOMMENDATIONS_HISTORY_TTL_SECS, SEARCH_CACHE_TTL_SECS,
 };
 use crate::extra_api::{fetch_artist_top_tracks, fetch_favorite_playlists};
 use crate::mapper::{
@@ -31,12 +31,14 @@ use crate::mapper::{
     tidal_playlist_to_playlist, tidal_track_to_song, virtual_favorite_tracks_playlist,
 };
 use crate::matching::{
-    MatchCandidate, parse_album_id, parse_artist_id, parse_playlist_id, parse_track_id,
-    select_best_match, strip_package_prefix,
+    MatchCandidate, parse_album_id, parse_artist_id, parse_native_track_id, parse_playlist_id,
+    parse_track_id, select_best_match, strip_package_prefix,
 };
 use crate::pagination::{DEFAULT_PAGE_SIZE, next_page_token, parse_offset};
 use crate::recommendations::{
-    MAX_RECOMMENDATIONS, RecommendationCollector, collect_top_artist_names,
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds,
+    collect_top_artist_names, history_fingerprint, resolve_recommendation_limit,
+    sample_diverse_seeds,
 };
 use crate::url_parser::{TidalQuery, TidalTarget, classify_query};
 
@@ -85,7 +87,7 @@ impl TidalExtension {
     pub(crate) fn resolve_track_id_for_song(&self, song: &Song) -> MoosyncResult<u64> {
         let inner = song.song.as_ref().ok_or("Missing inner song")?;
         if let Some(raw_id) = inner.id.as_deref()
-            && let Some(id) = parse_track_id(raw_id)
+            && let Some(id) = parse_native_track_id(raw_id, inner.extension.as_deref())
         {
             return Ok(id);
         }
@@ -95,6 +97,35 @@ impl TidalExtension {
             return Ok(id);
         }
         Err("Song does not belong to TIDAL".into())
+    }
+    /// Resolves up to `max_seeds` unique TIDAL track IDs, preferring direct TIDAL IDs before search.
+    fn resolve_seed_track_ids(&self, songs: &[Song], max_seeds: usize) -> Vec<u64> {
+        let sampled = sample_diverse_seeds(songs, max_seeds);
+        let mut native_ids = Vec::new();
+        let mut fallback_songs = Vec::new();
+
+        for song in sampled {
+            if let Ok(id) = self.resolve_track_id_for_song(song) {
+                if !native_ids.contains(&id) {
+                    native_ids.push(id);
+                }
+            } else {
+                fallback_songs.push(song);
+            }
+        }
+
+        for song in fallback_songs {
+            if native_ids.len() >= max_seeds {
+                break;
+            }
+            if let Some(id) = self.find_matching_track_id(song)
+                && !native_ids.contains(&id)
+            {
+                native_ids.push(id);
+            }
+        }
+
+        native_ids
     }
 }
 
@@ -460,50 +491,85 @@ impl Provider for TidalExtension {
         Ok(resp)
     }
 
+    /// Generates TIDAL recommendations using diverse history or affinity analytics seeds.
     fn requested_recommendations(
         &self,
         req: RequestedRecommendationsRequest,
     ) -> MoosyncResult<RequestedRecommendationsResponse> {
-        let cache_key = cache_keys::recommendations();
+        let logged_in = self.active_token_and_country().is_some();
+        let has_related = !req.related_songs.is_empty();
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
+        let (cache_key, ttl_secs) = if has_related {
+            (
+                cache_keys::recommendations_history(
+                    logged_in,
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECOMMENDATIONS_HISTORY_TTL_SECS,
+            )
+        } else {
+            (
+                cache_keys::recommendations_explore(logged_in),
+                RECOMMENDATIONS_EXPLORE_TTL_SECS,
+            )
+        };
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
         {
-            return Ok(cached);
-        }
-        self.ensure_catalog_auth();
-        let date_added = unix_timestamp().unwrap_or(0) as i64;
-        let mut collector =
-            RecommendationCollector::from_seeds(&req.related_songs, MAX_RECOMMENDATIONS);
-
-        let mut seed_track_ids = Vec::new();
-        for song in req.related_songs.iter().take(5) {
-            if let Ok(id) = self.resolve_track_id_for_song(song) {
-                seed_track_ids.push(id);
-            } else if let Some(id) = self.find_matching_track_id(song) {
-                seed_track_ids.push(id);
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
             }
         }
-        if seed_track_ids.is_empty() {
+
+        self.ensure_catalog_auth();
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
+        let analytics_seeds = if has_related {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seed_source: &[Song] = if has_related {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
+        let mut collector = RecommendationCollector::from_request(seed_source, &opts);
+
+        let mut seed_track_ids = self.resolve_seed_track_ids(seed_source, 5);
+        if seed_track_ids.len() < 3 && !has_related {
             for artist_name in collect_top_artist_names(3) {
+                if seed_track_ids.len() >= 5 {
+                    break;
+                }
                 let search_res = {
                     let client = self.client.lock().unwrap();
                     block_on(client.search(SearchQuery::new(&artist_name))).ok()
                 };
                 if let Some(res) = search_res
                     && let Some(first_track) = res.tracks.items.first()
+                    && !seed_track_ids.contains(&first_track.id)
                 {
                     seed_track_ids.push(first_track.id);
                 }
             }
         }
 
+        let per_seed_limit = u32::try_from(limit.min(15)).unwrap_or(15);
         for track_id in seed_track_ids {
             if collector.is_full() {
                 break;
             }
             let recs = {
                 let client = self.client.lock().unwrap();
-                block_on(client.track_recommendations(track_id, Some(0), Some(15))).ok()
+                block_on(client.track_recommendations(track_id, Some(0), Some(per_seed_limit)))
+                    .ok()
             };
             if let Some(page) = recs {
                 for track in &page.items {
@@ -516,7 +582,7 @@ impl Provider for TidalExtension {
             songs: collector.into_songs(),
         };
         if !resp.songs.is_empty() {
-            let _ = set_cache_with_ttl(&cache_key, &resp, Some(RECOMMENDATIONS_CACHE_TTL_SECS));
+            let _ = set_cache_with_ttl(&cache_key, &resp, Some(ttl_secs));
         }
         Ok(resp)
     }

@@ -22,13 +22,13 @@ use moosync_edk::{
 
 use crate::BandcampExtension;
 use crate::cache_keys::{
-    self, ARTIST_CACHE_TTL_SECS, LIST_CACHE_TTL_SECS, RECOMMENDATIONS_CACHE_TTL_SECS,
-    SEARCH_CACHE_TTL_SECS,
+    self, ARTIST_CACHE_TTL_SECS, LIST_CACHE_TTL_SECS, RECOMMENDATIONS_EXPLORE_TTL_SECS,
+    RECOMMENDATIONS_HISTORY_TTL_SECS, SEARCH_CACHE_TTL_SECS,
 };
 use crate::discover::fetch_discover_items;
 use crate::fan_api::{
     FanItem, fetch_authenticated_tralbum, fetch_collection_items, fetch_following_bands,
-    fetch_wishlist_items,
+    fetch_tralbums_batch, fetch_wishlist_items,
 };
 use crate::mapper::{
     VIRTUAL_COLLECTION_ID, VIRTUAL_FOLLOWING_ID, VIRTUAL_WISHLIST_ID, bc_album_to_album,
@@ -40,7 +40,9 @@ use crate::matching::{
 };
 use crate::pagination::{DEFAULT_PAGE_SIZE, paginate_slice};
 use crate::recommendations::{
-    MAX_RECOMMENDATIONS, RecommendationCollector, collect_artist_seeds, collect_genre_seeds,
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds, collect_artist_seeds,
+    collect_genre_seeds, discover_tralbum_type, extract_artist_names_from_songs,
+    extract_genre_tags_from_songs, history_fingerprint, resolve_recommendation_limit,
 };
 use crate::url_parser::{BandcampQuery, classify_query};
 
@@ -150,6 +152,92 @@ impl BandcampExtension {
             }
         }
         songs
+    }
+    /// Collects Bandcamp Discover and artist-search recommendations using batched tralbum fetches.
+    fn populate_discover_recommendations(
+        &self,
+        cookie: Option<&str>,
+        tags: &[String],
+        date_added: i64,
+        collector: &mut RecommendationCollector,
+    ) {
+        if tags.is_empty() || collector.is_full() {
+            return;
+        }
+        let Ok(items) = fetch_discover_items(tags, 12) else {
+            return;
+        };
+        let targets: Vec<(u64, char, u64)> = items
+            .into_iter()
+            .filter_map(|item| {
+                let band_id = item.band_id?;
+                let item_id = item.item_id?;
+                let tralbum_type = discover_tralbum_type(item.item_type.as_deref());
+                Some((band_id, tralbum_type, item_id))
+            })
+            .collect();
+        for album in fetch_tralbums_batch(cookie, &targets).into_iter().flatten() {
+            if collector.is_full() {
+                break;
+            }
+            if let Some(track) = album.tracks.iter().find(|t| t.is_streamable) {
+                collector.push_unique(bc_track_to_song(track, Some(&album), date_added));
+            }
+        }
+    }
+
+    /// Supplements recommendations by searching seed artist names and batch-fetching their tralbums.
+    fn populate_artist_recommendations(
+        &self,
+        cookie: Option<&str>,
+        artists: &[String],
+        date_added: i64,
+        collector: &mut RecommendationCollector,
+    ) {
+        if artists.is_empty() || collector.is_full() {
+            return;
+        }
+        let mut candidates: Vec<((u64, char, u64), u64)> = Vec::new();
+        for artist_name in artists {
+            if candidates.len() >= 12 {
+                break;
+            }
+            if let Ok(results) = block_on(bandcamp::search(artist_name)) {
+                let mut added_for_artist = 0usize;
+                for res in results {
+                    if added_for_artist >= 4 || candidates.len() >= 12 {
+                        break;
+                    }
+                    if let SearchResultItem::Track(t) = res {
+                        let tralbum_type = if t.album_id.is_some() { 'a' } else { 't' };
+                        let tralbum_id = t.album_id.unwrap_or(t.track_id);
+                        let target = (t.band_id, tralbum_type, tralbum_id);
+                        if !candidates.iter().any(|(_, tid)| *tid == t.track_id) {
+                            candidates.push((target, t.track_id));
+                            added_for_artist += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let targets: Vec<(u64, char, u64)> = candidates.iter().map(|(target, _)| *target).collect();
+        for (album_opt, (_, track_id)) in fetch_tralbums_batch(cookie, &targets)
+            .into_iter()
+            .zip(candidates.into_iter())
+        {
+            if collector.is_full() {
+                break;
+            }
+            if let Some(album) = album_opt
+                && let Some(track) = album
+                    .tracks
+                    .iter()
+                    .find(|tr| tr.id == track_id && tr.is_streamable)
+                    .or_else(|| album.tracks.iter().find(|tr| tr.is_streamable))
+            {
+                collector.push_unique(bc_track_to_song(track, Some(&album), date_added));
+            }
+        }
     }
 }
 
@@ -469,75 +557,123 @@ impl Provider for BandcampExtension {
         Ok(resp)
     }
 
+    /// Generates Bandcamp recommendations seeded from related songs or affinity analytics.
     fn requested_recommendations(
         &self,
         req: RequestedRecommendationsRequest,
     ) -> MoosyncResult<RequestedRecommendationsResponse> {
-        let cache_key = cache_keys::recommendations();
+        let cookie = self.state.lock().unwrap().cookie.clone();
+        let logged_in = cookie.is_some();
+        let has_related = !req.related_songs.is_empty();
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
+        let (cache_key, ttl_secs) = if has_related {
+            (
+                cache_keys::recommendations_history(
+                    logged_in,
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECOMMENDATIONS_HISTORY_TTL_SECS,
+            )
+        } else {
+            (
+                cache_keys::recommendations_explore(logged_in),
+                RECOMMENDATIONS_EXPLORE_TTL_SECS,
+            )
+        };
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
         {
-            return Ok(cached);
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
+            }
         }
 
-        let mut tags = collect_genre_seeds(3);
-        if tags.is_empty() {
+        let date_added = unix_timestamp().unwrap_or(0) as i64;
+        let analytics_seeds = if has_related {
+            Vec::new()
+        } else {
+            build_analytics_seeds()
+        };
+        let seed_source: &[Song] = if has_related {
+            &req.related_songs
+        } else {
+            &analytics_seeds
+        };
+        let mut collector = RecommendationCollector::from_request(seed_source, &opts);
+
+        let (mut tags, artists) = if has_related {
+            (
+                extract_genre_tags_from_songs(&req.related_songs, 3),
+                extract_artist_names_from_songs(&req.related_songs, 3),
+            )
+        } else {
+            let mut explore_tags = collect_genre_seeds(3);
+            for tag in extract_genre_tags_from_songs(&analytics_seeds, 3) {
+                if explore_tags.len() >= 3 {
+                    break;
+                }
+                if !explore_tags.contains(&tag) {
+                    explore_tags.push(tag);
+                }
+            }
+            let mut explore_artists = extract_artist_names_from_songs(&analytics_seeds, 3);
+            for artist in collect_artist_seeds(3) {
+                if explore_artists.len() >= 3 {
+                    break;
+                }
+                if !explore_artists
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&artist))
+                {
+                    explore_artists.push(artist);
+                }
+            }
+            (explore_tags, explore_artists)
+        };
+
+        if tags.is_empty() && !has_related {
             tags = DEFAULT_DISCOVER_TAGS
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
         }
-        let date_added = unix_timestamp().unwrap_or(0) as i64;
-        let mut collector =
-            RecommendationCollector::from_seeds(&req.related_songs, MAX_RECOMMENDATIONS);
 
-        if let Ok(items) = fetch_discover_items(&tags, 12) {
-            for item in items {
-                if collector.is_full() {
-                    break;
-                }
-                let (Some(band_id), Some(item_id)) = (item.band_id, item.item_id) else {
-                    continue;
-                };
-                let tralbum_type = if item.item_type.as_deref() == Some("t") {
-                    't'
-                } else {
-                    'a'
-                };
-                if let Ok(album) = self.fetch_tralbum(band_id, tralbum_type, item_id)
-                    && let Some(track) = album.tracks.iter().find(|t| t.is_streamable)
-                {
-                    collector.push_unique(bc_track_to_song(track, Some(&album), date_added));
-                }
+        if has_related {
+            self.populate_discover_recommendations(cookie.as_deref(), &tags, date_added, &mut collector);
+            self.populate_artist_recommendations(cookie.as_deref(), &artists, date_added, &mut collector);
+            if !collector.is_full() && tags.is_empty() {
+                let fallback_tags: Vec<String> = DEFAULT_DISCOVER_TAGS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                self.populate_discover_recommendations(
+                    cookie.as_deref(),
+                    &fallback_tags,
+                    date_added,
+                    &mut collector,
+                );
             }
-        }
-
-        if !collector.is_full() {
-            for artist_name in collect_artist_seeds(3) {
-                if collector.is_full() {
-                    break;
-                }
-                if let Ok(results) = block_on(bandcamp::search(&artist_name)) {
-                    for res in results {
-                        if collector.is_full() {
-                            break;
-                        }
-                        if let SearchResultItem::Track(t) = res {
-                            let tralbum_type = if t.album_id.is_some() { 'a' } else { 't' };
-                            let tralbum_id = t.album_id.unwrap_or(t.track_id);
-                            if let Ok(album) =
-                                self.fetch_tralbum(t.band_id, tralbum_type, tralbum_id)
-                                && let Some(track) = album.tracks.iter().find(|tr| tr.id == t.track_id)
-                            {
-                                collector.push_unique(bc_track_to_song(
-                                    track,
-                                    Some(&album),
-                                    date_added,
-                                ));
-                            }
-                        }
-                    }
-                }
+        } else {
+            self.populate_discover_recommendations(
+                cookie.as_deref(),
+                &tags,
+                date_added,
+                &mut collector,
+            );
+            if !collector.is_full() {
+                self.populate_artist_recommendations(
+                    cookie.as_deref(),
+                    &artists,
+                    date_added,
+                    &mut collector,
+                );
             }
         }
 
@@ -545,7 +681,7 @@ impl Provider for BandcampExtension {
             songs: collector.into_songs(),
         };
         if !resp.songs.is_empty() {
-            let _ = set_cache_with_ttl(&cache_key, &resp, Some(RECOMMENDATIONS_CACHE_TTL_SECS));
+            let _ = set_cache_with_ttl(&cache_key, &resp, Some(ttl_secs));
         }
         Ok(resp)
     }

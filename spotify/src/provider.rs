@@ -5,19 +5,21 @@ use moosync_edk::{
     cache::{get_cache, set_cache, set_cache_with_ttl},
     types::{
         CustomRequest, CustomRequestResponse, PlaybackDetailsRequestedRequest,
-        PlaybackDetailsRequestedResponse, Playlist, RequestedAlbumSongsRequest,
-        RequestedAlbumSongsResponse, RequestedArtistSongsRequest, RequestedArtistSongsResponse,
-        RequestedPlaylistSongsRequest, RequestedPlaylistSongsResponse, RequestedPlaylistsRequest,
-        RequestedPlaylistsResponse, RequestedRecommendationsRequest,
-        RequestedRecommendationsResponse, RequestedSearchResultRequest,
-        RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
-        SearchResult, Song,
+        PlaybackDetailsRequestedResponse, Playlist, RecommendationContext,
+        RequestedAlbumSongsRequest, RequestedAlbumSongsResponse, RequestedArtistSongsRequest,
+        RequestedArtistSongsResponse, RequestedPlaylistSongsRequest,
+        RequestedPlaylistSongsResponse, RequestedPlaylistsRequest, RequestedPlaylistsResponse,
+        RequestedRecommendationsRequest, RequestedRecommendationsResponse,
+        RequestedSearchResultRequest, RequestedSearchResultResponse, RequestedSongFromIdRequest,
+        RequestedSongFromIdResponse, SearchResult, Song,
     },
     warn,
 };
 
 use crate::SpotifyExtension;
-use crate::cache_keys;
+use crate::cache_keys::{
+    self, RECOMMENDATIONS_EXPLORE_TTL_SECS, RECOMMENDATIONS_HISTORY_TTL_SECS,
+};
 use crate::errors::{OfficialApiError, SpotApiError};
 use crate::matching::{
     TrackMatchCandidate, build_fallback_search_query, extract_own_track_id,
@@ -25,7 +27,10 @@ use crate::matching::{
 };
 use crate::official_api::ApiClient;
 use crate::pagination::{Pagination, parse_next_page_token};
-use crate::recommendations::{build_analytics_seeds, history_fingerprint};
+use crate::recommendations::{
+    RecommendationCollector, RecommendationOptions, build_analytics_seeds, history_fingerprint,
+    interleave_lists, resolve_recommendation_limit,
+};
 use crate::url_parser::{self, ParsedSpotifyUrl, QueryKind};
 
 const HOUR_SECS: u64 = 3600;
@@ -146,6 +151,53 @@ impl SpotifyExtension {
             ParsedSpotifyUrl::ShortLink(_) => {}
         }
         Ok(res)
+    }
+    /// Combines Official API and SpotApi recommendations for logged-in users with graceful fallback.
+    fn generate_recommendations(
+        &self,
+        logged_in: bool,
+        is_autoplay: bool,
+        seeds: &[Song],
+        opts: &RecommendationOptions<'_>,
+    ) -> MoosyncResult<Vec<Song>> {
+        if !logged_in {
+            return Ok(block_on(self.spotapi.get_recommendations_for_songs(seeds, opts))?);
+        }
+
+        let official_res = {
+            let guard = self.api_client.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|client| block_on(client.get_recommendations_for_songs(seeds, opts)))
+        };
+        let spotapi_res = if seeds.is_empty() {
+            Ok(Vec::new())
+        } else {
+            block_on(self.spotapi.get_recommendations_for_songs(seeds, opts))
+        };
+
+        match (official_res, spotapi_res) {
+            (Some(Ok(official)), Ok(spotapi)) => {
+                let blended = if is_autoplay {
+                    interleave_lists(spotapi, official)
+                } else {
+                    interleave_lists(official, spotapi)
+                };
+                Ok(RecommendationCollector::filter_cached(blended, seeds, opts))
+            }
+            (Some(Ok(official)), Err(err)) => {
+                warn!("SpotApi discovery blend failed, using Official API tracks: {err}");
+                Ok(official)
+            }
+            (_, Ok(spotapi)) if !spotapi.is_empty() => Ok(spotapi),
+            (Some(Err(official_err)), Err(spotapi_err)) => {
+                warn!("Spotify Official API recommendations failed: {official_err}");
+                Err(spotapi_err.into())
+            }
+            (None, Err(spotapi_err)) => Err(spotapi_err.into()),
+            (Some(Err(official_err)), Ok(_)) => Err(official_err.into()),
+            (None, Ok(spotapi)) => Ok(spotapi),
+        }
     }
 }
 
@@ -352,23 +404,44 @@ impl Provider for SpotifyExtension {
         Ok(response)
     }
 
+    /// Generates Spotify recommendations, blending Official API and SpotApi when logged in.
     fn requested_recommendations(
         &self,
         req: RequestedRecommendationsRequest,
     ) -> MoosyncResult<RequestedRecommendationsResponse> {
+        let logged_in = self.is_logged_in();
         let has_related_songs = !req.related_songs.is_empty();
-        let cache_key = if has_related_songs {
-            cache_keys::recommendations_for_history(&history_fingerprint(&req.related_songs))
+        let is_autoplay = req.context == Some(RecommendationContext::Autoplay as i32);
+        let limit = resolve_recommendation_limit(req.limit);
+        let opts = RecommendationOptions {
+            exclude_song_ids: &req.exclude_song_ids,
+            exclude_titles_artists: &req.exclude_titles_artists,
+            limit,
+        };
+        let (cache_key, ttl_secs) = if has_related_songs {
+            (
+                cache_keys::recommendations_history(
+                    logged_in,
+                    &history_fingerprint(&req.related_songs),
+                ),
+                RECOMMENDATIONS_HISTORY_TTL_SECS,
+            )
         } else {
-            cache_keys::recommendations()
+            (
+                cache_keys::recommendations_explore(logged_in),
+                RECOMMENDATIONS_EXPLORE_TTL_SECS,
+            )
         };
         if !req.refresh
             && let Ok(Some(cached)) = get_cache::<RequestedRecommendationsResponse>(&cache_key)
         {
-            return Ok(cached);
+            let filtered =
+                RecommendationCollector::filter_cached(cached.songs, &req.related_songs, &opts);
+            if !filtered.is_empty() {
+                return Ok(RequestedRecommendationsResponse { songs: filtered });
+            }
         }
 
-        // Only query Moosync listening history / analytics when no related_songs were passed.
         let analytics_seeds = if has_related_songs {
             Vec::new()
         } else {
@@ -380,15 +453,10 @@ impl Provider for SpotifyExtension {
             &analytics_seeds
         };
 
-        let songs = self.fetch_non_empty_with_fallback(
-            seeds,
-            |list: &Vec<Song>| !list.is_empty(),
-            |client, seeds| block_on(client.get_recommendations_for_songs(seeds)),
-            |seeds| block_on(self.spotapi.get_recommendations_for_songs(seeds)),
-        )?;
+        let songs = self.generate_recommendations(logged_in, is_autoplay, seeds, &opts)?;
         let response = RequestedRecommendationsResponse { songs };
         if !response.songs.is_empty() {
-            let _ = set_cache_with_ttl(&cache_key, &response, Some(HOUR_SECS));
+            let _ = set_cache_with_ttl(&cache_key, &response, Some(ttl_secs));
         }
         Ok(response)
     }
