@@ -204,6 +204,7 @@ export function isYoutubeSong(song: Song): boolean {
   return isYoutubeOrigin && isYoutubeType && isYoutubeUrlOrStrictId;
 }
 
+/** Formats a normalized `title|artist` deduplication key for a song. */
 export function songIdentityKey(song: Song): string {
   const title = (song.song?.title ?? "")
     .trim()
@@ -216,11 +217,13 @@ export function songIdentityKey(song: Song): string {
   return `${title}|${artist}`;
 }
 
+/** Builds a deterministic FNV-1a fingerprint from up to 15 ordered seed songs. */
 export function buildHistoryFingerprint(relatedSongs: Song[]): string {
   const parts = relatedSongs.slice(0, 15).map((s) => {
-    const id = sanitizeId(s.song?.id ?? "");
+    const id = sanitizeId(s.song?.id ?? "").trim();
     if (id) return id;
-    return songIdentityKey(s);
+    const key = songIdentityKey(s);
+    return key === "|" ? "" : key;
   });
   let hash = 2166136261;
   const joined = parts.join(",");

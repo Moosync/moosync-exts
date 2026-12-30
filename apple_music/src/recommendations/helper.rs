@@ -4,8 +4,11 @@ use std::collections::{HashSet, VecDeque};
 
 use serde_json::Value as JsonValue;
 
+/// Default recommendation response limit when unspecified or zero.
 pub const DEFAULT_RECOMMENDATIONS_LIMIT: usize = 30;
+/// Maximum recommendation response limit allowed per request.
 pub const MAX_RECOMMENDATIONS_LIMIT: usize = 50;
+/// Apple Music extension package identifier used for ownership checks.
 pub const EXTENSION_PACKAGE_NAME: &str = "app.moosync.apple.music";
 const PACKAGE_PREFIX: &str = "app.moosync.apple.music:";
 const APPLE_MUSIC_PREFIX: &str = "applemusic:";
@@ -129,6 +132,7 @@ pub fn extract_personal_recommendation_refs(
     (direct_songs, refs)
 }
 
+/// Classifies a single personal recommendation node into direct songs or bounded resource refs.
 fn collect_personal_item(
     item: &JsonValue,
     max_refs: usize,

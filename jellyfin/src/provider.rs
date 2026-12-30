@@ -16,9 +16,10 @@ use moosync_edk::{
         RequestedSongFromIdResponse, ScrobbleRequest, SearchResult, Song,
         requested_cover_art_request::Item as CoverItem,
     },
+    warn,
 };
 
-use crate::jellyfin_client::DEFAULT_PAGE_LIMIT;
+use crate::jellyfin_client::{DEFAULT_PAGE_LIMIT, JellyfinClient};
 use crate::mapper::{
     AudioQuality, is_jellyfin_id, map_duration, map_song, next_offset_token, opt_val,
     parse_offset, strip_item_id,
@@ -62,18 +63,16 @@ fn load_offline_playback(key: &str) -> Option<PlaybackDetailsRequestedResponse> 
 }
 
 impl JellyfinExtension {
-    /// Generates Jellyfin/Emby recommendations, checking native IDs directly before searching.
-    fn generate_recommendations(
+    /// Resolves up to `MAX_SEEDS` Jellyfin item IDs from native IDs, title search, or server seeds.
+    fn resolve_seed_ids(
         &self,
+        client: &JellyfinClient,
         seed_songs: &[Song],
         is_explore: bool,
-        opts: &RecommendationOptions<'_>,
-    ) -> MoosyncResult<Vec<Song>> {
-        let mut collector = RecommendationCollector::from_request(seed_songs, opts);
+    ) -> Vec<String> {
         let mut seed_ids = Vec::new();
         let mut fallback_seeds = Vec::new();
 
-        let client = self.client.lock().unwrap();
         for song in sample_diverse_seeds(seed_songs, MAX_SEEDS * 2) {
             if seed_ids.len() >= MAX_SEEDS {
                 break;
@@ -109,38 +108,62 @@ impl JellyfinExtension {
                 .and_then(|a| a.artist_name.as_deref())
                 .unwrap_or("")
                 .trim();
-            if !title.is_empty()
-                && let Ok(Some(found)) = client.find_song(title, artist)
-                && let Some(id) = found.id.filter(|id| !seed_ids.contains(id))
-            {
-                seed_ids.push(id);
+            if title.is_empty() {
+                continue;
+            }
+            match client.find_song(title, artist) {
+                Ok(Some(found)) => {
+                    if let Some(id) = found.id.filter(|id| !seed_ids.contains(id)) {
+                        seed_ids.push(id);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => warn!("Jellyfin seed search failed for '{title}': {err}"),
             }
         }
 
-        if is_explore
-            && seed_ids.len() < MAX_SEEDS
-            && let Ok(ids) = client.get_seed_ids(MAX_SEEDS as u64)
-        {
-            for id in ids {
-                if seed_ids.len() < MAX_SEEDS && !seed_ids.contains(&id) {
-                    seed_ids.push(id);
+        if is_explore && seed_ids.len() < MAX_SEEDS {
+            match client.get_seed_ids(MAX_SEEDS as u64) {
+                Ok(ids) => {
+                    for id in ids {
+                        if seed_ids.len() < MAX_SEEDS && !seed_ids.contains(&id) {
+                            seed_ids.push(id);
+                        }
+                    }
                 }
+                Err(err) => warn!("Jellyfin server seed lookup failed: {err}"),
             }
         }
+
+        seed_ids
+    }
+
+    /// Generates Jellyfin/Emby recommendations from instant mixes and library discovery fallback.
+    fn generate_recommendations(
+        &self,
+        seed_songs: &[Song],
+        is_explore: bool,
+        opts: &RecommendationOptions<'_>,
+    ) -> MoosyncResult<Vec<Song>> {
+        let mut collector = RecommendationCollector::from_request(seed_songs, opts);
+        let client = self.client.lock().unwrap();
+        let seed_ids = self.resolve_seed_ids(&client, seed_songs, is_explore);
 
         let per_seed_limit = u64::try_from(opts.limit.min(20)).unwrap_or(20);
         for seed in &seed_ids {
             if collector.is_full() {
                 break;
             }
-            if let Ok(mix) = client.get_instant_mix(seed, per_seed_limit) {
-                collector.extend_unique(mix);
+            match client.get_instant_mix(seed, per_seed_limit) {
+                Ok(mix) => collector.extend_unique(mix),
+                Err(err) => warn!("Jellyfin instant mix failed for {seed}: {err}"),
             }
         }
-        if !collector.is_full()
-            && let Ok(discovery) = client.get_discovery_songs(opts.limit as u64)
-        {
-            collector.extend_unique(discovery);
+        if !collector.is_full() {
+            match client.get_discovery_songs(opts.limit as u64) {
+                Ok(discovery) => collector.extend_unique(discovery),
+                Err(err) => warn!("Jellyfin discovery fallback failed: {err}"),
+            }
         }
         Ok(collector.into_songs())
     }

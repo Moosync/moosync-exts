@@ -4,8 +4,8 @@ use recommendations_helper::{
     accept_unique_recommendation, artist_name_matches, collect_skip_track_ids,
     extract_direct_seed_uri, extract_known_spotify_id, extract_spotify_base62_id,
     extract_spotify_raw_id, format_song_identity_key, has_strong_positive_signal,
-    history_fingerprint_from_pieces, interleave_lists, is_eligible_analytics_seed,
-    normalize_identity_key, resolve_recommendation_limit,
+    history_fingerprint_from_pieces, history_fingerprint_piece, interleave_lists,
+    is_eligible_analytics_seed, normalize_identity_key, resolve_recommendation_limit,
 };
 
 #[test]
@@ -83,6 +83,24 @@ fn test_format_song_identity_key() {
         "never gonna give you up|rick astley"
     );
     assert_eq!(format_song_identity_key(None, None), "|");
+}
+
+#[test]
+fn test_history_fingerprint_piece_falls_back_from_empty_id() {
+    assert_eq!(
+        history_fingerprint_piece(Some("  "), Some("  Never Gonna Give You Up ")),
+        "Never Gonna Give You Up"
+    );
+    assert_eq!(
+        history_fingerprint_piece(Some(""), Some("Track Title")),
+        "Track Title"
+    );
+    assert_eq!(
+        history_fingerprint_piece(Some(" spotify:track:abc "), Some("Track Title")),
+        "spotify:track:abc"
+    );
+    assert_eq!(history_fingerprint_piece(Some("   "), Some("  ")), "");
+    assert_eq!(history_fingerprint_piece(None, None), "");
 }
 
 #[test]

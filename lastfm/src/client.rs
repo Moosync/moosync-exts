@@ -77,6 +77,7 @@ fn extract_token(callback: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
+/// Normalizes a Last.fm JSON field that may be either an array or a single object.
 fn extract_value_items(value: Option<&Value>) -> Vec<&Value> {
     match value {
         Some(Value::Array(items)) => items.iter().collect(),
@@ -85,6 +86,7 @@ fn extract_value_items(value: Option<&Value>) -> Vec<&Value> {
     }
 }
 
+/// Parses a Last.fm track duration field encoded as either a number or numeric string.
 fn parse_duration_secs(value: Option<&Value>) -> Option<u64> {
     match value {
         Some(Value::Number(n)) => n.as_u64(),
@@ -93,6 +95,7 @@ fn parse_duration_secs(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+/// Parses a Last.fm JSON track object into a Moosync `Song` if title and artist exist.
 fn parse_track_value(item: &Value) -> Option<Song> {
     let title = item.get("name")?.as_str()?.trim();
     if title.is_empty() {
@@ -327,6 +330,7 @@ impl Client {
         Ok(items.into_iter().filter_map(parse_track_value).collect())
     }
 
+    /// Computes the uppercase MD5 `api_sig` required by signed Last.fm API methods.
     fn get_sig(&self, params: &BTreeMap<String, String>) -> String {
         let mut sig_raw = String::new();
         for (key, value) in params {

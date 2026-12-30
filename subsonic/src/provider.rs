@@ -249,6 +249,63 @@ fn resolve_artist_cover(session: &SubsonicSession, artist: &Artist) -> Vec<Strin
         .unwrap_or_default()
 }
 
+/// Populates `collector` with similar Subsonic tracks for up to `MAX_RECOMMENDATION_SEEDS` seeds.
+fn populate_similar_seed_songs(
+    session: &SubsonicSession,
+    seed_source: &[Song],
+    per_seed_count: usize,
+    collector: &mut RecommendationCollector,
+) {
+    for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
+        if collector.is_full() {
+            break;
+        }
+        let seed_id = if is_subsonic_song(seed) {
+            song_raw_id(seed)
+        } else {
+            find_exact_song(session, seed).map(|child| child.id)
+        };
+        if let Some(id) = seed_id {
+            match session.fetch_similar_songs(&id, i32::try_from(per_seed_count).unwrap_or(15)) {
+                Ok(similar) => collector.extend_unique(similar),
+                Err(err) => warn!("Subsonic getSimilarSongs failed for {id}: {err}"),
+            }
+        }
+    }
+}
+
+/// Backfills `collector` with top-genre random songs, general random songs, and starred tracks.
+fn populate_fallback_songs(
+    session: &mut SubsonicSession,
+    per_seed_count: usize,
+    limit: usize,
+    collector: &mut RecommendationCollector,
+) {
+    if !collector.is_full() {
+        for genre in load_top_genre_names(3) {
+            if collector.is_full() {
+                break;
+            }
+            match session.fetch_random_songs(per_seed_count, Some(&genre)) {
+                Ok(songs) => collector.extend_unique(songs),
+                Err(err) => warn!("Subsonic genre random songs failed for '{genre}': {err}"),
+            }
+        }
+    }
+    if !collector.is_full() {
+        match session.fetch_random_songs(limit, None) {
+            Ok(random_songs) => collector.extend_unique(random_songs),
+            Err(err) => warn!("Subsonic random songs fallback failed: {err}"),
+        }
+    }
+    if !collector.is_full() {
+        match session.fetch_starred_songs() {
+            Ok(starred) => collector.extend_unique(starred),
+            Err(err) => warn!("Subsonic starred songs fallback failed: {err}"),
+        }
+    }
+}
+
 impl Provider for SubsonicExtension {
     /// Searches Subsonic songs, albums, artists, and filters matching user playlists.
     fn requested_search_result(
@@ -858,45 +915,8 @@ impl Provider for SubsonicExtension {
         let mut collector = RecommendationCollector::from_request(seed_source, &opts);
 
         let per_seed_count = limit.min(15);
-        for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
-            if collector.is_full() {
-                break;
-            }
-            let seed_id = if is_subsonic_song(seed) {
-                song_raw_id(seed)
-            } else {
-                find_exact_song(&session, seed).map(|child| child.id)
-            };
-            if let Some(id) = seed_id
-                && let Ok(similar) =
-                    session.fetch_similar_songs(&id, i32::try_from(per_seed_count).unwrap_or(15))
-            {
-                collector.extend_unique(similar);
-            }
-        }
-
-        if !collector.is_full() {
-            for genre in load_top_genre_names(3) {
-                if collector.is_full() {
-                    break;
-                }
-                if let Ok(songs) = session.fetch_random_songs(per_seed_count, Some(&genre)) {
-                    collector.extend_unique(songs);
-                }
-            }
-        }
-
-        if !collector.is_full()
-            && let Ok(random_songs) = session.fetch_random_songs(limit, None)
-        {
-            collector.extend_unique(random_songs);
-        }
-
-        if !collector.is_full()
-            && let Ok(starred) = session.fetch_starred_songs()
-        {
-            collector.extend_unique(starred);
-        }
+        populate_similar_seed_songs(&session, seed_source, per_seed_count, &mut collector);
+        populate_fallback_songs(&mut session, per_seed_count, limit, &mut collector);
 
         let resp = RequestedRecommendationsResponse {
             songs: collector.into_songs(),

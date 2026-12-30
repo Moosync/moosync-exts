@@ -17,6 +17,7 @@ use moosync_edk::{
         RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
         Song,
     },
+    warn,
 };
 use tidalrs::SearchQuery;
 
@@ -126,6 +127,31 @@ impl TidalExtension {
         }
 
         native_ids
+    }
+
+    /// Supplements sparse Explore seeds by searching top affinity artist names on TIDAL.
+    fn append_top_artist_seed_ids(&self, seed_track_ids: &mut Vec<u64>, max_seeds: usize) {
+        for artist_name in collect_top_artist_names(3) {
+            if seed_track_ids.len() >= max_seeds {
+                break;
+            }
+            let search_res = {
+                let client = self.client.lock().unwrap();
+                block_on(client.search(SearchQuery::new(&artist_name)))
+            };
+            match search_res {
+                Ok(res) => {
+                    if let Some(first_track) = res.tracks.items.first()
+                        && !seed_track_ids.contains(&first_track.id)
+                    {
+                        seed_track_ids.push(first_track.id);
+                    }
+                }
+                Err(err) => {
+                    warn!("TIDAL top-artist seed search failed for '{artist_name}': {err}");
+                }
+            }
+        }
     }
 }
 
@@ -544,21 +570,7 @@ impl Provider for TidalExtension {
 
         let mut seed_track_ids = self.resolve_seed_track_ids(seed_source, 5);
         if seed_track_ids.len() < 3 && !has_related {
-            for artist_name in collect_top_artist_names(3) {
-                if seed_track_ids.len() >= 5 {
-                    break;
-                }
-                let search_res = {
-                    let client = self.client.lock().unwrap();
-                    block_on(client.search(SearchQuery::new(&artist_name))).ok()
-                };
-                if let Some(res) = search_res
-                    && let Some(first_track) = res.tracks.items.first()
-                    && !seed_track_ids.contains(&first_track.id)
-                {
-                    seed_track_ids.push(first_track.id);
-                }
-            }
+            self.append_top_artist_seed_ids(&mut seed_track_ids, 5);
         }
 
         let per_seed_limit = u32::try_from(limit.min(15)).unwrap_or(15);
@@ -569,11 +581,15 @@ impl Provider for TidalExtension {
             let recs = {
                 let client = self.client.lock().unwrap();
                 block_on(client.track_recommendations(track_id, Some(0), Some(per_seed_limit)))
-                    .ok()
             };
-            if let Some(page) = recs {
-                for track in &page.items {
-                    collector.push_unique(tidal_track_to_song(track, date_added));
+            match recs {
+                Ok(page) => {
+                    for track in &page.items {
+                        collector.push_unique(tidal_track_to_song(track, date_added));
+                    }
+                }
+                Err(err) => {
+                    warn!("TIDAL track_recommendations failed for {track_id}: {err}");
                 }
             }
         }

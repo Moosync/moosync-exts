@@ -11,11 +11,12 @@ use moosync_edk::{
         AnalyticsQueryOptions, AnalyticsSortBy, Artist, GetAnalyticsRequest,
         GetListeningHistoryRequest, GetTopArtistsRequest, InnerSong, Song, SongAnalytics,
     },
+    warn,
 };
 
 pub use self::helper::{
-    DEFAULT_RECOMMENDATIONS_LIMIT, accept_unique_recommendation, format_song_identity_key,
-    normalize_identity_key, normalize_jellyfin_song_id, resolve_recommendation_limit,
+    accept_unique_recommendation, format_song_identity_key, normalize_identity_key,
+    normalize_jellyfin_song_id, resolve_recommendation_limit,
 };
 use crate::mapper::PACKAGE_NAME;
 
@@ -170,10 +171,11 @@ pub fn sample_diverse_seeds<'a>(songs: &'a [Song], max_seeds: usize) -> Vec<&'a 
 /// Builds a stable fingerprint summarizing the ordered list of seed songs.
 pub fn history_fingerprint(songs: &[Song]) -> String {
     helper::history_fingerprint_from_pieces(songs.iter().map(|song| {
-        song.song
-            .as_ref()
-            .and_then(|s| s.id.as_deref().or(s.title.as_deref()))
-            .unwrap_or("")
+        let inner = song.song.as_ref();
+        helper::history_fingerprint_piece(
+            inner.and_then(|s| s.id.as_deref()),
+            inner.and_then(|s| s.title.as_deref()),
+        )
     }))
 }
 
@@ -229,7 +231,7 @@ fn append_analytics_items(
 
 /// Queries Moosync analytics with `AFFINITY` sorting, excluding skipped and dismissed tracks.
 fn fetch_affinity_analytics(extension: Option<&str>, limit: u32) -> Vec<SongAnalytics> {
-    get_analytics(GetAnalyticsRequest {
+    match get_analytics(GetAnalyticsRequest {
         options: Some(AnalyticsQueryOptions {
             limit: Some(limit),
             sort_by: Some(AnalyticsSortBy::Affinity as i32),
@@ -238,22 +240,30 @@ fn fetch_affinity_analytics(extension: Option<&str>, limit: u32) -> Vec<SongAnal
             exclude_dismissed: Some(true),
             ..Default::default()
         }),
-    })
-    .map(|resp| resp.songs)
-    .unwrap_or_default()
+    }) {
+        Ok(resp) => resp.songs,
+        Err(err) => {
+            warn!("Jellyfin get_analytics failed during recommendation seeding: {err:?}");
+            Vec::new()
+        }
+    }
 }
 
 /// Appends recent non-skipped listening history, preferring replayed and completed tracks.
 fn append_recent_history(seeds: &mut Vec<Song>, seen_song_ids: &mut HashSet<String>) {
-    let Ok(history) = get_listening_history(GetListeningHistoryRequest {
+    let history = match get_listening_history(GetListeningHistoryRequest {
         options: Some(AnalyticsQueryOptions {
             limit: Some(25),
             exclude_skipped: Some(true),
             exclude_dismissed: Some(true),
             ..Default::default()
         }),
-    }) else {
-        return;
+    }) {
+        Ok(history) => history,
+        Err(err) => {
+            warn!("Jellyfin get_listening_history failed during recommendation seeding: {err:?}");
+            return;
+        }
     };
 
     let (preferred, other): (Vec<_>, Vec<_>) = history
@@ -277,6 +287,43 @@ fn append_recent_history(seeds: &mut Vec<Song>, seen_song_ids: &mut HashSet<Stri
     }
 }
 
+/// Appends synthetic artist seeds from top affinity artists when track seeds are sparse.
+fn append_top_artist_seeds(seeds: &mut Vec<Song>) {
+    let top_artists = match get_top_artists(GetTopArtistsRequest {
+        options: Some(AnalyticsQueryOptions {
+            limit: Some(4),
+            sort_by: Some(AnalyticsSortBy::Affinity as i32),
+            exclude_skipped: Some(true),
+            exclude_dismissed: Some(true),
+            ..Default::default()
+        }),
+    }) {
+        Ok(resp) => resp.artists,
+        Err(err) => {
+            warn!("Jellyfin get_top_artists failed during recommendation seeding: {err:?}");
+            return;
+        }
+    };
+    for artist in top_artists {
+        let name = artist.artist_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        seeds.push(Song {
+            song: Some(InnerSong {
+                title: Some(name.to_owned()),
+                ..Default::default()
+            }),
+            artists: vec![Artist {
+                artist_id: (!artist.artist_id.is_empty()).then_some(artist.artist_id),
+                artist_name: Some(name.to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+}
+
 /// Builds Explore seed songs from native-first and cross-provider affinity analytics and history.
 pub fn build_analytics_seeds() -> Vec<Song> {
     let mut seeds = Vec::new();
@@ -297,36 +344,8 @@ pub fn build_analytics_seeds() -> Vec<Song> {
             &mut seen_song_ids,
         );
     }
-
-    if seeds.len() < 4
-        && let Ok(top) = get_top_artists(GetTopArtistsRequest {
-            options: Some(AnalyticsQueryOptions {
-                limit: Some(4),
-                sort_by: Some(AnalyticsSortBy::Affinity as i32),
-                exclude_skipped: Some(true),
-                exclude_dismissed: Some(true),
-                ..Default::default()
-            }),
-        })
-    {
-        for artist in top.artists {
-            let name = artist.artist_name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            seeds.push(Song {
-                song: Some(InnerSong {
-                    title: Some(name.to_owned()),
-                    ..Default::default()
-                }),
-                artists: vec![Artist {
-                    artist_id: (!artist.artist_id.is_empty()).then_some(artist.artist_id),
-                    artist_name: Some(name.to_owned()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
-        }
+    if seeds.len() < 4 {
+        append_top_artist_seeds(&mut seeds);
     }
 
     seeds

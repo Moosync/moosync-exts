@@ -13,8 +13,11 @@ import {
 import { extractVideoId, sanitizeId } from "./model";
 import { songIdentityKey } from "./parsers";
 
+/** Default recommendation response limit when unspecified or zero. */
 export const DEFAULT_RECOMMENDATIONS_LIMIT = 30;
+/** Maximum recommendation response limit allowed per request. */
 export const MAX_RECOMMENDATIONS_LIMIT = 50;
+/** Maximum number of diverse seed songs expanded per request. */
 export const MAX_ANALYTICS_SEEDS = 4;
 
 const PACKAGE_NAME = "app.moosync.youtube.js";
@@ -307,6 +310,83 @@ async function fetchAffinityAnalytics(
   }
 }
 
+/** Appends non-skipped recent listening history, preferring replayed and completed tracks. */
+async function appendRecentHistory(
+  api: ExtensionApi,
+  seeds: Song[],
+  seenSongIds: Set<string>,
+  maxPool: number,
+): Promise<void> {
+  try {
+    const history = await api.getListeningHistory(
+      new GetListeningHistoryRequest({
+        options: new AnalyticsQueryOptions({
+          limit: 15,
+          excludeSkipped: true,
+          excludeDismissed: true,
+        }),
+      }),
+    );
+    const entries = (history?.entries ?? []).filter((e) => !e.skipped);
+    const preferred = entries.filter((e) => e.replayed || e.completed);
+    const other = entries.filter((e) => !e.replayed && !e.completed);
+    let addedHistory = 0;
+    for (const entry of [...preferred, ...other]) {
+      if (seeds.length >= maxPool || addedHistory >= MAX_RECENT_HISTORY_SEEDS) {
+        break;
+      }
+      if (entry.song) {
+        const dedupKey = seedDedupKey(entry.songId, entry.song);
+        if (dedupKey !== "|" && !seenSongIds.has(dedupKey)) {
+          seenSongIds.add(dedupKey);
+          seeds.push(entry.song);
+          addedHistory += 1;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("getListeningHistory failed during recommendation seeding", err);
+  }
+}
+
+/** Appends synthetic artist seeds from top affinity artists when track seeds are sparse. */
+async function appendTopArtistSeeds(
+  api: ExtensionApi,
+  seeds: Song[],
+): Promise<void> {
+  try {
+    const topArtists = await api.getTopArtists(
+      new GetTopArtistsRequest({
+        options: new AnalyticsQueryOptions({
+          limit: 4,
+          sortBy: AnalyticsSortBy.AFFINITY,
+          excludeSkipped: true,
+          excludeDismissed: true,
+        }),
+      }),
+    );
+    for (const artist of topArtists?.artists ?? []) {
+      const name = artist.artistName.trim();
+      if (!name) {
+        continue;
+      }
+      seeds.push(
+        new Song({
+          song: new InnerSong({ title: name }),
+          artists: [
+            new Artist({
+              artistId: artist.artistId || undefined,
+              artistName: name,
+            }),
+          ],
+        }),
+      );
+    }
+  } catch (err) {
+    console.warn("getTopArtists failed during recommendation seeding", err);
+  }
+}
+
 /** Builds up to 4 diverse seed songs from native-first and cross-provider analytics and history. */
 export async function buildAnalyticsSeeds(api: ExtensionApi): Promise<Song[]> {
   const maxPool = 10;
@@ -317,39 +397,7 @@ export async function buildAnalyticsSeeds(api: ExtensionApi): Promise<Song[]> {
   appendAnalyticsItems(nativeItems, seeds, seenSongIds, maxPool);
 
   if (seeds.length < maxPool) {
-    try {
-      const history = await api.getListeningHistory(
-        new GetListeningHistoryRequest({
-          options: new AnalyticsQueryOptions({
-            limit: 15,
-            excludeSkipped: true,
-            excludeDismissed: true,
-          }),
-        }),
-      );
-      const entries = (history?.entries ?? []).filter((e) => !e.skipped);
-      const preferred = entries.filter((e) => e.replayed || e.completed);
-      const other = entries.filter((e) => !e.replayed && !e.completed);
-      let addedHistory = 0;
-      for (const entry of [...preferred, ...other]) {
-        if (
-          seeds.length >= maxPool ||
-          addedHistory >= MAX_RECENT_HISTORY_SEEDS
-        ) {
-          break;
-        }
-        if (entry.song) {
-          const dedupKey = seedDedupKey(entry.songId, entry.song);
-          if (dedupKey !== "|" && !seenSongIds.has(dedupKey)) {
-            seenSongIds.add(dedupKey);
-            seeds.push(entry.song);
-            addedHistory += 1;
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("getListeningHistory failed during recommendation seeding", err);
-    }
+    await appendRecentHistory(api, seeds, seenSongIds, maxPool);
   }
 
   if (seeds.length < maxPool) {
@@ -358,37 +406,7 @@ export async function buildAnalyticsSeeds(api: ExtensionApi): Promise<Song[]> {
   }
 
   if (seeds.length < 3) {
-    try {
-      const topArtists = await api.getTopArtists(
-        new GetTopArtistsRequest({
-          options: new AnalyticsQueryOptions({
-            limit: 4,
-            sortBy: AnalyticsSortBy.AFFINITY,
-            excludeSkipped: true,
-            excludeDismissed: true,
-          }),
-        }),
-      );
-      for (const artist of topArtists?.artists ?? []) {
-        const name = artist.artistName.trim();
-        if (!name) {
-          continue;
-        }
-        seeds.push(
-          new Song({
-            song: new InnerSong({ title: name }),
-            artists: [
-              new Artist({
-                artistId: artist.artistId || undefined,
-                artistName: name,
-              }),
-            ],
-          }),
-        );
-      }
-    } catch (err) {
-      console.warn("getTopArtists failed during recommendation seeding", err);
-    }
+    await appendTopArtistSeeds(api, seeds);
   }
 
   return sampleDiverseSeeds(seeds, MAX_ANALYTICS_SEEDS);

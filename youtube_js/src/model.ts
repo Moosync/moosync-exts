@@ -33,7 +33,7 @@ export function sanitizeId(id: string): string {
     changed = false;
     for (const prefix of prefixes) {
       if (clean.startsWith(prefix)) {
-        clean = clean.slice(prefix.length);
+        clean = clean.slice(prefix.length).trim();
         changed = true;
         break;
       }

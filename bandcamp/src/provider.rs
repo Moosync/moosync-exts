@@ -18,6 +18,7 @@ use moosync_edk::{
         RequestedSearchResultResponse, RequestedSongFromIdRequest, RequestedSongFromIdResponse,
         Song,
     },
+    warn,
 };
 
 use crate::BandcampExtension;
@@ -153,7 +154,46 @@ impl BandcampExtension {
         }
         songs
     }
-    /// Collects Bandcamp Discover and artist-search recommendations using batched tralbum fetches.
+    /// Resolves genre tag and artist seeds for history-seeded or Explore recommendations.
+    fn resolve_recommendation_seeds(
+        has_related: bool,
+        related_songs: &[Song],
+        analytics_seeds: &[Song],
+    ) -> (Vec<String>, Vec<String>) {
+        if has_related {
+            return (
+                extract_genre_tags_from_songs(related_songs, 3),
+                extract_artist_names_from_songs(related_songs, 3),
+            );
+        }
+        let mut tags = collect_genre_seeds(3);
+        for tag in extract_genre_tags_from_songs(analytics_seeds, 3) {
+            if tags.len() >= 3 {
+                break;
+            }
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        let mut artists = extract_artist_names_from_songs(analytics_seeds, 3);
+        for artist in collect_artist_seeds(3) {
+            if artists.len() >= 3 {
+                break;
+            }
+            if !artists.iter().any(|existing| existing.eq_ignore_ascii_case(&artist)) {
+                artists.push(artist);
+            }
+        }
+        if tags.is_empty() {
+            tags = DEFAULT_DISCOVER_TAGS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        (tags, artists)
+    }
+
+    /// Collects Bandcamp Discover recommendations using batched tralbum fetches.
     fn populate_discover_recommendations(
         &self,
         cookie: Option<&str>,
@@ -164,8 +204,12 @@ impl BandcampExtension {
         if tags.is_empty() || collector.is_full() {
             return;
         }
-        let Ok(items) = fetch_discover_items(tags, 12) else {
-            return;
+        let items = match fetch_discover_items(tags, 12) {
+            Ok(items) => items,
+            Err(err) => {
+                warn!("Bandcamp Discover fetch failed for tags {tags:?}: {err}");
+                return;
+            }
         };
         let targets: Vec<(u64, char, u64)> = items
             .into_iter()
@@ -202,20 +246,25 @@ impl BandcampExtension {
             if candidates.len() >= 12 {
                 break;
             }
-            if let Ok(results) = block_on(bandcamp::search(artist_name)) {
-                let mut added_for_artist = 0usize;
-                for res in results {
-                    if added_for_artist >= 4 || candidates.len() >= 12 {
-                        break;
-                    }
-                    if let SearchResultItem::Track(t) = res {
-                        let tralbum_type = if t.album_id.is_some() { 'a' } else { 't' };
-                        let tralbum_id = t.album_id.unwrap_or(t.track_id);
-                        let target = (t.band_id, tralbum_type, tralbum_id);
-                        if !candidates.iter().any(|(_, tid)| *tid == t.track_id) {
-                            candidates.push((target, t.track_id));
-                            added_for_artist += 1;
-                        }
+            let results = match block_on(bandcamp::search(artist_name)) {
+                Ok(results) => results,
+                Err(err) => {
+                    warn!("Bandcamp recommendation artist search failed for '{artist_name}': {err}");
+                    continue;
+                }
+            };
+            let mut added_for_artist = 0usize;
+            for res in results {
+                if added_for_artist >= 4 || candidates.len() >= 12 {
+                    break;
+                }
+                if let SearchResultItem::Track(t) = res {
+                    let tralbum_type = if t.album_id.is_some() { 'a' } else { 't' };
+                    let tralbum_id = t.album_id.unwrap_or(t.track_id);
+                    let target = (t.band_id, tralbum_type, tralbum_id);
+                    if !candidates.iter().any(|(_, tid)| *tid == t.track_id) {
+                        candidates.push((target, t.track_id));
+                        added_for_artist += 1;
                     }
                 }
             }
@@ -608,42 +657,11 @@ impl Provider for BandcampExtension {
         };
         let mut collector = RecommendationCollector::from_request(seed_source, &opts);
 
-        let (mut tags, artists) = if has_related {
-            (
-                extract_genre_tags_from_songs(&req.related_songs, 3),
-                extract_artist_names_from_songs(&req.related_songs, 3),
-            )
-        } else {
-            let mut explore_tags = collect_genre_seeds(3);
-            for tag in extract_genre_tags_from_songs(&analytics_seeds, 3) {
-                if explore_tags.len() >= 3 {
-                    break;
-                }
-                if !explore_tags.contains(&tag) {
-                    explore_tags.push(tag);
-                }
-            }
-            let mut explore_artists = extract_artist_names_from_songs(&analytics_seeds, 3);
-            for artist in collect_artist_seeds(3) {
-                if explore_artists.len() >= 3 {
-                    break;
-                }
-                if !explore_artists
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&artist))
-                {
-                    explore_artists.push(artist);
-                }
-            }
-            (explore_tags, explore_artists)
-        };
-
-        if tags.is_empty() && !has_related {
-            tags = DEFAULT_DISCOVER_TAGS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
-        }
+        let (tags, artists) = Self::resolve_recommendation_seeds(
+            has_related,
+            &req.related_songs,
+            &analytics_seeds,
+        );
 
         if has_related {
             self.populate_discover_recommendations(cookie.as_deref(), &tags, date_added, &mut collector);

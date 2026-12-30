@@ -264,6 +264,38 @@ impl AppleMusic {
         }
     }
 
+    /// Expands seed catalog artist IDs into up to `MAX_SIMILAR_ARTISTS_TOTAL` similar artists.
+    fn expand_similar_artist_ids(&self, seed_artist_ids: &[String]) -> Vec<String> {
+        let mut target_artist_ids = Vec::new();
+        let mut seen_targets = HashSet::new();
+        for seed_artist_id in seed_artist_ids {
+            let similar = match self
+                .client
+                .get_similar_artist_ids(seed_artist_id, SIMILAR_ARTISTS_PER_SEED)
+            {
+                Ok(ids) => ids,
+                Err(err) => {
+                    warn!("Apple Music similar-artists failed for {seed_artist_id}: {err:?}");
+                    Vec::new()
+                }
+            };
+            let candidates = if similar.is_empty() {
+                vec![seed_artist_id.clone()]
+            } else {
+                similar
+            };
+            for candidate_id in candidates {
+                if target_artist_ids.len() >= MAX_SIMILAR_ARTISTS_TOTAL {
+                    break;
+                }
+                if seen_targets.insert(candidate_id.clone()) {
+                    target_artist_ids.push(candidate_id);
+                }
+            }
+        }
+        target_artist_ids
+    }
+
     /// Generates history-seeded catalog recommendations via similar artists and top songs.
     fn collect_history_seeded_songs(&self, seed_source: &[Song]) -> Vec<Song> {
         let mut seed_artist_ids = Vec::new();
@@ -276,37 +308,7 @@ impl AppleMusic {
             }
         }
 
-        let mut target_artist_ids = Vec::new();
-        let mut seen_targets = HashSet::new();
-        for seed_artist_id in &seed_artist_ids {
-            let similar = match self
-                .client
-                .get_similar_artist_ids(seed_artist_id, SIMILAR_ARTISTS_PER_SEED)
-            {
-                Ok(ids) => ids,
-                Err(err) => {
-                    warn!("Apple Music similar-artists failed for {seed_artist_id}: {err:?}");
-                    Vec::new()
-                }
-            };
-            if similar.is_empty() {
-                if target_artist_ids.len() < MAX_SIMILAR_ARTISTS_TOTAL
-                    && seen_targets.insert(seed_artist_id.clone())
-                {
-                    target_artist_ids.push(seed_artist_id.clone());
-                }
-            } else {
-                for sim_id in similar {
-                    if target_artist_ids.len() >= MAX_SIMILAR_ARTISTS_TOTAL {
-                        break;
-                    }
-                    if seen_targets.insert(sim_id.clone()) {
-                        target_artist_ids.push(sim_id);
-                    }
-                }
-            }
-        }
-
+        let target_artist_ids = self.expand_similar_artist_ids(&seed_artist_ids);
         let mut groups = Vec::with_capacity(target_artist_ids.len());
         for artist_id in target_artist_ids {
             match self

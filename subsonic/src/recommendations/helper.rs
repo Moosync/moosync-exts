@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
+/// Default recommendation response limit when unspecified or zero.
 pub const DEFAULT_RECOMMENDATIONS_LIMIT: usize = 30;
+/// Maximum recommendation response limit allowed per request.
 pub const MAX_RECOMMENDATIONS_LIMIT: usize = 50;
 
 /// Resolves the requested recommendation limit, defaulting to 30 and clamping to `[1, 50]`.
@@ -42,6 +44,14 @@ pub fn normalize_identity_key(raw: &str) -> Option<String> {
     let (title, artist) = raw.split_once('|').unwrap_or((raw, ""));
     let normalized = format_song_identity_key(Some(title), Some(artist));
     (normalized != "|").then_some(normalized)
+}
+
+/// Selects the first non-empty seed identifier (`id` then `title`) for cache fingerprinting.
+pub fn history_fingerprint_piece<'a>(id: Option<&'a str>, title: Option<&'a str>) -> &'a str {
+    id.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| title.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
 }
 
 /// Returns `true` when analytics indicate strong positive engagement (playlist add, replay, or upvote).
@@ -162,6 +172,16 @@ mod tests {
             Some("subsonic sunrise|test artist".to_string())
         );
         assert_eq!(normalize_identity_key("|"), None);
+        assert_eq!(
+            history_fingerprint_piece(Some("   "), Some("  Subsonic Sunrise ")),
+            "Subsonic Sunrise"
+        );
+        assert_eq!(
+            history_fingerprint_piece(Some(" track-42 "), Some("Subsonic Sunrise")),
+            "track-42"
+        );
+        assert_eq!(history_fingerprint_piece(Some(""), Some("  ")), "");
+        assert_eq!(history_fingerprint_piece(None, None), "");
         assert!(is_eligible_analytics_seed(0, 0, 1, 0, 0));
         assert!(!is_eligible_analytics_seed(5, 0, 0, 1, -1));
     }

@@ -7,7 +7,9 @@ export const ARTIST_SONGS_PREFIX = "artist_songs:";
 export const ALBUM_SONGS_PREFIX = "album_songs:";
 export const USER_PLAYLISTS_KEY = "user_playlists";
 export const RECOMMENDATIONS_PREFIX = "recommendations:";
+/** Cache TTL in seconds for Explore recommendations (1 hour). */
 export const RECOMMENDATIONS_EXPLORE_TTL_SECONDS = 3600;
+/** Cache TTL in seconds for history-seeded recommendations (30 minutes). */
 export const RECOMMENDATIONS_HISTORY_TTL_SECONDS = 1800;
 
 export function searchCacheKey(query: string): string {

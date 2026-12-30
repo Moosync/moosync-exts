@@ -189,7 +189,12 @@ impl SpotifyExtension {
                 warn!("SpotApi discovery blend failed, using Official API tracks: {err}");
                 Ok(official)
             }
-            (_, Ok(spotapi)) if !spotapi.is_empty() => Ok(spotapi),
+            (Some(Err(official_err)), Ok(spotapi)) if !spotapi.is_empty() => {
+                warn!(
+                    "Spotify Official API recommendations failed, using SpotApi tracks: {official_err}"
+                );
+                Ok(spotapi)
+            }
             (Some(Err(official_err)), Err(spotapi_err)) => {
                 warn!("Spotify Official API recommendations failed: {official_err}");
                 Err(spotapi_err.into())

@@ -157,6 +157,7 @@ pub struct ScTrackLike {
     pub track: Option<ScTrack>,
 }
 
+/// Single entry returned by SoundCloud's `/charts` endpoint.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ScChartItem {

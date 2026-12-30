@@ -5,7 +5,9 @@ pub const PLAYLIST_CACHE_TTL_SECS: u64 = 1800;
 pub const ALBUM_CACHE_TTL_SECS: u64 = 86400;
 pub const ARTIST_CACHE_TTL_SECS: u64 = 43200;
 pub const SONG_CACHE_TTL_SECS: u64 = 86400;
+/// Cache TTL in seconds for Explore recommendations (1 hour).
 pub const RECS_EXPLORE_CACHE_TTL_SECS: u64 = 3600;
+/// Cache TTL in seconds for history-seeded recommendations (30 minutes).
 pub const RECS_HISTORY_CACHE_TTL_SECS: u64 = 1800;
 
 /// Formats a cache key for a paginated entity collection.

@@ -38,6 +38,7 @@ impl Default for KoelClient {
 }
 
 impl KoelClient {
+    /// Builds a Koel HTTP request with optional bearer auth and JSON body.
     fn build_request(
         &self,
         method: &str,
@@ -68,6 +69,7 @@ impl KoelClient {
         Ok((url, req))
     }
 
+    /// Sends a Koel HTTP request and deserializes its JSON response body.
     fn send_json_request<T: DeserializeOwned>(
         &self,
         method: &str,

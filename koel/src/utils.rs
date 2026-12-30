@@ -3,6 +3,7 @@ use std::time::Duration as StdDuration;
 use moosync_edk::{
     api::{duration_to_proto, parse_lrc},
     types::{Album, Artist, Duration, InnerSong, Lyrics, PlaybackUrl, Playlist},
+    warn,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -69,11 +70,13 @@ pub fn extract_overview_songs(value: &Value) -> Vec<KoelSong> {
             continue;
         };
         for item in items {
-            if item.is_object()
-                && let Ok(song) = serde_json::from_value::<KoelSong>(item.clone())
-                && (song.id.is_some() || song.title.is_some())
-            {
-                songs.push(song);
+            if !item.is_object() {
+                continue;
+            }
+            match serde_json::from_value::<KoelSong>(item.clone()) {
+                Ok(song) if song.id.is_some() || song.title.is_some() => songs.push(song),
+                Ok(_) => {}
+                Err(err) => warn!("Skipping malformed Koel overview song in '{key}': {err}"),
             }
         }
     }

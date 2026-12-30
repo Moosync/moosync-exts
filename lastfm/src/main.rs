@@ -80,6 +80,35 @@ impl LastFMExtension {
         Ok(())
     }
 
+    /// Expands seed artists via `artist.getSimilar` and interleaved `artist.getTopTracks`.
+    fn collect_similar_artist_tracks(client: &Client, seed_artists: Vec<String>) -> Vec<Song> {
+        let mut artist_groups = Vec::new();
+        let mut seen_similar_artists = HashSet::new();
+        for seed_artist in seed_artists.into_iter().take(MAX_ARTIST_SEEDS) {
+            let similar_artists =
+                match client.get_similar_artists(&seed_artist, SIMILAR_ARTISTS_PER_SEED) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        warn!("Last.fm artist.getSimilar failed for {seed_artist}: {err}");
+                        continue;
+                    }
+                };
+            for similar_artist in similar_artists {
+                if !seen_similar_artists.insert(similar_artist.to_lowercase()) {
+                    continue;
+                }
+                match client.get_artist_top_tracks(&similar_artist, TOP_TRACKS_PER_SIMILAR_ARTIST) {
+                    Ok(top) if !top.is_empty() => artist_groups.push(top),
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!("Last.fm artist.getTopTracks failed for {similar_artist}: {err}");
+                    }
+                }
+            }
+        }
+        interleave_groups(artist_groups)
+    }
+
     /// Collects interleaved similar tracks and similar-artist top tracks for diverse seed songs.
     fn collect_seed_recommendations(
         client: &Client,
@@ -114,31 +143,7 @@ impl LastFMExtension {
         let mut tracks = interleave_groups(track_groups);
         let usable_count = RecommendationCollector::count_usable(&tracks, seed_source, opts);
         if usable_count < opts.limit {
-            let mut artist_groups = Vec::new();
-            let mut seen_similar_artists = HashSet::new();
-            for seed_artist in seed_artists.into_iter().take(MAX_ARTIST_SEEDS) {
-                let similar_artists =
-                    match client.get_similar_artists(&seed_artist, SIMILAR_ARTISTS_PER_SEED) {
-                        Ok(list) => list,
-                        Err(err) => {
-                            warn!("Last.fm artist.getSimilar failed for {seed_artist}: {err}");
-                            continue;
-                        }
-                    };
-                for similar_artist in similar_artists {
-                    if !seen_similar_artists.insert(similar_artist.to_lowercase()) {
-                        continue;
-                    }
-                    match client.get_artist_top_tracks(&similar_artist, TOP_TRACKS_PER_SIMILAR_ARTIST) {
-                        Ok(top) if !top.is_empty() => artist_groups.push(top),
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!("Last.fm artist.getTopTracks failed for {similar_artist}: {err}");
-                        }
-                    }
-                }
-            }
-            tracks.extend(interleave_groups(artist_groups));
+            tracks.extend(Self::collect_similar_artist_tracks(client, seed_artists));
         }
 
         tracks

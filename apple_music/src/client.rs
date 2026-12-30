@@ -608,6 +608,33 @@ impl AppleMusicClient {
         }
     }
 
+    /// Fetches up to 10 next catalog tracks for an Apple Music personal recommendation station.
+    fn fetch_station_next_tracks(&self, station_id: &str) -> Vec<Song> {
+        let downloader = self.downloader.lock().unwrap();
+        let url = format!(
+            "{AMP_API_URL}/v1/catalog/{}/stations/{station_id}/next-tracks?limit=10",
+            downloader.store_front()
+        );
+        match Self::fetch_amp_json(
+            &downloader,
+            &url,
+            true,
+            true,
+            &format!("station {station_id}"),
+        ) {
+            Ok(Some(json)) => json
+                .get("data")
+                .and_then(JsonValue::as_array)
+                .map(|items| items.iter().filter_map(catalog_song_from_json).collect())
+                .unwrap_or_default(),
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                warn!("Failed to unpack recommended station {station_id}: {err:?}");
+                Vec::new()
+            }
+        }
+    }
+
     /// Unpacks embedded songs and nested playlist/album/station refs into interleaved catalog tracks.
     fn unpack_personal_recommendations(
         &self,
@@ -646,34 +673,9 @@ impl AppleMusicClient {
                     }
                 }
                 PersonalRecResourceRef::Station(id) => {
-                    let downloader = self.downloader.lock().unwrap();
-                    let url = format!(
-                        "{AMP_API_URL}/v1/catalog/{}/stations/{id}/next-tracks?limit=10",
-                        downloader.store_front()
-                    );
-                    match Self::fetch_amp_json(
-                        &downloader,
-                        &url,
-                        true,
-                        true,
-                        &format!("station {id}"),
-                    ) {
-                        Ok(Some(json)) => {
-                            let songs: Vec<Song> = json
-                                .get("data")
-                                .and_then(JsonValue::as_array)
-                                .map(|items| {
-                                    items.iter().filter_map(catalog_song_from_json).collect()
-                                })
-                                .unwrap_or_default();
-                            if !songs.is_empty() {
-                                groups.push(songs);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            warn!("Failed to unpack recommended station {id}: {err:?}");
-                        }
+                    let songs = self.fetch_station_next_tracks(&id);
+                    if !songs.is_empty() {
+                        groups.push(songs);
                     }
                 }
             }

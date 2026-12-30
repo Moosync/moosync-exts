@@ -9,13 +9,17 @@ pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 pub const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
 pub const FALLBACK_MATCH_PREFIX: &str = "fallback_match:";
 
+/// Cache TTL in seconds for Explore recommendations (1 hour).
 pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+/// Cache TTL in seconds for history-seeded recommendations (30 minutes).
 pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
 
+/// Returns `"auth"` or `"anon"` for auth-scoped cache keys.
 fn auth_scope(authenticated: bool) -> &'static str {
     if authenticated { "auth" } else { "anon" }
 }
 
+/// Normalizes an Apple Music storefront code, defaulting to `"us"` when empty.
 fn normalized_storefront(storefront: &str) -> String {
     let trimmed = storefront.trim().to_ascii_lowercase();
     if trimmed.is_empty() {

@@ -27,6 +27,7 @@ struct DiscoverWebResponse {
     results: Vec<DiscoverResultItem>,
 }
 
+/// Item reference returned by Bandcamp's Discover catalog endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DiscoverResultItem {
     #[serde(alias = "bandId")]

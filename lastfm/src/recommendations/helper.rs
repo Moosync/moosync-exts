@@ -2,8 +2,11 @@
 
 use std::collections::{HashSet, VecDeque};
 
+/// Default recommendation response limit when unspecified or zero.
 pub const DEFAULT_RECOMMENDATIONS_LIMIT: usize = 30;
+/// Maximum recommendation response limit allowed per request.
 pub const MAX_RECOMMENDATIONS_LIMIT: usize = 50;
+/// MD5 hash identifying Last.fm's generic star placeholder artwork.
 pub const LASTFM_PLACEHOLDER_COVER_HASH: &str = "2a96cbd8b46e442fc41c2b86b821562f";
 
 /// Resolves the requested recommendation limit, defaulting to 30 and clamping to `[1, 50]`.
@@ -61,6 +64,7 @@ pub fn synthesize_song_id(mbid: Option<&str>, artist: &str, title: &str) -> Stri
     }
 }
 
+/// Converts free-form metadata text into a lowercase hyphen-separated identifier segment.
 fn slugify_segment(raw: &str) -> String {
     let mut slug = String::with_capacity(raw.len());
     let mut last_dash = false;
@@ -348,9 +352,15 @@ mod tests {
             "Veridis Quo"
         );
         assert_eq!(
-            history_fingerprint_piece(Some("mbid-1"), Some("Veridis Quo")),
+            history_fingerprint_piece(Some("   "), Some("  Veridis Quo ")),
+            "Veridis Quo"
+        );
+        assert_eq!(
+            history_fingerprint_piece(Some(" mbid-1 "), Some("Veridis Quo")),
             "mbid-1"
         );
+        assert_eq!(history_fingerprint_piece(Some("   "), Some("   ")), "");
+        assert_eq!(history_fingerprint_piece(None, None), "");
         let pieces: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
         let fp = history_fingerprint_from_pieces(pieces.iter().map(String::as_str));
         assert_eq!(fp.split(',').count(), 15);

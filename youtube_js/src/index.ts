@@ -310,7 +310,8 @@ class YoutubeJsExtension {
     if (typeof raw === "string") {
       try {
         candidate = JSON.parse(raw);
-      } catch {
+      } catch (err) {
+        console.warn("Failed to parse stored YouTube OAuth tokens", err);
         return undefined;
       }
     }
@@ -658,6 +659,7 @@ class YoutubeJsExtension {
     };
   }
 
+  /** Extracts song cards from the logged-in YouTube Music Home Feed. */
   private async getHomeFeedRecommendations(): Promise<Song[]> {
     if (!this.innertube) return [];
     const home = await this.innertube.music.getHomeFeed();
@@ -670,6 +672,7 @@ class YoutubeJsExtension {
     return songs;
   }
 
+  /** Extracts song cards from the YouTube Music Explore shelves. */
   private async getExploreRecommendations(): Promise<Song[]> {
     if (!this.innertube) return [];
     const explore = await this.innertube.music.getExplore();
@@ -678,6 +681,78 @@ class YoutubeJsExtension {
       songs.push(...extractShelfSongs(sec.contents));
     }
     return songs;
+  }
+
+  /** Resolves a seed song to a YouTube video ID via native ID or song search. */
+  private async resolveSeedVideoId(seed: Song): Promise<string | undefined> {
+    if (!this.innertube) return undefined;
+    if (isYoutubeSong(seed)) {
+      const rawId =
+        seed.song?.id ?? seed.song?.playbackUrl?.url ?? seed.song?.url ?? "";
+      const vid = extractVideoId(rawId);
+      if (vid) return vid;
+    }
+    const title = (seed.song?.title ?? "").trim();
+    const artists = seed.artists
+      .map((a) => (a.artistName ?? "").trim())
+      .filter(Boolean)
+      .join(" ");
+    const query =
+      artists && title && title.toLowerCase() !== artists.toLowerCase()
+        ? `${artists} ${title}`
+        : title || artists;
+    if (!query) return undefined;
+    try {
+      const searchRes = await this.innertube.music.search(query, {
+        type: "song",
+      });
+      const match = searchRes.songs?.contents
+        .map(parseSong)
+        .find((s) => Boolean(s?.song?.id));
+      return match?.song?.id ? extractVideoId(match.song.id) : undefined;
+    } catch (err) {
+      console.warn(`music.search failed while resolving seed '${query}'`, err);
+      return undefined;
+    }
+  }
+
+  /** Fetches up-next and related shelf songs for a single resolved YouTube video ID. */
+  private async fetchSeedRelatedSongs(videoId: string): Promise<Song[]> {
+    if (!this.innertube) return [];
+    const collected: Song[] = [];
+    try {
+      const panel = await this.innertube.music.getUpNext(videoId, true);
+      for (const item of panel.contents) {
+        if (item instanceof YTNodes.PlaylistPanelVideo) {
+          const parsed = parseSong(item);
+          if (parsed) collected.push(parsed);
+        }
+      }
+    } catch (err) {
+      console.warn(`music.getUpNext failed for ${videoId}`, err);
+    }
+
+    if (collected.length < 8) {
+      try {
+        const related = await this.innertube.music.getRelated(videoId);
+        if (
+          related instanceof YTNodes.SectionList &&
+          Array.isArray(related.contents)
+        ) {
+          for (const sec of related.contents) {
+            if (
+              sec instanceof YTNodes.MusicCarouselShelf ||
+              sec instanceof YTNodes.MusicShelf
+            ) {
+              collected.push(...extractShelfSongs(sec.contents));
+            }
+          }
+        }
+      } catch (err) {
+        console.warn(`music.getRelated failed for ${videoId}`, err);
+      }
+    }
+    return collected;
   }
 
   /** Generates deduplicated up-next/related recommendations from seed songs. */
@@ -696,85 +771,17 @@ class YoutubeJsExtension {
       limit,
     );
     const seeds = sampleDiverseSeeds(seedSongs, MAX_ANALYTICS_SEEDS);
-
     const seedVideoIds = await Promise.all(
-      seeds.map(async (seed): Promise<string | undefined> => {
-        if (!this.innertube) return undefined;
-        if (isYoutubeSong(seed)) {
-          const rawId =
-            seed.song?.id ?? seed.song?.playbackUrl?.url ?? seed.song?.url ?? "";
-          const vid = extractVideoId(rawId);
-          if (vid) return vid;
-        }
-        const title = (seed.song?.title ?? "").trim();
-        const artists = seed.artists
-          .map((a) => (a.artistName ?? "").trim())
-          .filter(Boolean)
-          .join(" ");
-        const query =
-          artists && title && title.toLowerCase() !== artists.toLowerCase()
-            ? `${artists} ${title}`
-            : title || artists;
-        if (!query) return undefined;
-        try {
-          const searchRes = await this.innertube.music.search(query, {
-            type: "song",
-          });
-          const match = searchRes.songs?.contents
-            .map(parseSong)
-            .find((s) => Boolean(s?.song?.id));
-          return match?.song?.id ? extractVideoId(match.song.id) : undefined;
-        } catch {
-          return undefined;
-        }
-      }),
+      seeds.map((seed) => this.resolveSeedVideoId(seed)),
     );
-
     const uniqueSeeds = Array.from(
       new Set(seedVideoIds.filter((id): id is string => Boolean(id))),
     );
     if (uniqueSeeds.length === 0) return [];
 
     const perSeedLists = await Promise.all(
-      uniqueSeeds.map(async (videoId): Promise<Song[]> => {
-        if (!this.innertube) return [];
-        const collected: Song[] = [];
-        try {
-          const panel = await this.innertube.music.getUpNext(videoId, true);
-          for (const item of panel.contents) {
-            if (item instanceof YTNodes.PlaylistPanelVideo) {
-              const parsed = parseSong(item);
-              if (parsed) collected.push(parsed);
-            }
-          }
-        } catch (err) {
-          console.warn(`music.getUpNext failed for ${videoId}`, err);
-        }
-
-        if (collected.length < 8) {
-          try {
-            const related = await this.innertube.music.getRelated(videoId);
-            if (
-              related instanceof YTNodes.SectionList &&
-              Array.isArray(related.contents)
-            ) {
-              for (const sec of related.contents) {
-                if (
-                  sec instanceof YTNodes.MusicCarouselShelf ||
-                  sec instanceof YTNodes.MusicShelf
-                ) {
-                  collected.push(...extractShelfSongs(sec.contents));
-                }
-              }
-            }
-          } catch {
-            // Optional secondary source
-          }
-        }
-        return collected;
-      }),
+      uniqueSeeds.map((videoId) => this.fetchSeedRelatedSongs(videoId)),
     );
-
     const maxLen = Math.max(...perSeedLists.map((l) => l.length), 0);
     for (let idx = 0; idx < maxLen && !collector.isFull(); idx += 1) {
       for (const list of perSeedLists) {
@@ -784,6 +791,163 @@ class YoutubeJsExtension {
     }
 
     return collector.intoSongs();
+  }
+
+  /** Blends analytics-seeded recommendations with Home Feed and Explore fallbacks. */
+  private async getExploreBlendedRecommendations(
+    loggedIn: boolean,
+    excludeSongIds: string[],
+    excludeTitlesArtists: string[],
+    limit: number,
+  ): Promise<Song[]> {
+    const analyticsSeeds = await buildAnalyticsSeeds(api);
+    const historySongs =
+      analyticsSeeds.length > 0
+        ? await this.getHistoryRecommendations(
+            analyticsSeeds,
+            excludeSongIds,
+            excludeTitlesArtists,
+            limit,
+          )
+        : [];
+    const collector = new RecommendationCollector(
+      analyticsSeeds,
+      excludeSongIds,
+      excludeTitlesArtists,
+      limit,
+    );
+    if (loggedIn) {
+      let homeSongs: Song[] = [];
+      try {
+        homeSongs = await this.getHomeFeedRecommendations();
+      } catch (homeErr) {
+        console.warn("music.getHomeFeed failed", homeErr);
+      }
+      collector.extendUnique(interleaveSongs(historySongs, homeSongs));
+    } else {
+      collector.extendUnique(historySongs);
+    }
+    if (collector.intoSongs().length < Math.min(limit, 8)) {
+      try {
+        const exploreSongs = await this.getExploreRecommendations();
+        collector.extendUnique(exploreSongs);
+      } catch (exploreErr) {
+        console.warn("music.getExplore failed", exploreErr);
+      }
+    }
+    return collector.intoSongs();
+  }
+
+  /** Handles `requestedRecommendations` with auth-scoped caching, exclusions, and fallbacks. */
+  private async handleRequestedRecommendations(
+    relatedSongs: Song[],
+    refresh: boolean,
+    excludeSongIds: string[],
+    excludeTitlesArtists: string[],
+    limit?: number,
+  ): Promise<RequestedRecommendationsResponse> {
+    await this.ensureReady();
+    if (!this.innertube) {
+      return new RequestedRecommendationsResponse();
+    }
+    const loggedIn = this.innertube.session.logged_in;
+    const authStatus = loggedIn ? "auth" : "anon";
+    const hasHistory = relatedSongs.length > 0;
+    const effectiveLimit = resolveRecommendationLimit(limit);
+    const cacheKey = hasHistory
+      ? recommendationsHistoryCacheKey(
+          authStatus,
+          buildHistoryFingerprint(relatedSongs),
+        )
+      : recommendationsExploreCacheKey(authStatus);
+    const ttlSeconds = hasHistory
+      ? RECOMMENDATIONS_HISTORY_TTL_SECONDS
+      : RECOMMENDATIONS_EXPLORE_TTL_SECONDS;
+    if (!refresh) {
+      const cached = await api.getCache(
+        cacheKey,
+        RequestedRecommendationsResponse,
+      );
+      if (cached) {
+        const filtered = RecommendationCollector.filter(
+          cached.songs,
+          relatedSongs,
+          excludeSongIds,
+          excludeTitlesArtists,
+          effectiveLimit,
+        );
+        if (filtered.length > 0) {
+          return new RequestedRecommendationsResponse({ songs: filtered });
+        }
+      }
+    }
+    try {
+      let songs: Song[] = [];
+      if (hasHistory) {
+        songs = await this.getHistoryRecommendations(
+          relatedSongs,
+          excludeSongIds,
+          excludeTitlesArtists,
+          effectiveLimit,
+        );
+        if (songs.length === 0) {
+          songs = await this.fetchHistoryFallbackSongs(
+            loggedIn,
+            relatedSongs,
+            excludeSongIds,
+            excludeTitlesArtists,
+            effectiveLimit,
+          );
+        }
+      } else {
+        songs = await this.getExploreBlendedRecommendations(
+          loggedIn,
+          excludeSongIds,
+          excludeTitlesArtists,
+          effectiveLimit,
+        );
+      }
+      const resp = new RequestedRecommendationsResponse({ songs });
+      if (songs.length > 0) {
+        await api.setCache(cacheKey, resp, ttlSeconds);
+      }
+      return resp;
+    } catch (error_) {
+      console.error("failed to get recommendations", error_);
+      return new RequestedRecommendationsResponse();
+    }
+  }
+
+  /** Falls back to Home Feed (when logged in) then Explore when history expansion is empty. */
+  private async fetchHistoryFallbackSongs(
+    loggedIn: boolean,
+    relatedSongs: Song[],
+    excludeSongIds: string[],
+    excludeTitlesArtists: string[],
+    limit: number,
+  ): Promise<Song[]> {
+    let fallback: Song[] = [];
+    if (loggedIn) {
+      try {
+        fallback = await this.getHomeFeedRecommendations();
+      } catch (homeErr) {
+        console.warn("music.getHomeFeed fallback failed", homeErr);
+      }
+    }
+    if (fallback.length === 0) {
+      try {
+        fallback = await this.getExploreRecommendations();
+      } catch (exploreErr) {
+        console.warn("music.getExplore fallback failed", exploreErr);
+      }
+    }
+    return RecommendationCollector.filter(
+      fallback,
+      relatedSongs,
+      excludeSongIds,
+      excludeTitlesArtists,
+      limit,
+    );
   }
 
   private async fetchUserPlaylists(): Promise<Playlist[]> {
@@ -1400,111 +1564,14 @@ class YoutubeJsExtension {
         excludeSongIds,
         excludeTitlesArtists,
         limit,
-      }) => {
-        await this.ensureReady();
-        if (!this.innertube) {
-          return new RequestedRecommendationsResponse();
-        }
-        const loggedIn = this.innertube.session.logged_in;
-        const authStatus = loggedIn ? "auth" : "anon";
-        const hasHistory = relatedSongs.length > 0;
-        const effectiveLimit = resolveRecommendationLimit(limit);
-        const cacheKey = hasHistory
-          ? recommendationsHistoryCacheKey(
-              authStatus,
-              buildHistoryFingerprint(relatedSongs),
-            )
-          : recommendationsExploreCacheKey(authStatus);
-        const ttlSeconds = hasHistory
-          ? RECOMMENDATIONS_HISTORY_TTL_SECONDS
-          : RECOMMENDATIONS_EXPLORE_TTL_SECONDS;
-        if (!refresh) {
-          const cached = await api.getCache(
-            cacheKey,
-            RequestedRecommendationsResponse,
-          );
-          if (cached) {
-            const filtered = RecommendationCollector.filter(
-              cached.songs,
-              relatedSongs,
-              excludeSongIds,
-              excludeTitlesArtists,
-              effectiveLimit,
-            );
-            if (filtered.length > 0) {
-              return new RequestedRecommendationsResponse({ songs: filtered });
-            }
-          }
-        }
-        try {
-          let songs: Song[] = [];
-          if (hasHistory) {
-            songs = await this.getHistoryRecommendations(
-              relatedSongs,
-              excludeSongIds,
-              excludeTitlesArtists,
-              effectiveLimit,
-            );
-            if (songs.length === 0) {
-              const fallback = loggedIn
-                ? await this.getHomeFeedRecommendations()
-                : await this.getExploreRecommendations();
-              songs = RecommendationCollector.filter(
-                fallback,
-                relatedSongs,
-                excludeSongIds,
-                excludeTitlesArtists,
-                effectiveLimit,
-              );
-            }
-          } else {
-            const analyticsSeeds = await buildAnalyticsSeeds(api);
-            const historySongs =
-              analyticsSeeds.length > 0
-                ? await this.getHistoryRecommendations(
-                    analyticsSeeds,
-                    excludeSongIds,
-                    excludeTitlesArtists,
-                    effectiveLimit,
-                  )
-                : [];
-            const collector = new RecommendationCollector(
-              analyticsSeeds,
-              excludeSongIds,
-              excludeTitlesArtists,
-              effectiveLimit,
-            );
-            if (loggedIn) {
-              let homeSongs: Song[] = [];
-              try {
-                homeSongs = await this.getHomeFeedRecommendations();
-              } catch (homeErr) {
-                console.warn("music.getHomeFeed failed", homeErr);
-              }
-              collector.extendUnique(interleaveSongs(historySongs, homeSongs));
-            } else {
-              collector.extendUnique(historySongs);
-            }
-            if (collector.intoSongs().length < Math.min(effectiveLimit, 8)) {
-              try {
-                const exploreSongs = await this.getExploreRecommendations();
-                collector.extendUnique(exploreSongs);
-              } catch (exploreErr) {
-                console.warn("music.getExplore failed", exploreErr);
-              }
-            }
-            songs = collector.intoSongs();
-          }
-          const resp = new RequestedRecommendationsResponse({ songs });
-          if (songs.length > 0) {
-            await api.setCache(cacheKey, resp, ttlSeconds);
-          }
-          return resp;
-        } catch (error_) {
-          console.error("failed to get recommendations", error_);
-          return new RequestedRecommendationsResponse();
-        }
-      },
+      }) =>
+        this.handleRequestedRecommendations(
+          relatedSongs,
+          refresh,
+          excludeSongIds,
+          excludeTitlesArtists,
+          limit,
+        ),
     );
 
     api.on("requestedPlaylists", async ({ refresh }) => {

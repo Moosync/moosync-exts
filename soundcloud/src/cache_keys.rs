@@ -9,9 +9,12 @@ const PLAYBACK_PREFIX: &str = "playback:";
 const PLAYBACK_OFFLINE_PREFIX: &str = "playback_offline:";
 const FALLBACK_TRACK_PREFIX: &str = "fallback_track:";
 
+/// Cache TTL in seconds for Explore recommendations (1 hour).
 pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+/// Cache TTL in seconds for history-seeded recommendations (30 minutes).
 pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
 
+/// Returns `"auth"` or `"anon"` for auth-scoped cache keys.
 fn auth_scope(authenticated: bool) -> &'static str {
     if authenticated { "auth" } else { "anon" }
 }

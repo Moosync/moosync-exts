@@ -5,7 +5,9 @@ pub const PLAYLIST_SONGS_PREFIX: &str = "playlist_songs:";
 pub const ALBUM_SONGS_PREFIX: &str = "album_songs:";
 pub const ARTIST_SONGS_PREFIX: &str = "artist_songs:";
 pub const RECOMMENDATIONS_KEY: &str = "recommendations";
+/// Cache TTL in seconds for Explore recommendations (1 hour).
 pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+/// Cache TTL in seconds for history-seeded recommendations (30 minutes).
 pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
 pub const FALLBACK_PLAYBACK_PREFIX: &str = "fallback_playback:";
 

@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
+/// Default recommendation response limit when unspecified or zero.
 pub const DEFAULT_RECOMMENDATIONS_LIMIT: usize = 30;
+/// Maximum recommendation response limit allowed per request.
 pub const MAX_RECOMMENDATIONS_LIMIT: usize = 50;
 
 /// Resolves the requested recommendation limit, defaulting to 30 and clamping to `[1, 50]`.
@@ -115,6 +117,14 @@ pub fn normalize_identity_key(raw: &str) -> Option<String> {
     let (title, artist) = raw.split_once('|').unwrap_or((raw, ""));
     let normalized = format_song_identity_key(Some(title), Some(artist));
     (normalized != "|").then_some(normalized)
+}
+
+/// Selects the first non-empty seed identifier (`id` then `title`) for cache fingerprinting.
+pub fn history_fingerprint_piece<'a>(id: Option<&'a str>, title: Option<&'a str>) -> &'a str {
+    id.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| title.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("")
 }
 
 /// Builds a deterministic fingerprint from up to 15 ordered seed identifiers.

@@ -2582,3 +2582,151 @@ def test_recommendations_history_exclusions_limit_and_30m_ttl(entry: Moounit):
         assert "dQw4w9WgXcQ" not in song.song.id
         assert "yPYZpwSpKmA" not in song.song.id
         assert song.song.title
+
+
+def test_recommendations_history_fingerprint_empty_and_whitespace_ids(
+    moounit: Moounit,
+):
+    _setup_unauth_yt_entry(moounit)
+    cached_a = RequestedRecommendationsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="youtube:recVid1aaaa",
+                    title="Cached Recommendation A",
+                ),
+                artists=[Artist(artist_name="Cached Artist A")],
+            )
+        ]
+    )
+    cached_b = RequestedRecommendationsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="youtube:recVid2bbbb",
+                    title="Cached Recommendation B",
+                ),
+                artists=[Artist(artist_name="Cached Artist B")],
+            )
+        ]
+    )
+    cached_empty = RequestedRecommendationsResponse(
+        songs=[
+            Song(
+                song=InnerSong(
+                    id="youtube:recVid3cccc",
+                    title="Cached Empty Seed Fallback",
+                ),
+                artists=[Artist(artist_name="Cached Artist C")],
+            )
+        ]
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="recommendations:anon:history:ll2t44")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached_a.SerializeToString())
+        ),
+        times=2,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="recommendations:anon:history:ewc5n2")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached_b.SerializeToString())
+        ),
+        times=1,
+    )
+    moounit.expect_command(
+        MainCommand(
+            get_cache=GetCacheRequest(key="recommendations:anon:history:ztntfp")
+        ),
+        MainCommandResponse(
+            get_cache=GetCacheResponse(data=cached_empty.SerializeToString())
+        ),
+        times=1,
+    )
+
+    resp_prefix_only = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="youtube:   ",
+                            title="Never Gonna Give You Up",
+                        ),
+                        artists=[Artist(artist_name="Rick Astley")],
+                    )
+                ]
+            )
+        )
+    ).requested_recommendations
+    assert len(resp_prefix_only.songs) == 1
+    assert (
+        resp_prefix_only.songs[0].song.id
+        == "app.moosync.youtube.js:youtube:recVid1aaaa"
+    )
+
+    resp_whitespace_id = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="   ",
+                            title="  Never   Gonna Give You Up ",
+                        ),
+                        artists=[Artist(artist_name="Rick Astley")],
+                    )
+                ]
+            )
+        )
+    ).requested_recommendations
+    assert len(resp_whitespace_id.songs) == 1
+    assert (
+        resp_whitespace_id.songs[0].song.id
+        == "app.moosync.youtube.js:youtube:recVid1aaaa"
+    )
+
+    resp_different_title = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="   ",
+                            title="Different Track",
+                        ),
+                        artists=[Artist(artist_name="Rick Astley")],
+                    )
+                ]
+            )
+        )
+    ).requested_recommendations
+    assert len(resp_different_title.songs) == 1
+    assert (
+        resp_different_title.songs[0].song.id
+        == "app.moosync.youtube.js:youtube:recVid2bbbb"
+    )
+
+    resp_all_empty = moounit.send_command(
+        ExtensionCommand(
+            requested_recommendations=RequestedRecommendationsRequest(
+                related_songs=[
+                    Song(
+                        song=InnerSong(
+                            id="app.moosync.youtube.js:youtube:   ",
+                            title="   ",
+                        )
+                    )
+                ]
+            )
+        )
+    ).requested_recommendations
+    assert len(resp_all_empty.songs) == 1
+    assert (
+        resp_all_empty.songs[0].song.id == "app.moosync.youtube.js:youtube:recVid3cccc"
+    )

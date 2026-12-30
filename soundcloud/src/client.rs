@@ -529,6 +529,7 @@ impl SoundcloudClient {
             .collect())
     }
 
+    /// Returns `true` when `track` is playable in full (non-blocked and non-SNIP).
     fn is_usable_recommendation_track(track: &ScTrack) -> bool {
         track.id > 0
             && !track.title.trim().is_empty()

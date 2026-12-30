@@ -2,7 +2,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
+/// Default recommendation response limit when unspecified or zero.
 pub const DEFAULT_RECOMMENDATIONS_LIMIT: usize = 30;
+/// Maximum recommendation response limit allowed per request.
 pub const MAX_RECOMMENDATIONS_LIMIT: usize = 50;
 const EXTENSION_PACKAGE_NAME: &str = "app.moosync.soundcloud";
 const PACKAGE_PREFIX: &str = "app.moosync.soundcloud:";
@@ -284,8 +286,14 @@ mod tests {
             "Night Drive"
         );
         assert_eq!(
-            history_fingerprint_piece(Some("app.moosync.soundcloud:70001"), Some("Night Drive")),
+            history_fingerprint_piece(Some("   "), Some("  Night Drive ")),
+            "Night Drive"
+        );
+        assert_eq!(
+            history_fingerprint_piece(Some(" app.moosync.soundcloud:70001 "), Some("Night Drive")),
             "app.moosync.soundcloud:70001"
         );
+        assert_eq!(history_fingerprint_piece(Some("   "), Some("   ")), "");
+        assert_eq!(history_fingerprint_piece(None, None), "");
     }
 }

@@ -215,6 +215,7 @@ pub fn build_tralbum_details_request(
     req
 }
 
+/// Fetches raw JSON for a single Bandcamp tralbum via the mobile API.
 pub fn fetch_tralbum_raw_json(
     identity: Option<&str>,
     band_id: u64,
@@ -255,9 +256,16 @@ pub fn fetch_tralbums_batch(
         .into_iter()
         .map(|resp| {
             if !resp.is_success() {
+                warn!("Bandcamp batch tralbum_details returned HTTP {}", resp.status_code);
                 return None;
             }
-            serde_json::from_slice::<BcAlbum>(&resp.body).ok()
+            match serde_json::from_slice::<BcAlbum>(&resp.body) {
+                Ok(album) => Some(album),
+                Err(err) => {
+                    warn!("Failed to parse Bandcamp batch tralbum_details response: {err}");
+                    None
+                }
+            }
         })
         .collect()
 }

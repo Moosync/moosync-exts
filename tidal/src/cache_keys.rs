@@ -3,7 +3,9 @@
 pub const SEARCH_CACHE_TTL_SECS: u64 = 7200;
 pub const LIST_CACHE_TTL_SECS: u64 = 3600;
 pub const ARTIST_CACHE_TTL_SECS: u64 = 86400;
+/// Cache TTL in seconds for Explore recommendations (1 hour).
 pub const RECOMMENDATIONS_EXPLORE_TTL_SECS: u64 = 3600;
+/// Cache TTL in seconds for history-seeded recommendations (30 minutes).
 pub const RECOMMENDATIONS_HISTORY_TTL_SECS: u64 = 1800;
 pub const LYRICS_CACHE_TTL_SECS: u64 = 86400;
 pub const COVER_ART_CACHE_TTL_SECS: u64 = 86400;

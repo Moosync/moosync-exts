@@ -2,8 +2,11 @@
 
 use std::collections::{HashSet, VecDeque};
 
+/// Default recommendation response limit when unspecified or zero.
 pub const DEFAULT_RECOMMENDATIONS_LIMIT: usize = 30;
+/// Maximum recommendation response limit allowed per request.
 pub const MAX_RECOMMENDATIONS_LIMIT: usize = 50;
+/// Koel extension package identifier used for ownership checks.
 pub const PACKAGE_NAME: &str = "app.moosync.koel";
 const PACKAGE_PREFIX: &str = "app.moosync.koel:";
 const PLAYBACK_URL_PREFIX: &str = "extension://app.moosync.koel/";
@@ -315,8 +318,14 @@ mod tests {
             "Koel Track"
         );
         assert_eq!(
-            history_fingerprint_piece(Some("app.moosync.koel:1"), Some("Koel Track")),
+            history_fingerprint_piece(Some("   "), Some("  Koel Track ")),
+            "Koel Track"
+        );
+        assert_eq!(
+            history_fingerprint_piece(Some(" app.moosync.koel:1 "), Some("Koel Track")),
             "app.moosync.koel:1"
         );
+        assert_eq!(history_fingerprint_piece(Some("   "), Some("   ")), "");
+        assert_eq!(history_fingerprint_piece(None, None), "");
     }
 }

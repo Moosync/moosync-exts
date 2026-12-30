@@ -59,6 +59,87 @@ impl KoelExtension {
         }
     }
 
+    /// Resolves candidate Koel tracks for a single seed via owned artist ID or search expansion.
+    fn collect_songs_for_seed(
+        inner: &mut koel::KoelClient,
+        seed: &Song,
+        searched_queries: &mut HashSet<String>,
+        fetched_artists: &mut HashSet<String>,
+        fetched_albums: &mut HashSet<String>,
+    ) -> Vec<Song> {
+        if let Some(artist) = seed.artists.first()
+            && let Some(artist_id) = extract_owned_koel_entity_id(
+                artist.artist_id.as_deref(),
+                artist.extension.as_deref(),
+            )
+            && fetched_artists.insert(artist_id.clone())
+        {
+            match inner.get_songs_by_artist_id(&artist_id, None) {
+                Ok(resp) => return resp.songs,
+                Err(err) => warn!("Koel artist songs fetch failed for {artist_id}: {err}"),
+            }
+        }
+
+        let artist_name = seed
+            .artists
+            .first()
+            .and_then(|a| a.artist_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown artist"));
+        let title = seed
+            .song
+            .as_ref()
+            .and_then(|s| s.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(query) = artist_name.or(title) else {
+            return Vec::new();
+        };
+        if !searched_queries.insert(query.to_lowercase()) {
+            return Vec::new();
+        }
+
+        let search_res = match inner.search(query.to_string()) {
+            Ok(res) => res,
+            Err(err) => {
+                warn!("Koel recommendation seed search failed for '{query}': {err}");
+                return Vec::new();
+            }
+        };
+        let mut seed_songs = search_res.songs;
+
+        if let Some(artist_id) = search_res
+            .artists
+            .first()
+            .and_then(|a| a.artist_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && fetched_artists.insert(artist_id.to_string())
+        {
+            match inner.get_songs_by_artist_id(artist_id, None) {
+                Ok(resp) => seed_songs.extend(resp.songs),
+                Err(err) => warn!("Koel artist expansion failed for {artist_id}: {err}"),
+            }
+        }
+
+        if let Some(album_id) = search_res
+            .albums
+            .first()
+            .and_then(|a| a.album_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && fetched_albums.insert(album_id.to_string())
+        {
+            match inner.get_songs_by_album_id(album_id, None) {
+                Ok(resp) => seed_songs.extend(resp.songs),
+                Err(err) => warn!("Koel album expansion failed for {album_id}: {err}"),
+            }
+        }
+
+        seed_songs
+    }
+
     /// Resolves seed tracks/artists in Koel via owned IDs or `GET /api/search`, interleaving groups.
     fn collect_seed_recommendations(
         inner: &mut koel::KoelClient,
@@ -71,89 +152,13 @@ impl KoelExtension {
         let mut groups: Vec<Vec<Song>> = Vec::new();
 
         for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
-            let mut seed_songs = Vec::new();
-
-            if let Some(artist) = seed.artists.first()
-                && let Some(artist_id) = extract_owned_koel_entity_id(
-                    artist.artist_id.as_deref(),
-                    artist.extension.as_deref(),
-                )
-                && fetched_artists.insert(artist_id.clone())
-            {
-                match inner.get_songs_by_artist_id(&artist_id, None) {
-                    Ok(resp) => {
-                        if !resp.songs.is_empty() {
-                            groups.push(resp.songs);
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        warn!("Koel artist songs fetch failed for {artist_id}: {err}");
-                    }
-                }
-            }
-
-            let artist_name = seed
-                .artists
-                .first()
-                .and_then(|a| a.artist_name.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown artist"));
-            let title = seed
-                .song
-                .as_ref()
-                .and_then(|s| s.title.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let Some(query) = artist_name.or(title) else {
-                continue;
-            };
-            if !searched_queries.insert(query.to_lowercase()) {
-                continue;
-            }
-
-            let search_res = match inner.search(query.to_string()) {
-                Ok(res) => res,
-                Err(err) => {
-                    warn!("Koel recommendation seed search failed for '{query}': {err}");
-                    continue;
-                }
-            };
-            seed_songs.extend(search_res.songs);
-
-            if let Some(artist_id) = search_res
-                .artists
-                .first()
-                .and_then(|a| a.artist_id.as_deref())
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                && fetched_artists.insert(artist_id.to_string())
-            {
-                match inner.get_songs_by_artist_id(artist_id, None) {
-                    Ok(resp) => seed_songs.extend(resp.songs),
-                    Err(err) => {
-                        warn!("Koel artist expansion failed for {artist_id}: {err}");
-                    }
-                }
-            }
-
-            if let Some(album_id) = search_res
-                .albums
-                .first()
-                .and_then(|a| a.album_id.as_deref())
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                && fetched_albums.insert(album_id.to_string())
-            {
-                match inner.get_songs_by_album_id(album_id, None) {
-                    Ok(resp) => seed_songs.extend(resp.songs),
-                    Err(err) => {
-                        warn!("Koel album expansion failed for {album_id}: {err}");
-                    }
-                }
-            }
-
+            let seed_songs = Self::collect_songs_for_seed(
+                inner,
+                seed,
+                &mut searched_queries,
+                &mut fetched_artists,
+                &mut fetched_albums,
+            );
             if !seed_songs.is_empty() {
                 groups.push(seed_songs);
             }

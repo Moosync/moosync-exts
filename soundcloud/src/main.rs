@@ -430,6 +430,20 @@ impl SoundcloudExtension {
         .next()
     }
 
+    /// Resolves up to `MAX_RECOMMENDATION_SEEDS` unique SoundCloud track IDs from `seed_source`.
+    fn resolve_seed_track_ids(&self, seed_source: &[Song]) -> (Vec<i64>, HashSet<i64>) {
+        let mut seed_ids = Vec::new();
+        let mut used_seed_ids = HashSet::new();
+        for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
+            if let Some(track_id) = self.resolve_seed_track_id(seed)
+                && used_seed_ids.insert(track_id)
+            {
+                seed_ids.push(track_id);
+            }
+        }
+        (seed_ids, used_seed_ids)
+    }
+
     /// Collects related tracks for resolved SoundCloud seed IDs, interleaved across seeds.
     fn fetch_related_for_ids(&self, track_ids: &[i64]) -> Vec<ScTrack> {
         let mut groups = Vec::with_capacity(track_ids.len());
@@ -869,15 +883,7 @@ impl Provider for SoundcloudExtension {
             &analytics_seeds
         };
 
-        let mut seed_ids = Vec::new();
-        let mut used_seed_ids = HashSet::new();
-        for seed in sample_diverse_seeds(seed_source, MAX_RECOMMENDATION_SEEDS) {
-            if let Some(track_id) = self.resolve_seed_track_id(seed)
-                && used_seed_ids.insert(track_id)
-            {
-                seed_ids.push(track_id);
-            }
-        }
+        let (seed_ids, used_seed_ids) = self.resolve_seed_track_ids(seed_source);
 
         let history_tracks = self.fetch_related_for_ids(&seed_ids);
         let liked_tracks = if logged_in {
