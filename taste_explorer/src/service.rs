@@ -18,7 +18,7 @@ use crate::{
         context::EnergyVibe,
         features::TrackMetadata,
         profiles::{ListeningEvent, PlaybackOrigin},
-        ranker::{CandidateSource, CandidateTrack, rank_and_select},
+        ranker::{CandidateSource, CandidateTrack, normalize_title_for_dedup, rank_and_select},
     },
     online::OnlineDiscoveryClient,
     playlists,
@@ -607,7 +607,7 @@ fn filter_out_candidate_tracks(
             .song
             .as_ref()
             .and_then(|inner| inner.title.as_deref())
-            .map(|value| value.trim().to_ascii_lowercase())
+            .map(normalize_title_for_dedup)
             .filter(|value| !value.is_empty())
         {
             let artist = song
@@ -628,7 +628,7 @@ fn filter_out_candidate_tracks(
             {
                 return false;
             }
-            let title = candidate.metadata.title.trim().to_ascii_lowercase();
+            let title = normalize_title_for_dedup(&candidate.metadata.title);
             let artist = candidate
                 .metadata
                 .artists
@@ -659,7 +659,7 @@ fn filter_out_songs(candidates: Vec<Song>, excluded: &[Song]) -> Vec<Song> {
             .song
             .as_ref()
             .and_then(|inner| inner.title.as_deref())
-            .map(|value| value.trim().to_ascii_lowercase())
+            .map(normalize_title_for_dedup)
             .filter(|value| !value.is_empty())
         {
             let artist = song
@@ -688,7 +688,7 @@ fn filter_out_songs(candidates: Vec<Song>, excluded: &[Song]) -> Vec<Song> {
                 .song
                 .as_ref()
                 .and_then(|inner| inner.title.as_deref())
-                .map(|value| value.trim().to_ascii_lowercase())
+                .map(normalize_title_for_dedup)
                 .filter(|value| !value.is_empty())
             {
                 let artist = candidate

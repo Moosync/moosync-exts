@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use super::{
     clustering::BlendedTaste,
     config::EngineMode,
+    context::EnergyVibe,
     features::{TrackMetadata, cosine_similarity, embed_track},
     profiles::TasteProfileStore,
 };
@@ -90,6 +91,7 @@ pub fn rank_and_select(
     let mut pool: Vec<ScoredCandidate> = Vec::new();
     let mut cluster_sims: Vec<f32> = Vec::new();
     let mut lang_affinities: Vec<f32> = Vec::new();
+    let mut vibes: Vec<EnergyVibe> = Vec::new();
 
     for candidate in candidates {
         let dedup_key = candidate_dedup_key(&candidate.metadata);
@@ -133,7 +135,7 @@ pub fn rank_and_select(
             0.52 * cluster_sim
                 + 0.16 * global_sim
                 + 0.14 * collab
-                + 0.10 * vibe_bonus
+                + strict_vibe_term(vibe, blended.target_vibe)
                 + lang_term
                 - 0.35 * avoid_sim
                 + exploration_bonus
@@ -161,6 +163,7 @@ pub fn rank_and_select(
 
         cluster_sims.push(cluster_sim);
         lang_affinities.push(language_aff);
+        vibes.push(vibe);
         pool.push(ScoredCandidate {
             candidate,
             embedding,
@@ -174,6 +177,32 @@ pub fn rank_and_select(
 
     if blended.strict_seed_coherence {
         let min_coherent = limit.min(6);
+        if blended.target_vibe != EnergyVibe::Balanced {
+            let compatible_count = vibes
+                .iter()
+                .filter(|vibe| !is_opposite_vibe(**vibe, blended.target_vibe))
+                .count();
+            if compatible_count >= min_coherent {
+                let mut next_pool = Vec::with_capacity(pool.len());
+                let mut next_sims = Vec::with_capacity(cluster_sims.len());
+                let mut next_affs = Vec::with_capacity(lang_affinities.len());
+                for (((item, sim), aff), vibe) in pool
+                    .into_iter()
+                    .zip(cluster_sims.into_iter())
+                    .zip(lang_affinities.into_iter())
+                    .zip(vibes.into_iter())
+                {
+                    if !is_opposite_vibe(vibe, blended.target_vibe) {
+                        next_pool.push(item);
+                        next_sims.push(sim);
+                        next_affs.push(aff);
+                    }
+                }
+                pool = next_pool;
+                cluster_sims = next_sims;
+                lang_affinities = next_affs;
+            }
+        }
         let coherent_count = cluster_sims
             .iter()
             .zip(lang_affinities.iter())
@@ -361,6 +390,69 @@ fn cluster_balance_boost(
     0.0
 }
 
+fn is_opposite_vibe(candidate: EnergyVibe, target: EnergyVibe) -> bool {
+    matches!(
+        (candidate, target),
+        (EnergyVibe::Upbeat, EnergyVibe::Lowkey | EnergyVibe::Focus)
+            | (EnergyVibe::Lowkey | EnergyVibe::Focus, EnergyVibe::Upbeat)
+    )
+}
+
+fn strict_vibe_term(candidate: EnergyVibe, target: EnergyVibe) -> f32 {
+    if candidate == target {
+        0.24
+    } else if is_opposite_vibe(candidate, target) {
+        -0.42
+    } else {
+        -0.08
+    }
+}
+
+pub fn normalize_title_for_dedup(title: &str) -> String {
+    let lowered = title.trim().to_ascii_lowercase();
+    let mut out = String::with_capacity(lowered.len());
+    let chars: Vec<char> = lowered.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            let mut depth = 1_usize;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == ch {
+                    depth += 1;
+                } else if chars[j] == close {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 1..j - 1].iter().collect();
+                let trimmed = inner.trim();
+                let is_variant = [
+                    "feat.",
+                    "feat ",
+                    "ft.",
+                    "ft ",
+                    "featuring ",
+                    "with ",
+                    "from ",
+                ]
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix));
+                if is_variant {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn candidate_dedup_key(track: &TrackMetadata) -> String {
     if let Some(mbid) = &track.recording_mbid {
         if !mbid.is_empty() {
@@ -370,6 +462,6 @@ fn candidate_dedup_key(track: &TrackMetadata) -> String {
     format!(
         "{}::{}",
         track.primary_artist_key(),
-        track.title.trim().to_ascii_lowercase()
+        normalize_title_for_dedup(&track.title)
     )
 }

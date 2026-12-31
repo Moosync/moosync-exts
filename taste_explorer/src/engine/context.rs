@@ -235,6 +235,15 @@ pub fn classify_vibe(
             "sufi",
             "indie folk",
             "singer-songwriter",
+            "devotional",
+            "spiritual",
+            "qawwali",
+            "maula",
+            "khwaja",
+            "allah",
+            "rabba",
+            "country",
+            "americana",
         ],
     ) {
         return EnergyVibe::Lowkey;
@@ -258,6 +267,18 @@ pub fn classify_vibe(
             "bhangra",
             "funk",
             "disco",
+            "urbano",
+            "latin",
+            "punjabi",
+            "rap",
+            "trap",
+            "club",
+            "electronic",
+            "upbeat",
+            "afrobeats",
+            "dancehall",
+            "salsa",
+            "bachata",
         ],
     ) {
         return EnergyVibe::Upbeat;
@@ -378,6 +399,12 @@ pub fn detect_language(
     "en".to_string()
 }
 
+pub fn detect_secondary_language(title: &str, artists: &[String]) -> Option<String> {
+    detect_language_from_script(title, artists)
+        .or_else(|| detect_language_from_romanized_text(title, artists))
+        .map(str::to_string)
+}
+
 fn detect_language_from_romanized_text(title: &str, artists: &[String]) -> Option<&'static str> {
     const PUNJABI_MARKERS: &[&str] = &[
         "parshawan",
@@ -450,6 +477,16 @@ fn detect_language_from_romanized_text(title: &str, artists: &[String]) -> Optio
         "kabira",
         "shayad",
         "ghazal",
+        "maula",
+        "rabba",
+        "richa",
+        "kunal",
+        "ganjawala",
+        "kavita",
+        "seth",
+        "kailash",
+        "kher",
+        "sharma",
         "arijit",
         "rahman",
         "khurrana",

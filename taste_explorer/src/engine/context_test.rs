@@ -3,6 +3,7 @@ use rstest::rstest;
 use crate::engine::{
     context::{
         DayOfWeek, DayType, EnergyVibe, LocalClock, TimeOfDay, classify_vibe, detect_language,
+        detect_secondary_language,
     },
     features::AcousticFeatures,
 };
@@ -115,4 +116,37 @@ fn test_detect_language_from_romanized_and_indian_genres(
     let detected = detect_language(None, title, &artists, &tag_vec);
 
     assert_eq!(detected, expected);
+}
+
+#[rstest]
+#[case(&["Urbano latino"], "POKITO", EnergyVibe::Upbeat)]
+#[case(&["Punjabi"], "Brown Munde", EnergyVibe::Upbeat)]
+#[case(&[], "Maula Maula", EnergyVibe::Lowkey)]
+fn test_classify_vibe_handles_urbano_punjabi_and_maula(
+    #[case] tags: &[&str],
+    #[case] title: &str,
+    #[case] expected: EnergyVibe,
+) {
+    let tag_vec: Vec<String> = tags.iter().map(|tag| (*tag).to_string()).collect();
+
+    let vibe = classify_vibe(None, &tag_vec, title);
+
+    assert_eq!(vibe, expected);
+}
+
+#[test]
+fn test_detect_secondary_language_and_maula_hindi() {
+    let secondary = detect_secondary_language(
+        "POKITO",
+        &["Diljit Dosanjh".to_string(), "Daddy Yankee".to_string()],
+    );
+    let maula_lang = detect_language(
+        None,
+        "Maula Maula",
+        &["Richa Sharma".to_string(), "Kunal Ganjawala".to_string()],
+        &[],
+    );
+
+    assert_eq!(secondary, Some("pa".to_string()));
+    assert_eq!(maula_lang, "hi");
 }

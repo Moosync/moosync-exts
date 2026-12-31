@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use super::{
     config::{LanguageMode, TasteConfig, TimeContextOverride, VibePreference},
-    context::{DayType, EnergyVibe, LocalClock, TimeOfDay},
+    context::{DayType, EnergyVibe, LocalClock, TimeOfDay, detect_secondary_language},
     features::{
         TrackMetadata, cosine_similarity, embed_track, euclidean_distance_sq, l2_normalize,
         weighted_average,
@@ -136,9 +136,16 @@ impl ProfileBlender {
                     (seed_track.clone(), embedding.clone(), recency_weight),
                 );
                 seed_embeddings.push(embedding);
-                *seed_lang_counts
-                    .entry(seed_track.resolved_language())
-                    .or_insert(0.0) += recency_weight;
+                let primary_lang = seed_track.resolved_language();
+                if let Some(secondary_lang) =
+                    detect_secondary_language(&seed_track.title, &seed_track.artists)
+                    && secondary_lang != primary_lang
+                {
+                    *seed_lang_counts.entry(primary_lang).or_insert(0.0) += recency_weight * 0.65;
+                    *seed_lang_counts.entry(secondary_lang).or_insert(0.0) += recency_weight * 0.35;
+                } else {
+                    *seed_lang_counts.entry(primary_lang).or_insert(0.0) += recency_weight;
+                }
                 *seed_vibe_counts
                     .entry(seed_track.resolved_vibe())
                     .or_insert(0.0) += recency_weight;

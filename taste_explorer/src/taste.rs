@@ -15,7 +15,7 @@ use crate::{
     runtime::Clock,
 };
 
-const TASTE_KEY: &str = "taste::v1";
+const TASTE_KEY: &str = "taste::v2";
 const DAY_SECS: i64 = 24 * 3_600;
 const MAX_NEW_PLAYS: u64 = 20;
 

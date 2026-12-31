@@ -1,6 +1,7 @@
 use crate::engine::{
     clustering::{BlendOverride, ProfileBlender},
     config::{EngineMode, LanguageMode, TasteConfig, VibePreference},
+    context::EnergyVibe,
     features::TrackMetadata,
     profiles::{ListeningEvent, PlaybackOrigin, TasteProfileStore},
     ranker::{CandidateSource, CandidateTrack, rank_and_select},
@@ -207,4 +208,135 @@ fn test_rank_and_select_strict_seed_coherence_filters_language_outliers() {
 
     assert!(blended.strict_seed_coherence);
     assert!(ranked.iter().all(|item| item.metadata.resolved_language() != "en"));
+}
+
+#[test]
+fn test_rank_and_select_upbeat_seed_excludes_slow_ballads_and_deduplicates_feat_variants() {
+    let now = 1_704_535_200_i64;
+    let track = |id: &str, title: &str, artists: &[&str], genres: &[&str]| TrackMetadata {
+        id: id.to_string(),
+        title: title.to_string(),
+        artists: artists.iter().map(|a| (*a).to_string()).collect(),
+        album: None,
+        genres: genres.iter().map(|g| (*g).to_string()).collect(),
+        tags: Vec::new(),
+        year: Some(2023),
+        duration_secs: Some(200.0),
+        language: None,
+        recording_mbid: None,
+        artist_mbid: None,
+        acoustic: None,
+        collaborative_score: 0.5,
+        is_local: false,
+        local_path: None,
+        cover_url: None,
+    };
+    let seed = track(
+        "pokito",
+        "POKITO",
+        &["Diljit Dosanjh", "Daddy Yankee"],
+        &["Urbano latino"],
+    );
+    let events = vec![ListeningEvent {
+        track: seed.clone(),
+        started_at_secs: now - 3_600,
+        listened_secs: 200.0,
+        completed: true,
+        skipped: false,
+        replayed: false,
+        origin: PlaybackOrigin::Unknown,
+    }];
+    let config = TasteConfig {
+        engine_mode: EngineMode::AudioMl,
+        ..TasteConfig::default()
+    };
+    let store = TasteProfileStore::build_from_history(&events, &[], &config, now);
+    let override_cfg = BlendOverride {
+        seed_tracks: vec![seed],
+        seed_dominance: Some(0.80),
+        ..BlendOverride::default()
+    };
+    let blended = ProfileBlender::blend_and_cluster(&store, &config, now, Some(override_cfg));
+    let candidates = vec![
+        CandidateTrack {
+            metadata: track("dtmf", "DtMF", &["Bad Bunny"], &["Urbano latino"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track("acapulco", "Acapulco", &["Jason Derulo"], &["Dance", "Pop"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track("wake", "Wake Me Up", &["Avicii"], &["Dance"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track("brown", "Brown Munde", &["AP Dhillon"], &["Punjabi"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track("beauty", "Beauty And A Beat", &["Justin Bieber"], &["Pop"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track("hulara", "Hulara", &["J Star"], &["Hip-Hop/Rap"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track(
+                "bd_feat",
+                "Bombay Dreams (feat. Kavita Seth)",
+                &["KSHMR", "Lost Stories", "Kavita Seth"],
+                &["Dance"],
+            ),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track(
+                "bd_plain",
+                "Bombay Dreams",
+                &["KSHMR", "Lost Stories", "Kavita Seth"],
+                &["Dance"],
+            ),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track(
+                "maula",
+                "Maula Maula",
+                &["Richa Sharma", "Kunal Ganjawala"],
+                &[],
+            ),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+        CandidateTrack {
+            metadata: track("jelly", "I Am Not Okay", &["Jelly Roll"], &["Country"]),
+            source: CandidateSource::LocalLibrary,
+            collaborative_score: 0.45,
+        },
+    ];
+
+    let ranked = rank_and_select(candidates, &blended, &store, EngineMode::AudioMl, 7);
+    let titles: Vec<&str> = ranked.iter().map(|r| r.metadata.title.as_str()).collect();
+    let bombay_count = titles
+        .iter()
+        .filter(|t| t.starts_with("Bombay Dreams"))
+        .count();
+
+    assert_eq!(blended.target_vibe, EnergyVibe::Upbeat);
+    assert!(blended.target_language_ratios.contains_key("es"));
+    assert!(blended.target_language_ratios.contains_key("pa"));
+    assert!(!titles.contains(&"Maula Maula"));
+    assert!(!titles.contains(&"I Am Not Okay"));
+    assert!(bombay_count <= 1);
+    assert!(titles.contains(&"DtMF"));
 }

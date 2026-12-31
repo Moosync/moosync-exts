@@ -117,7 +117,20 @@ impl AcousticFeatures {
             features.tempo_norm = 0.62;
             features.acousticness = 0.28;
             features.mood_party = 0.70;
-        } else if has_tag(&all_tags, &["indian folk", "sufi", "ghazal"]) {
+            features.mood_relaxed = 0.18;
+            features.electronicness = 0.55;
+            features.valence_happy = 0.70;
+        } else if has_tag(
+            &all_tags,
+            &[
+                "indian folk",
+                "sufi",
+                "ghazal",
+                "devotional",
+                "spiritual",
+                "qawwali",
+            ],
+        ) {
             features.acousticness = 0.82;
             features.energy = 0.38;
             features.mood_relaxed = 0.76;
@@ -154,15 +167,25 @@ impl AcousticFeatures {
             features.acousticness = 0.45;
             features.timbre_bright = 0.46;
         } else if has_tag(&all_tags, &["country", "americana"]) {
-            features.acousticness = 0.74;
-            features.energy = 0.52;
-            features.valence_happy = 0.62;
+            features.acousticness = 0.76;
+            features.energy = 0.42;
+            features.danceability = 0.42;
+            features.mood_relaxed = 0.68;
+            features.mood_party = 0.18;
+            features.valence_happy = 0.45;
             features.electronicness = 0.14;
-        } else if has_tag(&all_tags, &["latin", "urbano", "urbano latino"]) {
-            features.energy = 0.80;
+        } else if has_tag(
+            &all_tags,
+            &["latin", "urbano", "urbano latino", "afrobeats", "dancehall"],
+        ) {
+            features.energy = 0.82;
             features.danceability = 0.86;
-            features.mood_party = 0.78;
-            features.tempo_norm = 0.62;
+            features.mood_party = 0.80;
+            features.mood_relaxed = 0.15;
+            features.acousticness = 0.18;
+            features.electronicness = 0.65;
+            features.valence_happy = 0.72;
+            features.tempo_norm = 0.64;
         } else if has_tag(
             &all_tags,
             &[
@@ -212,7 +235,9 @@ impl AcousticFeatures {
             features.mood_party = 0.05;
         } else if has_tag(
             &all_tags,
-            &["pop", "k-pop", "j-pop", "synthpop", "disco", "funk"],
+            &[
+                "pop", "k-pop", "j-pop", "synthpop", "disco", "funk", "upbeat",
+            ],
         ) {
             features.energy = 0.76;
             features.danceability = 0.80;
@@ -331,8 +356,9 @@ pub fn embed_audio_ml(track: &TrackMetadata) -> Vec<f32> {
     let mut input = [0.0_f32; AUDIO_EMBEDDING_DIM];
 
     for index in 0..ACOUSTIC_FEATURE_COUNT {
-        input[index] = acoustic_values[index];
+        input[index] = acoustic_values[index] * 2.0 - 1.0;
     }
+    l2_normalize(&mut input[..ACOUSTIC_FEATURE_COUNT]);
 
     let language = track.resolved_language();
     let vibe = track.resolved_vibe();
