@@ -8,8 +8,11 @@ use songs_proto::moosync::types::{
 use crate::{
     engine::config::{EngineMode, LanguageMode, VibePreference},
     playlists::TASTE_MIX_PREFIX,
-    runtime::{Clock, HttpQueue, Step, TaskRunner},
-    service::{Library, Operation, Output, RecommendationService, Settings, SmartPlaylistInput},
+    runtime::{Clock, HttpQueue, run_to_completion},
+    service::{
+        Library, Operation, Output, RecommendationService, Settings, SmartPlaylistInput,
+        filter_excluded_songs,
+    },
     songs::song_to_metadata,
     taste::{LibraryState, Storage},
 };
@@ -34,10 +37,9 @@ impl Storage for FakeDisk {
 struct Harness {
     disk: FakeDisk,
     clock: Clock,
-    service: Rc<RecommendationService>,
-    tasks: TaskRunner<Output>,
+    http: HttpQueue,
+    service: RecommendationService,
     respond: Responses,
-    epoch: u64,
     requests: Vec<String>,
 }
 
@@ -51,16 +53,15 @@ impl Harness {
         clock.set(NOW);
         let http = HttpQueue::default();
         Self {
-            service: Rc::new(RecommendationService::new(
+            service: RecommendationService::new(
                 http.clone(),
                 clock.clone(),
                 Box::new(disk.clone()),
-            )),
+            ),
             disk,
-            tasks: TaskRunner::new(http, clock.clone(), 1),
+            http,
             clock,
             respond,
-            epoch: 0,
             requests: Vec::new(),
         }
     }
@@ -76,44 +77,32 @@ impl Harness {
         self.service.answer_from_cache(operation, settings)
     }
 
-    fn spawn(&mut self, operation: Operation, settings: Settings, library: Library) -> u64 {
+    fn run(&mut self, operation: Operation, settings: Settings, library: Library) -> Output {
         self.service
             .learn(&settings, library, LibraryState::default());
-        self.spawn_without_library(operation, settings)
-    }
-
-    fn spawn_without_library(&mut self, operation: Operation, settings: Settings) -> u64 {
-        let service = Rc::clone(&self.service);
-        let epoch = self.epoch;
-        self.tasks
-            .spawn(async move { service.run(operation, settings, Vec::new(), epoch).await })
-    }
-
-    fn step(&mut self, id: u64) -> Step<Output> {
-        let (respond, requests) = (self.respond, &mut self.requests);
-        self.tasks.step(id, |urls| {
-            requests.extend(urls.to_vec());
-            urls.iter().map(|url| respond(url)).collect()
-        })
-    }
-
-    fn run(&mut self, operation: Operation, settings: Settings, library: Library) -> Output {
-        let id = self.spawn(operation, settings, library);
-        self.finish(id)
+        self.run_without_library(operation, settings)
     }
 
     fn run_without_library(&mut self, operation: Operation, settings: Settings) -> Output {
-        let id = self.spawn_without_library(operation, settings);
-        self.finish(id)
+        self.run_with_session(operation, settings, Vec::new())
     }
 
-    fn finish(&mut self, id: u64) -> Output {
-        for _ in 0..1_000 {
-            if let Step::Done(output) = self.step(id) {
-                return output;
-            }
-        }
-        panic!("operation did not finish");
+    fn run_with_session(
+        &mut self,
+        operation: Operation,
+        settings: Settings,
+        session: Vec<crate::engine::features::TrackMetadata>,
+    ) -> Output {
+        let respond = self.respond;
+        let requests = &mut self.requests;
+        run_to_completion(
+            &self.http,
+            self.service.run(operation, settings, session),
+            |urls| {
+                requests.extend(urls.to_vec());
+                urls.iter().map(|url| respond(url)).collect()
+            },
+        )
     }
 }
 
@@ -233,6 +222,18 @@ fn test_unknown_mix_is_empty_without_library() {
         .answer_from_cache(&mix("nonsense"), &Settings::default());
 
     assert_eq!(output, Some(Output::default()));
+}
+
+#[test]
+fn test_prefixed_mix_id_resolves_after_host_sanitization() {
+    let mut harness = Harness::new(no_network);
+    let operation = Operation::MixSongs {
+        playlist_id: format!("app.moosync.taste_explorer:{TASTE_MIX_PREFIX}taste_afternoon_focus"),
+    };
+
+    let output = harness.run(operation, offline(), library_of(&radio_library()));
+
+    assert_eq!(output.songs.len(), 3);
 }
 
 #[test]
@@ -372,7 +373,7 @@ fn test_mix_survives_restart_skips_and_library_changes() {
     let generated = harness.run(operation.clone(), offline(), library_of(&radio_library()));
 
     let harness = harness.restarted();
-    harness.service.sync_epoch(5);
+    harness.service.invalidate_cache();
     harness
         .service
         .learn(&offline(), other_library(), LibraryState::default());
@@ -433,23 +434,6 @@ fn test_mix_changes_with_settings(#[case] changed: Settings) {
 }
 
 #[test]
-fn test_same_mix_requested_twice_at_once_gives_the_same_songs() {
-    let mut harness = Harness::new(no_network);
-    let operation = mix("taste_right_now");
-    let first = harness.spawn(
-        operation.clone(),
-        Settings::default(),
-        library_of(&radio_library()),
-    );
-    let second = harness.spawn(operation, Settings::default(), other_library());
-
-    let second_output = harness.finish(second);
-    let first_output = harness.finish(first);
-
-    assert_eq!(first_output, second_output);
-}
-
-#[test]
 fn test_empty_mix_is_not_saved() {
     let mut harness = Harness::new(no_network);
     let operation = mix("taste_right_now");
@@ -483,14 +467,11 @@ fn test_session_songs_are_used_with_saved_taste() {
         library_of(&radio_library()),
         LibraryState::default(),
     );
-    let service = Rc::clone(&harness.service);
     let session = vec![song_to_metadata(&radio_library()[2])];
 
-    let id = harness
-        .tasks
-        .spawn(async move { service.run(Operation::Explore, offline(), session, 0).await });
+    let output = harness.run_with_session(Operation::Explore, offline(), session);
 
-    assert_eq!(harness.finish(id).songs.len(), 3);
+    assert_eq!(output.songs.len(), 3);
 }
 
 #[rstest]
@@ -605,53 +586,25 @@ fn test_empty_results_are_not_cached() {
     assert_eq!(cached, None);
 }
 
-#[rstest]
-#[case(0, true)]
-#[case(1, true)]
-#[case(2, false)]
-fn test_only_a_newer_epoch_clears_the_cache(#[case] epoch: u64, #[case] cached: bool) {
-    let mut harness = Harness::new(no_network);
-    harness.epoch = 1;
-    harness.service.sync_epoch(1);
-    harness.run(Operation::Explore, offline(), library_of(&radio_library()));
-
-    harness.service.sync_epoch(epoch);
-
-    let answer = harness
-        .service
-        .answer_from_cache(&Operation::Explore, &offline());
-    assert_eq!(answer.is_some(), cached);
-}
-
 #[test]
-fn test_invalidation_during_generation_discards_the_stale_result() {
+fn test_invalidate_cache_clears_explore_cache() {
     let mut harness = Harness::new(no_network);
-    let library = library_of(&radio_library());
-    let id = harness.spawn(Operation::Explore, Settings::default(), library);
-    let mut step = harness.step(id);
-
-    harness.service.sync_epoch(1);
-    while !matches!(step, Step::Done(_)) {
-        step = harness.step(id);
-    }
-
-    let cached = harness
-        .service
-        .answer_from_cache(&Operation::Explore, &Settings::default());
-    assert_eq!(cached, None);
-}
-
-#[test]
-fn test_library_read_before_an_invalidation_is_not_cached() {
-    let mut harness = Harness::new(no_network);
-    harness.service.sync_epoch(1);
-
     harness.run(Operation::Explore, offline(), library_of(&radio_library()));
+    assert!(
+        harness
+            .service
+            .answer_from_cache(&Operation::Explore, &offline())
+            .is_some()
+    );
 
-    let cached = harness
-        .service
-        .answer_from_cache(&Operation::Explore, &offline());
-    assert_eq!(cached, None);
+    harness.service.invalidate_cache();
+
+    assert_eq!(
+        harness
+            .service
+            .answer_from_cache(&Operation::Explore, &offline()),
+        None
+    );
 }
 
 #[rstest]
@@ -683,6 +636,60 @@ fn test_smart_playlist_name(
     assert_eq!(output.playlists.len(), 1);
     assert_eq!(output.playlists[0].playlist_name, expected);
     assert_eq!(output.songs.len(), 3);
+}
+
+#[test]
+fn test_smart_playlist_uses_hydrated_remote_seed_songs() {
+    let mut harness = Harness::new(no_network);
+    let remote_seed = Song {
+        song: Some(InnerSong {
+            id: Some("remote:track:42".to_string()),
+            title: Some("Remote Anthem".to_string()),
+            r#type: SongType::Url as i32,
+            ..Default::default()
+        }),
+        artists: vec![Artist {
+            artist_name: Some("AP Dhillon".to_string()),
+            ..Default::default()
+        }],
+        genre: vec![Genre {
+            genre_name: Some("Punjabi".to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let input = SmartPlaylistInput {
+        hydrated_seed_songs: vec![remote_seed],
+        ..SmartPlaylistInput::default()
+    };
+
+    let output = harness.run(
+        Operation::SmartPlaylist(input),
+        offline(),
+        library_of(&radio_library()),
+    );
+
+    assert_eq!(output.playlists.len(), 1);
+    assert_eq!(output.playlists[0].playlist_name, "Smart Mix · Remote Anthem");
+    assert_eq!(output.songs.len(), 3);
+}
+
+#[test]
+fn test_filter_excluded_songs_applies_id_key_and_limit() {
+    let songs = radio_library().to_vec();
+
+    let filtered = filter_excluded_songs(
+        songs,
+        &["seed".to_string()],
+        &["symphony no 5::beethoven".to_string()],
+        Some(5),
+    );
+
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        filtered[0].song.as_ref().and_then(|s| s.id.as_deref()),
+        Some("match")
+    );
 }
 
 #[test]

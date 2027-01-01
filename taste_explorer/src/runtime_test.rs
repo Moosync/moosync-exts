@@ -1,8 +1,8 @@
-use std::{cell::RefCell, rc::Rc};
+use std::cell::RefCell;
 
 use rstest::rstest;
 
-use crate::runtime::{Clock, HttpQueue, Step, TaskRunner};
+use crate::runtime::{Clock, HttpQueue, run_to_completion};
 
 fn echo(urls: &[String]) -> Vec<Option<Vec<u8>>> {
     urls.iter()
@@ -34,109 +34,63 @@ fn test_clock_freshness(#[case] now: i64, #[case] expected: bool) {
 }
 
 #[test]
-fn test_task_without_requests_finishes_in_first_step() {
-    let mut runner = TaskRunner::new(HttpQueue::default(), Clock::default(), 0);
-    let id = runner.spawn(async { 7 });
+fn test_future_without_requests_finishes_without_network_calls() {
+    let http = HttpQueue::default();
 
-    let step = runner.step(id, echo);
+    let output = run_to_completion(&http, async { 7 }, |_| {
+        panic!("no network request expected")
+    });
 
-    assert_eq!(step, Step::Done(7));
+    assert_eq!(output, 7);
 }
 
 #[test]
-fn test_other_tasks_advance_while_one_is_stepped() {
+fn test_sequential_rounds_flush_each_batch_in_order() {
     let http = HttpQueue::default();
-    let mut runner = TaskRunner::new(http.clone(), Clock::default(), 0);
-    let slow = runner.spawn(fetch_times(http.clone(), "slow", 3));
-    let quick = runner.spawn(fetch_times(http, "quick", 1));
-    let batches = Rc::new(RefCell::new(Vec::new()));
-    let record = |urls: &[String]| {
+    let batches = RefCell::new(Vec::new());
+
+    let output = run_to_completion(&http, fetch_times(http.clone(), "round", 3), |urls| {
         batches.borrow_mut().push(urls.to_vec());
         echo(urls)
-    };
+    });
 
-    let first = runner.step(slow, record);
-    let second = runner.step(quick, record);
-    let third = runner.step(slow, record);
-    let fourth = runner.step(slow, record);
-
-    assert_eq!(first, Step::Pending(slow));
-    assert_eq!(second, Step::Done(vec!["quick0".to_string()]));
-    assert_eq!(third, Step::Pending(slow));
-    assert_eq!(
-        fourth,
-        Step::Done(vec!["slow0".into(), "slow1".into(), "slow2".into()])
-    );
+    assert_eq!(output, vec!["round0", "round1", "round2"]);
     assert_eq!(
         *batches.borrow(),
-        vec![vec!["slow0", "quick0"], vec!["slow1"], vec!["slow2"]]
+        vec![vec!["round0"], vec!["round1"], vec!["round2"]]
     );
 }
 
 #[test]
 fn test_missing_responses_count_as_failed_requests() {
     let http = HttpQueue::default();
-    let mut runner = TaskRunner::new(http.clone(), Clock::default(), 0);
-    let id = runner.spawn(async move { futures::join!(http.get("a".into()), http.get("b".into())) });
 
-    let step = runner.step(id, |_| vec![Some(vec![1])]);
+    let output = run_to_completion(
+        &http,
+        async { futures::join!(http.get("a".into()), http.get("b".into())) },
+        |_| vec![Some(vec![1])],
+    );
 
-    assert_eq!(step, Step::Done((Some(vec![1]), None)));
+    assert_eq!(output, (Some(vec![1]), None));
 }
 
 #[test]
-fn test_large_joins_wake_every_request() {
+fn test_large_joins_batch_into_one_round() {
     let http = HttpQueue::default();
-    let mut runner = TaskRunner::new(http.clone(), Clock::default(), 0);
-    let id = runner.spawn(async move {
-        let requests = (0..100).map(|index| http.get(index.to_string()));
-        futures::future::join_all(requests).await.len()
-    });
+    let rounds = RefCell::new(0usize);
 
-    let step = runner.step(id, echo);
+    let count = run_to_completion(
+        &http,
+        async {
+            let requests = (0..100).map(|index| http.get(index.to_string()));
+            futures::future::join_all(requests).await.len()
+        },
+        |urls| {
+            *rounds.borrow_mut() += 1;
+            echo(urls)
+        },
+    );
 
-    assert_eq!(step, Step::Done(100));
-}
-
-#[test]
-fn test_unknown_task_is_reported_without_sending_requests() {
-    let http = HttpQueue::default();
-    let mut runner = TaskRunner::new(http.clone(), Clock::default(), 5);
-    runner.spawn(fetch_times(http, "other", 1));
-
-    let step = runner.step(4, |_| panic!("no request expected"));
-
-    assert_eq!(step, Step::Unknown);
-}
-
-#[test]
-fn test_abandoned_tasks_are_dropped_with_their_requests() {
-    let http = HttpQueue::default();
-    let clock = Clock::default();
-    let mut runner = TaskRunner::new(http.clone(), clock.clone(), 0);
-    let abandoned = runner.spawn(fetch_times(http.clone(), "abandoned", 5));
-    runner.step(abandoned, echo);
-    clock.set(500);
-    let current = runner.spawn(fetch_times(http, "current", 1));
-    let sent = RefCell::new(Vec::new());
-
-    let step = runner.step(current, |urls| {
-        sent.borrow_mut().extend(urls.to_vec());
-        echo(urls)
-    });
-
-    assert_eq!(step, Step::Done(vec!["current0".to_string()]));
-    assert_eq!(*sent.borrow(), vec!["current0"]);
-    assert_eq!(runner.step(abandoned, echo), Step::Unknown);
-}
-
-#[test]
-fn test_task_ids_wrap_around() {
-    let mut runner = TaskRunner::new(HttpQueue::default(), Clock::default(), u64::MAX);
-    let first = runner.spawn(async { 1 });
-    let second = runner.spawn(async { 2 });
-
-    let results = (runner.step(first, echo), runner.step(second, echo));
-
-    assert_eq!(results, (Step::Done(1), Step::Done(2)));
+    assert_eq!(count, 100);
+    assert_eq!(*rounds.borrow(), 1);
 }

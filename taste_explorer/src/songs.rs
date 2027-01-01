@@ -178,7 +178,7 @@ pub fn metadata_to_song(track: &TrackMetadata) -> Song {
             .enumerate()
             .map(|(index, artist_name)| Artist {
                 artist_name: Some(artist_name.clone()),
-                artist_coverpath: track.cover_url.clone(),
+                artist_coverpath: None,
                 artist_mbid: if index == 0 {
                     track.artist_mbid.clone()
                 } else {

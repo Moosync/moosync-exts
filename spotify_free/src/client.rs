@@ -578,7 +578,7 @@ fn track_meta_to_song(track: SpotifyTrackMeta) -> Song {
             .into_iter()
             .map(|name| Artist {
                 artist_name: Some(name),
-                artist_coverpath: cover_url.clone(),
+                artist_coverpath: None,
                 ..Default::default()
             })
             .collect(),

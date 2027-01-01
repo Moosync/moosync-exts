@@ -84,3 +84,23 @@ fn test_invalid_durations_do_not_panic(#[case] seconds: f64) {
 
     assert!(song.song.unwrap().duration.is_none_or(|value| value.seconds == 0));
 }
+
+#[test]
+fn test_metadata_to_song_does_not_default_artist_cover_to_song_cover() {
+    let mut metadata = song_to_metadata(&local_song("a", "A"));
+    metadata.album = Some("After Hours".to_string());
+    metadata.cover_url = Some("https://example.com/cover.jpg".to_string());
+
+    let song = metadata_to_song(&metadata);
+
+    assert_eq!(
+        song.song.as_ref().and_then(|s| s.song_cover_path_high.as_deref()),
+        Some("https://example.com/cover.jpg")
+    );
+    assert_eq!(
+        song.album.as_ref().and_then(|a| a.album_coverpath_high.as_deref()),
+        Some("https://example.com/cover.jpg")
+    );
+    assert_eq!(song.artists.len(), 1);
+    assert_eq!(song.artists[0].artist_coverpath, None);
+}

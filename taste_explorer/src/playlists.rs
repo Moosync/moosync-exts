@@ -29,7 +29,17 @@ struct PlaylistPreset {
 }
 
 pub fn is_taste_mix_playlist_id(playlist_id: Option<&str>) -> bool {
-    playlist_id.is_some_and(|id| id.starts_with(TASTE_MIX_PREFIX))
+    playlist_id.is_some_and(|id| strip_taste_mix_prefix(id).is_some())
+}
+
+fn strip_taste_mix_prefix(playlist_id: &str) -> Option<&str> {
+    playlist_id
+        .strip_prefix(TASTE_MIX_PREFIX)
+        .or_else(|| {
+            playlist_id
+                .split_once(TASTE_MIX_PREFIX)
+                .map(|(_, rest)| rest)
+        })
 }
 
 fn preset_for_id(id: &str) -> PlaylistPreset {
@@ -165,7 +175,7 @@ pub fn build_playlist_list(config: &TasteConfig, now_secs: i64) -> Vec<Playlist>
 }
 
 pub fn resolve_blend_override(playlist_id: &str) -> Option<BlendOverride> {
-    let raw_id = playlist_id.strip_prefix(TASTE_MIX_PREFIX)?;
+    let raw_id = strip_taste_mix_prefix(playlist_id)?;
     match raw_id {
         PLAYLIST_RIGHT_NOW => Some(BlendOverride::default()),
         PLAYLIST_MORNING_UPBEAT => Some(BlendOverride {

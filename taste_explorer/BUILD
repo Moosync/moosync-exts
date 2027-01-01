@@ -1,4 +1,4 @@
-load("@extensions_sdk//:defs.bzl", "rust_extension")
+load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "rust_extension")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -39,10 +39,19 @@ rust_extension(
         },
     ],
     display_name = "Taste Explorer",
-    version = "2.1.0",
+    scopes = {
+        PROVIDER_SCOPES.RECOMMENDATIONS: "Generate Explore and Autoplay song recommendations from your listening profile",
+        PROVIDER_SCOPES.PLAYLISTS: "Expose time-of-day Taste Mix playlists",
+        PROVIDER_SCOPES.PLAYLIST_SONGS: "Generate tracks inside Taste Mix playlists",
+        PROVIDER_SCOPES.SMART_PLAYLIST: "Generate dynamic Smart Playlist tracks from mood, genre, language, and seed songs",
+        PROVIDER_SCOPES.ANALYTICS: "Read listening history to build your local taste profile",
+        PROVIDER_SCOPES.PLAYER_DATA_EVENTS: "Track recent session songs to keep recommendations context-aware",
+        PROVIDER_SCOPES.DATABASE_SONG_EVENTS: "Refresh cached taste profiles when library songs change",
+        PROVIDER_SCOPES.DATABASE_PLAYLIST_EVENTS: "Refresh cached taste profiles when library playlists change",
+    },
+    version = "3.0.0",
     deps = [
         ":taste_explorer_core",
-        "@taste_explorer_crates//:base64",
     ],
 )
 

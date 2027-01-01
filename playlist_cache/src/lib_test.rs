@@ -1,87 +1,176 @@
-use crate::{Progress, SongResult, resume, start};
-
-/// Caches a playlist with the given results and returns every message and the
-/// order in which songs were requested.
-fn cache(results: &[SongResult]) -> (Vec<String>, Vec<usize>) {
-    let mut messages = Vec::new();
-    let mut order = Vec::new();
-    let mut step = start(results.len(), false);
-    loop {
-        messages.extend(step.message.take());
-        let Some(song) = step.song else {
-            return (messages, order);
-        };
-        order.push(song);
-        step = resume(results.len(), step.progress, results[song]);
-    }
-}
+use crate::{Page, PlaylistTarget, build_action_id, parse_action_id, preload_playlist};
 
 #[test]
-fn test_every_song_is_cached_once_in_order() {
-    let (_, order) = cache(&[SongResult::Cached; 4]);
+fn test_action_id_roundtrip_local() {
+    let action_id = build_action_id("local-playlist-1", None).unwrap();
 
-    assert_eq!(order, vec![0, 1, 2, 3]);
-}
+    let parsed = parse_action_id(&action_id);
 
-#[test]
-fn test_a_failed_song_does_not_stop_the_playlist() {
-    let (messages, order) = cache(&[SongResult::Failed, SongResult::Ready, SongResult::Cached]);
-
-    assert_eq!(order, vec![0, 1, 2]);
     assert_eq!(
-        messages,
-        vec![
-            "Caching 3 song(s)...",
-            "Cached 1 song(s) (1 ready, 1 failed)"
-        ]
+        parsed,
+        Some(PlaylistTarget::Local {
+            playlist_id: "local-playlist-1".to_string(),
+        })
     );
 }
 
 #[test]
-fn test_summary_of_a_playlist_that_was_ready() {
-    let (messages, _) = cache(&[SongResult::Ready; 2]);
+fn test_action_id_roundtrip_remote_with_colons_and_host_prefix() {
+    let action_id = build_action_id(
+        "app.moosync.spotify:playlist:abc123",
+        Some("app.moosync.spotify"),
+    )
+    .unwrap();
+    let host_prefixed = format!("extension:app.moosync.playlist_cache:{action_id}");
 
-    assert_eq!(messages[1], "All 2 song(s) are already cached or local");
-}
-
-#[test]
-fn test_summary_of_newly_cached_songs() {
-    let (messages, _) = cache(&[SongResult::Cached, SongResult::Ready]);
-
-    assert_eq!(messages[1], "Cached 1 song(s) (1 already cached/local)");
-}
-
-#[test]
-fn test_empty_playlist_is_reported_before_a_disabled_cache() {
-    let step = start(0, true);
+    let parsed = parse_action_id(&host_prefixed);
 
     assert_eq!(
-        step.message.as_deref(),
-        Some("No songs in playlist to cache")
+        parsed,
+        Some(PlaylistTarget::Remote {
+            provider: "app.moosync.spotify".to_string(),
+            playlist_id: "app.moosync.spotify:playlist:abc123".to_string(),
+        })
     );
-    assert_eq!(step.song, None);
 }
 
 #[test]
-fn test_disabled_cache_requests_no_song() {
-    let step = start(3, true);
-
-    assert_eq!(
-        step.message.as_deref(),
-        Some("Audio cache is disabled in Settings")
-    );
-    assert_eq!(step.song, None);
+fn test_build_action_id_rejects_blank_playlist_id() {
+    assert_eq!(build_action_id("   ", None), None);
+    assert_eq!(build_action_id("", Some("app.moosync.youtube.js")), None);
 }
 
 #[test]
-fn test_impossible_progress_ends_the_playlist() {
-    let progress = Progress {
-        cached: usize::MAX,
-        ready: usize::MAX,
-        failed: 0,
+fn test_parse_action_id_rejects_malformed_values() {
+    assert_eq!(parse_action_id("unknown:123"), None);
+    assert_eq!(parse_action_id("download_local:"), None);
+    assert_eq!(parse_action_id("download_remote:provider_only"), None);
+    assert_eq!(parse_action_id("download_remote:|id"), None);
+    assert_eq!(parse_action_id("download_remote:provider|"), None);
+}
+
+#[test]
+fn test_preload_local_playlist_sends_single_batch() {
+    let target = PlaylistTarget::Local {
+        playlist_id: "pl-1".to_string(),
     };
+    let mut batches: Vec<Vec<String>> = Vec::new();
 
-    let step = resume(3, progress, SongResult::Cached);
+    let count = preload_playlist(
+        &target,
+        |id| {
+            assert_eq!(id, "pl-1");
+            Ok::<_, String>(vec!["s1".to_string(), "s2".to_string()])
+        },
+        |_, _, _| panic!("remote fetch should not run for local playlists"),
+        |songs| {
+            batches.push(songs);
+            Ok(())
+        },
+    )
+    .unwrap();
 
-    assert_eq!(step.song, None);
+    assert_eq!(count, 2);
+    assert_eq!(batches, vec![vec!["s1".to_string(), "s2".to_string()]]);
+}
+
+#[test]
+fn test_preload_empty_local_playlist_skips_preload_call() {
+    let target = PlaylistTarget::Local {
+        playlist_id: "empty".to_string(),
+    };
+    let mut called = false;
+
+    let count = preload_playlist(
+        &target,
+        |_| Ok::<Vec<String>, String>(Vec::new()),
+        |_, _, _| panic!("remote fetch should not run"),
+        |_| {
+            called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(count, 0);
+    assert!(!called);
+}
+
+#[test]
+fn test_preload_remote_playlist_calls_preload_per_page() {
+    let target = PlaylistTarget::Remote {
+        provider: "app.moosync.youtube.js".to_string(),
+        playlist_id: "PL123".to_string(),
+    };
+    let mut tokens_seen = Vec::new();
+    let mut batches: Vec<Vec<&str>> = Vec::new();
+
+    let count = preload_playlist(
+        &target,
+        |_| panic!("local fetch should not run for remote playlists"),
+        |provider, playlist_id, page_token| {
+            assert_eq!(provider, "app.moosync.youtube.js");
+            assert_eq!(playlist_id, "PL123");
+            tokens_seen.push(page_token.map(str::to_string));
+            let page = match page_token {
+                None => Page {
+                    songs: vec!["s1", "s2"],
+                    next_page_token: Some("page-2".to_string()),
+                },
+                Some("page-2") => Page {
+                    songs: vec![],
+                    next_page_token: Some("page-3".to_string()),
+                },
+                Some("page-3") => Page {
+                    songs: vec!["s3"],
+                    next_page_token: None,
+                },
+                other => panic!("unexpected token: {other:?}"),
+            };
+            Ok::<_, String>(page)
+        },
+        |songs| {
+            batches.push(songs);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(count, 3);
+    assert_eq!(
+        tokens_seen,
+        vec![None, Some("page-2".to_string()), Some("page-3".to_string())]
+    );
+    assert_eq!(batches, vec![vec!["s1", "s2"], vec!["s3"]]);
+}
+
+#[test]
+fn test_preload_remote_playlist_stops_on_repeated_page_token() {
+    let target = PlaylistTarget::Remote {
+        provider: "ext".to_string(),
+        playlist_id: "pl".to_string(),
+    };
+    let mut calls = 0usize;
+    let mut batches = Vec::new();
+
+    let count = preload_playlist(
+        &target,
+        |_| panic!("local fetch should not run"),
+        |_, _, _| {
+            calls += 1;
+            Ok::<_, String>(Page {
+                songs: vec![calls],
+                next_page_token: Some("same-token".to_string()),
+            })
+        },
+        |songs| {
+            batches.push(songs);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(calls, 2);
+    assert_eq!(count, 2);
+    assert_eq!(batches, vec![vec![1], vec![2]]);
 }

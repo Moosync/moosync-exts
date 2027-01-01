@@ -1,22 +1,18 @@
-//! Runs several generations at once inside one single-threaded extension.
+//! Synchronous batch HTTP executor for single-threaded WASM execution.
 //!
-//! The host runs one call into an extension at a time. If a whole generation
-//! ran in one call, autoplay would have to wait for every network request of an
-//! Explore refresh. Instead each call advances all generations by one round of
-//! network requests and returns, and the host keeps calling until its own
-//! generation is finished.
+//! Discovery code is written as plain `async` functions that queue parallel
+//! HTTP GETs on [`HttpQueue`]. Each extension handler calls
+//! [`run_to_completion`] to poll the future and flush each round of queued
+//! requests through the host's `batch_http_request` until the future resolves.
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     rc::Rc,
     task::{Context, Poll, Waker},
 };
-
-/// Generations the host stopped asking about are dropped after this long.
-const ABANDONED_TASK_SECS: i64 = 120;
 
 /// Current time as last reported by the host.
 #[derive(Clone, Default)]
@@ -46,7 +42,7 @@ struct HttpState {
     wakers: HashMap<u64, Waker>,
 }
 
-/// Collects the requests of all running generations into one parallel batch.
+/// Collects concurrent HTTP requests from a future into one parallel batch.
 #[derive(Clone, Default)]
 pub struct HttpQueue(Rc<RefCell<HttpState>>);
 
@@ -107,115 +103,27 @@ impl Drop for HttpGet {
     }
 }
 
-enum TaskState<T> {
-    Running(Pin<Box<dyn Future<Output = T>>>),
-    Finished(T),
-}
-
-struct Task<T> {
-    state: TaskState<T>,
-    last_seen: i64,
-}
-
-impl<T> Task<T> {
-    fn advance(&mut self) {
-        let TaskState::Running(future) = &mut self.state else {
-            return;
-        };
-        let mut context = Context::from_waker(Waker::noop());
+/// Polls `future` to completion, flushing each batch of queued HTTP requests
+/// through `send` in parallel until the future resolves.
+pub fn run_to_completion<T>(
+    http: &HttpQueue,
+    future: impl Future<Output = T>,
+    mut send: impl FnMut(&[String]) -> Vec<Option<Vec<u8>>>,
+) -> T {
+    let mut future = pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-            self.state = TaskState::Finished(output);
+            return output;
         }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Step<T> {
-    Done(T),
-    /// More network rounds are needed; call `step` again with this id.
-    Pending(u64),
-    /// The task does not exist, for example after the extension restarted.
-    Unknown,
-}
-
-pub struct TaskRunner<T> {
-    http: HttpQueue,
-    clock: Clock,
-    next_id: u64,
-    tasks: BTreeMap<u64, Task<T>>,
-}
-
-impl<T> TaskRunner<T> {
-    /// `first_id` keeps ids from an earlier run of the extension from matching
-    /// tasks of this one.
-    pub fn new(http: HttpQueue, clock: Clock, first_id: u64) -> Self {
-        Self {
-            http,
-            clock,
-            next_id: first_id,
-            tasks: BTreeMap::new(),
-        }
-    }
-
-    pub fn spawn(&mut self, future: impl Future<Output = T> + 'static) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        self.tasks.insert(
-            id,
-            Task {
-                state: TaskState::Running(Box::pin(future)),
-                last_seen: self.clock.now(),
-            },
+        let (ids, urls): (Vec<u64>, Vec<String>) = http.take_queued().into_iter().unzip();
+        assert!(
+            !ids.is_empty(),
+            "future returned Pending with no queued HTTP requests"
         );
-        id
-    }
-
-    /// Advances every task by at most one round of requests. `send` receives
-    /// the URLs and must return one entry per URL, in the same order.
-    pub fn step(
-        &mut self,
-        id: u64,
-        send: impl FnOnce(&[String]) -> Vec<Option<Vec<u8>>>,
-    ) -> Step<T> {
-        let now = self.clock.now();
-        let Some(task) = self.tasks.get_mut(&id) else {
-            return Step::Unknown;
-        };
-        task.last_seen = now;
-        self.tasks
-            .retain(|_, task| now.saturating_sub(task.last_seen) < ABANDONED_TASK_SECS);
-
-        self.advance_all();
-        if let Some(output) = self.take_finished(id) {
-            return Step::Done(output);
-        }
-
-        let (ids, urls): (Vec<u64>, Vec<String>) = self.http.take_queued().into_iter().unzip();
         let mut bodies = send(&urls).into_iter();
         for request_id in ids {
-            self.http.finish(request_id, bodies.next().flatten());
-        }
-
-        self.advance_all();
-        match self.take_finished(id) {
-            Some(output) => Step::Done(output),
-            None => Step::Pending(id),
-        }
-    }
-
-    fn advance_all(&mut self) {
-        for task in self.tasks.values_mut() {
-            task.advance();
-        }
-    }
-
-    fn take_finished(&mut self, id: u64) -> Option<T> {
-        if !matches!(self.tasks.get(&id)?.state, TaskState::Finished(_)) {
-            return None;
-        }
-        match self.tasks.remove(&id)?.state {
-            TaskState::Finished(output) => Some(output),
-            TaskState::Running(_) => None,
+            http.finish(request_id, bodies.next().flatten());
         }
     }
 }

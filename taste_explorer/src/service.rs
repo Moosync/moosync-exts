@@ -1,7 +1,8 @@
-//! Turns the listening data sent by the app into recommendations.
+//! Turns the user's listening data into recommendations, Taste Mixes, and
+//! dynamic Smart Playlists.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashSet,
     rc::Rc,
 };
@@ -30,8 +31,8 @@ use crate::{
 const COLD_START_HISTORY_THRESHOLD: usize = 3;
 const EXPLORE_CACHE_TTL_SECS: i64 = 5 * 60;
 
-/// Recommendation settings exactly as the user saved them in the app. A
-/// missing setting means its default.
+/// Recommendation settings as configured by the user. A missing setting falls
+/// back to its default.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub engine_mode: Option<String>,
@@ -75,7 +76,7 @@ impl Settings {
     }
 }
 
-/// The user's listening data, read from the app's database.
+/// The user's listening data, read from the host database.
 #[derive(Debug, Clone, Default)]
 pub struct Library {
     history: Vec<ListeningEvent>,
@@ -134,6 +135,7 @@ pub struct SmartPlaylistInput {
     pub genres: String,
     pub seed_songs: String,
     pub seed_song_ids: Vec<String>,
+    pub hydrated_seed_songs: Vec<Song>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,9 +176,6 @@ pub struct RecommendationService {
     online: OnlineDiscoveryClient,
     store: TasteStore,
     taste: RefCell<Option<Rc<Taste>>>,
-    /// Counts the app's cache invalidations. Explore songs are only reused
-    /// while the app still reports the epoch they were generated for.
-    epoch: Cell<u64>,
     explore: RefCell<Option<(i64, Vec<Song>)>>,
 }
 
@@ -187,18 +186,20 @@ impl RecommendationService {
             store: TasteStore::new(storage, clock.clone()),
             clock,
             taste: RefCell::new(None),
-            epoch: Cell::new(0),
             explore: RefCell::new(None),
         }
     }
 
-    /// Drops cached Explore songs if the app invalidated them since the last
-    /// request.
-    pub fn sync_epoch(&self, epoch: u64) {
-        if epoch > self.epoch.get() {
-            self.epoch.set(epoch);
-            *self.explore.borrow_mut() = None;
-        }
+    /// Clears in-memory Explore and taste caches after preference or library
+    /// changes.
+    pub fn invalidate_cache(&self) {
+        *self.explore.borrow_mut() = None;
+        *self.taste.borrow_mut() = None;
+    }
+
+    /// Clears the short-lived Explore cache (e.g. on explicit refresh).
+    pub fn invalidate_explore_cache(&self) {
+        *self.explore.borrow_mut() = None;
     }
 
     /// Whether the profiles are missing or outdated, so that `learn` has to be
@@ -246,14 +247,13 @@ impl RecommendationService {
         }
     }
 
-    /// `session` are the last played songs and `epoch` is the epoch reported by
-    /// the same request.
+    /// Executes `operation` using the learned taste profile and recent
+    /// `session` tracks.
     pub async fn run(
         &self,
         operation: Operation,
         settings: Settings,
         session: Vec<TrackMetadata>,
-        epoch: u64,
     ) -> Output {
         let config = settings.to_config();
         let taste = self.taste.borrow().clone().unwrap_or_default();
@@ -267,7 +267,7 @@ impl RecommendationService {
             }
             Operation::Explore => {
                 let songs = to_songs(&self.generate(&config, &taste, session, None, &[]).await);
-                if !songs.is_empty() && self.epoch.get() == epoch {
+                if !songs.is_empty() {
                     *self.explore.borrow_mut() = Some((self.clock.now(), songs.clone()));
                 }
                 Output::songs(songs)
@@ -309,10 +309,6 @@ impl RecommendationService {
         let tracks = self
             .generate(config, taste, session, Some(blend_override), &[])
             .await;
-        // The app may ask for the same mix twice at once. The first one stays.
-        if let Some(saved) = self.store.load_mix(playlist_id, &factors) {
-            return to_songs(&saved);
-        }
         let songs = to_songs(&tracks);
         if !tracks.is_empty() {
             self.store.save_mix(playlist_id, factors, tracks);
@@ -371,8 +367,15 @@ impl RecommendationService {
         let library_tracks = &taste.songs;
         let mut seed_tracks = Vec::new();
         let mut seen_seed_ids = HashSet::new();
+        for song in &input.hydrated_seed_songs {
+            let metadata = song_to_metadata(song);
+            if seen_seed_ids.insert(metadata.id.clone()) {
+                seed_tracks.push(metadata);
+            }
+        }
         for seed_id in &input.seed_song_ids {
-            if let Some(matched) = library_tracks.iter().find(|track| track.id == *seed_id)
+            if !seen_seed_ids.contains(seed_id)
+                && let Some(matched) = library_tracks.iter().find(|track| track.id == *seed_id)
                 && seen_seed_ids.insert(matched.id.clone())
             {
                 seed_tracks.push(matched.clone());
@@ -561,6 +564,66 @@ impl RecommendationService {
             }
         }
     }
+}
+
+/// Applies explicit host-supplied exclusions and an optional limit to generated
+/// recommendation songs.
+pub fn filter_excluded_songs(
+    songs: Vec<Song>,
+    exclude_ids: &[String],
+    exclude_titles_artists: &[String],
+    limit: Option<u32>,
+) -> Vec<Song> {
+    let excluded_ids: HashSet<&str> = exclude_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    let excluded_keys: HashSet<String> = exclude_titles_artists
+        .iter()
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+
+    let mut filtered: Vec<Song> = songs
+        .into_iter()
+        .filter(|song| {
+            if let Some(id) = song
+                .song
+                .as_ref()
+                .and_then(|inner| inner.id.as_deref())
+                .filter(|value| !value.trim().is_empty())
+                && excluded_ids.contains(id)
+            {
+                return false;
+            }
+            if !excluded_keys.is_empty()
+                && let Some(raw_title) = song
+                    .song
+                    .as_ref()
+                    .and_then(|inner| inner.title.as_deref())
+                    .filter(|value| !value.trim().is_empty())
+            {
+                let artist = song
+                    .artists
+                    .first()
+                    .and_then(|a| a.artist_name.as_deref())
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let raw_key = format!("{}::{artist}", raw_title.trim().to_ascii_lowercase());
+                let norm_key = format!("{}::{artist}", normalize_title_for_dedup(raw_title));
+                if excluded_keys.contains(&raw_key) || excluded_keys.contains(&norm_key) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    if let Some(max_items) = limit.filter(|count| *count > 0) {
+        filtered.truncate(max_items as usize);
+    }
+    filtered
 }
 
 fn to_songs(tracks: &[TrackMetadata]) -> Vec<Song> {

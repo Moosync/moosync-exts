@@ -128,7 +128,7 @@ pub fn parse_vibe_preference(raw_value: &str) -> VibePreference {
 pub fn parse_language_mode(raw_value: &str) -> LanguageMode {
     match raw_value.trim().to_ascii_lowercase().as_str() {
         "language_mix" | "mix" => LanguageMode::LanguageMix,
-        "single_language" | "single" => LanguageMode::SingleLanguage,
+        "single_language" | "single" | "dominant" => LanguageMode::SingleLanguage,
         _ => LanguageMode::Auto,
     }
 }

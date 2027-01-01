@@ -1,104 +1,137 @@
-//! Decides how a playlist is cached: which song comes next, how the results
-//! are counted and what the user is told.
+//! Resolves playlist context menu targets and streams playlist songs into
+//! Moosync's preload queue page by page.
+
+use std::collections::HashSet;
 
 #[cfg(test)]
 mod lib_test;
 
-/// What happened to a song that Moosync was asked to cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SongResult {
-    /// The song was downloaded into the audio cache.
-    Cached,
-    /// The song is a local file or was cached before.
-    Ready,
-    Failed,
-}
+pub const PACKAGE_NAME: &str = "app.moosync.playlist_cache";
+pub const MENU_TITLE: &str = "Download Playlist";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Progress {
-    pub cached: usize,
-    pub ready: usize,
-    pub failed: usize,
-}
+const ACTION_LOCAL_PREFIX: &str = "download_local:";
+const ACTION_REMOTE_PREFIX: &str = "download_remote:";
+const REMOTE_SEPARATOR: char = '|';
+const MAX_REMOTE_PAGES: usize = 500;
 
-impl Progress {
-    fn finished(self) -> usize {
-        self.cached
-            .saturating_add(self.ready)
-            .saturating_add(self.failed)
-    }
-
-    fn with(mut self, result: SongResult) -> Self {
-        let count = match result {
-            SongResult::Cached => &mut self.cached,
-            SongResult::Ready => &mut self.ready,
-            SongResult::Failed => &mut self.failed,
-        };
-        *count = count.saturating_add(1);
-        self
-    }
-
-    fn summary(self, total: usize) -> String {
-        let Self {
-            cached,
-            ready,
-            failed,
-        } = self;
-        if failed > 0 {
-            format!("Cached {cached} song(s) ({ready} ready, {failed} failed)")
-        } else if cached == 0 {
-            format!("All {total} song(s) are already cached or local")
-        } else {
-            format!("Cached {cached} song(s) ({ready} already cached/local)")
-        }
-    }
-}
-
-/// What Moosync should do next.
+/// Identifies whether a playlist context menu action targets a local database
+/// playlist or a remote provider extension playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Step {
-    pub message: Option<String>,
-    /// Position of the song to cache, or `None` when the playlist is done.
-    pub song: Option<usize>,
-    pub progress: Progress,
+pub enum PlaylistTarget {
+    Local {
+        playlist_id: String,
+    },
+    Remote {
+        provider: String,
+        playlist_id: String,
+    },
 }
 
-impl Step {
-    fn done(message: String, progress: Progress) -> Self {
-        Self {
-            message: Some(message),
-            song: None,
-            progress,
+/// One page of tracks returned by a remote playlist provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub songs: Vec<T>,
+    pub next_page_token: Option<String>,
+}
+
+/// Encodes a playlist's id and optional provider extension into a context menu
+/// `action_id`. Returns `None` when `playlist_id` is blank.
+pub fn build_action_id(playlist_id: &str, extension: Option<&str>) -> Option<String> {
+    let trimmed_id = playlist_id.trim();
+    if trimmed_id.is_empty() {
+        return None;
+    }
+    let provider = extension
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match provider {
+        Some(provider) => Some(format!(
+            "{ACTION_REMOTE_PREFIX}{provider}{REMOTE_SEPARATOR}{trimmed_id}"
+        )),
+        None => Some(format!("{ACTION_LOCAL_PREFIX}{trimmed_id}")),
+    }
+}
+
+/// Parses a context menu `action_id` (with or without host extension prefix)
+/// back into a [`PlaylistTarget`].
+pub fn parse_action_id(action_id: &str) -> Option<PlaylistTarget> {
+    let trimmed = action_id.trim();
+    let stripped = trimmed
+        .strip_prefix(&format!("extension:{PACKAGE_NAME}:"))
+        .or_else(|| trimmed.strip_prefix(&format!("{PACKAGE_NAME}:")))
+        .unwrap_or(trimmed);
+
+    if let Some(playlist_id) = stripped.strip_prefix(ACTION_LOCAL_PREFIX) {
+        let playlist_id = playlist_id.trim();
+        if playlist_id.is_empty() {
+            return None;
         }
+        return Some(PlaylistTarget::Local {
+            playlist_id: playlist_id.to_string(),
+        });
     }
+
+    if let Some(rest) = stripped.strip_prefix(ACTION_REMOTE_PREFIX) {
+        let (provider, playlist_id) = rest.split_once(REMOTE_SEPARATOR)?;
+        let provider = provider.trim();
+        let playlist_id = playlist_id.trim();
+        if provider.is_empty() || playlist_id.is_empty() {
+            return None;
+        }
+        return Some(PlaylistTarget::Remote {
+            provider: provider.to_string(),
+            playlist_id: playlist_id.to_string(),
+        });
+    }
+
+    None
 }
 
-/// Starts caching a playlist of `total` songs.
-pub fn start(total: usize, is_cache_disabled: bool) -> Step {
-    let progress = Progress::default();
-    if total == 0 {
-        return Step::done("No songs in playlist to cache".to_string(), progress);
-    }
-    if is_cache_disabled {
-        return Step::done("Audio cache is disabled in Settings".to_string(), progress);
-    }
-    Step {
-        message: Some(format!("Caching {total} song(s)...")),
-        song: Some(0),
-        progress,
-    }
-}
+/// Fetches songs for `target` and forwards every non-empty batch immediately to
+/// `preload_batch`. Returns the total number of songs scheduled.
+pub fn preload_playlist<T, E>(
+    target: &PlaylistTarget,
+    mut fetch_local: impl FnMut(&str) -> Result<Vec<T>, E>,
+    mut fetch_remote_page: impl FnMut(&str, &str, Option<&str>) -> Result<Page<T>, E>,
+    mut preload_batch: impl FnMut(Vec<T>) -> Result<(), E>,
+) -> Result<usize, E> {
+    match target {
+        PlaylistTarget::Local { playlist_id } => {
+            let songs = fetch_local(playlist_id)?;
+            let count = songs.len();
+            if !songs.is_empty() {
+                preload_batch(songs)?;
+            }
+            Ok(count)
+        }
+        PlaylistTarget::Remote {
+            provider,
+            playlist_id,
+        } => {
+            let mut total = 0usize;
+            let mut page_token: Option<String> = None;
+            let mut seen_tokens = HashSet::new();
 
-/// Continues after the song at position `progress.finished()` was handled.
-pub fn resume(total: usize, progress: Progress, result: SongResult) -> Step {
-    let progress = progress.with(result);
-    let next = progress.finished();
-    if next >= total {
-        return Step::done(progress.summary(total), progress);
-    }
-    Step {
-        message: None,
-        song: Some(next),
-        progress,
+            for _ in 0..MAX_REMOTE_PAGES {
+                let page = fetch_remote_page(provider, playlist_id, page_token.as_deref())?;
+                if !page.songs.is_empty() {
+                    total += page.songs.len();
+                    preload_batch(page.songs)?;
+                }
+
+                let next = page
+                    .next_page_token
+                    .map(|token| token.trim().to_string())
+                    .filter(|token| !token.is_empty());
+                match next {
+                    Some(token) if seen_tokens.insert(token.clone()) => {
+                        page_token = Some(token);
+                    }
+                    _ => break,
+                }
+            }
+
+            Ok(total)
+        }
     }
 }

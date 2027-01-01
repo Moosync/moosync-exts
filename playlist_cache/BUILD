@@ -1,4 +1,4 @@
-load("@extensions_sdk//:defs.bzl", "rust_extension")
+load("@extensions_sdk//:defs.bzl", "PROVIDER_SCOPES", "rust_extension")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -18,7 +18,12 @@ rust_extension(
     package_name = "app.moosync.playlist_cache",
     srcs = ["src/main.rs"],
     display_name = "Playlist Cache",
-    version = "1.0.0",
+    scopes = {
+        PROVIDER_SCOPES.PLAYLIST_CONTEXT_MENU: "Show a Download Playlist action in the playlist context menu",
+        PROVIDER_SCOPES.PROVIDER_ACCESS: "Fetch tracks from remote playlists via their source extension",
+        PROVIDER_SCOPES.PLAYER_CONTROLS: "Schedule playlist songs for background preload and audio caching",
+    },
+    version = "2.0.0",
     deps = [":playlist_cache_core"],
 )
 
