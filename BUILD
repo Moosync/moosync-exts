@@ -14,10 +14,13 @@ EXTENSIONS = [
     "//koel",
     "//lastfm",
     "//lyrics",
+    "//playlist_cache",
     "//radio",
     "//soundcloud",
     "//spotify",
+    "//spotify_free",
     "//subsonic",
+    "//taste_explorer",
     "//tidal",
     "//youtube_js",
 ]

@@ -1,0 +1,8 @@
+spotify_free_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+spotify_free_crate.from_cargo(
+    name = "spotify_free_crates",
+    cargo_lockfile = "//spotify_free:Cargo.lock",
+    lockfile = "//spotify_free:Cargo.Bazel.lock",
+    manifests = ["//spotify_free:Cargo.toml"],
+)
+use_repo(spotify_free_crate, "spotify_free_crates")
